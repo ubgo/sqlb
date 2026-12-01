@@ -95,6 +95,26 @@ if errors.Is(err, migrate.ErrUnknownMigration) {
 }
 ```
 
+### Comparing without applying
+
+`Status(ctx, conn, migrations...)` (and `StatusDB`, which pins a connection from a pool) compares the ledger with the migrations a program knows and changes nothing: it takes no lock and creates no table. It returns a `Status` with every name as `owner/name`: `Applied` (recorded with the same checksum), `Pending` (not recorded: what `Apply` would run), `Changed` (recorded with another checksum: `Apply` would fail with `ErrChecksumMismatch`) and `Unknown` (rows under an owner that was given whose name was not, as `AppliedMigration`, oldest first; other owners are not judged, the rule `RefuseUnknown` uses). `Newer()` says whether anything is unknown, `Current()` whether `Apply` would run and refuse nothing.
+
+The use: a program rolled back onto a database a newer release of itself migrated must decide whether it can live with that database before it applies anything. `RefuseUnknown` only says no; `Status` gives the whole picture, so the program can start on a newer database whose changes only add (nothing of its own pending or changed), report what it found, and still refuse one it cannot read.
+
+```go
+st, err := l.StatusDB(ctx, db, myMigrations...)
+switch {
+case st.Newer() && len(st.Pending) == 0 && len(st.Changed) == 0:
+	// a newer release added st.UnknownNames(); apply nothing, report them
+case st.Newer():
+	// the newer release and this one disagree on what ran: refuse
+default:
+	_, err = l.RefuseUnknown().ApplyDB(ctx, db, myMigrations...)
+}
+```
+
+A decision taken on a `Status` can race a deploy running at the same moment; `Apply` from a `RefuseUnknown` ledger repeats the unknown check under the lock.
+
 ### Adopting a history that already ran
 
 A library that kept its own ledger table, or a database a person migrated by hand, already holds the schema the first migrations create. `Apply` would run them again, and an `ALTER TABLE ... ADD COLUMN` cannot be written to repeat safely on SQLite or MySQL, so it fails. `Adopt(ctx, conn, ran, migrations...)` records migrations as applied without running them, and `AdoptDB` pins a connection from a pool. The flow is: read the old ledger, adopt what it lists, then `Apply` the rest.
