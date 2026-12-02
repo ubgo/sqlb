@@ -73,7 +73,9 @@ type Ran func(m Migration) (at time.Time, ok bool)
 //
 // It takes the ledger's lock, as Apply does, so two processes adopting at
 // once, or one adopting while another applies, serialize: the second finds
-// the first one's rows and records only what is still missing. Every row is
+// the first one's rows and records only what is still missing. Under a
+// TxLocker (the default on Postgres) the ledger is created and read in one
+// locked transaction and the rows are judged again and written in a second. Every row is
 // written in one transaction, on all three engines, since the rows are
 // INSERTs rather than DDL: a failure records none of them.
 func (l Ledger) Adopt(ctx context.Context, conn *sql.Conn, ran Ran, ms ...Migration) ([]string, error) {
@@ -103,10 +105,12 @@ type PrepareRan func(ctx context.Context, conn *sql.Conn) (Ran, error)
 // returned wrapped, so errors.Is and errors.As find the caller's own error;
 // the lock is released as usual. prepare must use conn and not open another
 // connection to the same database: on SQLite that connection is the one whose
-// open the ledger waited out, and it already holds the lock row; on Postgres
-// and MySQL the lock is a session lock on conn. prepare runs outside any
-// transaction and should only read; whatever it writes is not undone when
-// the adoption fails.
+// open the ledger waited out, and it already holds the lock row; on MySQL,
+// and on Postgres under LockSession, the lock is a session lock on conn.
+// Under a TxLocker (the default on Postgres) prepare runs between the two
+// locked transactions, so the rows it answers for are judged again under the
+// lock before any is recorded. prepare runs outside any transaction and
+// should only read; whatever it writes is not undone when the adoption fails.
 func (l Ledger) AdoptPrepared(ctx context.Context, conn *sql.Conn, prepare PrepareRan, ms ...Migration) ([]string, error) {
 	return l.adopt(ctx, conn, prepare, ms)
 }
@@ -125,45 +129,17 @@ func (l Ledger) AdoptPreparedDB(ctx context.Context, db *sql.DB, prepare Prepare
 
 // adopt is Adopt and AdoptPrepared: Adopt's ran is a prepare that returns it.
 func (l Ledger) adopt(ctx context.Context, conn *sql.Conn, prepare PrepareRan, ms []Migration) (adopted []string, err error) {
+	if tl, ok := l.lock.(TxLocker); ok {
+		return l.adoptTx(ctx, conn, tl, prepare, ms)
+	}
 	err = l.locked(ctx, conn, ms, func(done map[[2]string]string, begin beginner) error {
-		var ran Ran
-		if prepare != nil {
-			r, err := prepare(ctx, conn)
-			if err != nil {
-				return fmt.Errorf("migrate: adopt: reading what ran: %w", err)
-			}
-			ran = r
+		ran, err := prepared(ctx, conn, prepare)
+		if err != nil {
+			return err
 		}
-		var rows ddl.Script
-		var names []string
-		for _, m := range ms {
-			sum := Checksum(m.Script)
-			if prev, ok := done[[2]string{m.Owner, m.Name}]; ok {
-				if prev != sum {
-					return fmt.Errorf("%w: %s/%s", ErrChecksumMismatch, m.Owner, m.Name)
-				}
-				continue
-			}
-			var at time.Time
-			if ran != nil {
-				when, ok := ran(m)
-				if !ok {
-					continue
-				}
-				at = when
-			}
-			if at.IsZero() {
-				at = l.now()
-			}
-			row, err := l.record(m, sum, at)
-			if err != nil {
-				return err
-			}
-			rows = append(rows, row)
-			names = append(names, m.Owner+"/"+m.Name)
-		}
-		if len(rows) == 0 {
-			return nil
+		rows, names, err := l.adoptionRows(done, ran, ms)
+		if err != nil || len(rows) == 0 {
+			return err
 		}
 		if err := execute(ctx, conn, rows, begin); err != nil {
 			return fmt.Errorf("migrate: adopt: %w", err)
@@ -172,6 +148,96 @@ func (l Ledger) adopt(ctx context.Context, conn *sql.Conn, prepare PrepareRan, m
 		return nil
 	})
 	return adopted, err
+}
+
+// adoptTx is adopt under a TxLocker: the ledger is created and judged in one
+// locked transaction, prepare reads on conn between transactions (where it
+// can, since a transaction holds conn), and the rows are judged again and
+// written in a second locked transaction, so a concurrent Apply or Adopt is
+// still seen before anything is recorded.
+func (l Ledger) adoptTx(ctx context.Context, conn *sql.Conn, tl TxLocker, prepare PrepareRan, ms []Migration) ([]string, error) {
+	if _, err := l.openTx(ctx, conn, tl, ms); err != nil {
+		return nil, err
+	}
+	ran, err := prepared(ctx, conn, prepare)
+	if err != nil {
+		return nil, err
+	}
+	var adopted []string
+	var refused error
+	err = l.inLockedTx(ctx, conn, tl, func(tx txn) error {
+		done, err := l.judge(ctx, tx, ms)
+		if err != nil {
+			refused = err
+			return err
+		}
+		rows, names, err := l.adoptionRows(done, ran, ms)
+		if err != nil {
+			refused = err
+			return err
+		}
+		for _, st := range rows {
+			if err := run(ctx, tx, st); err != nil {
+				return err
+			}
+		}
+		adopted = names
+		return nil
+	})
+	switch {
+	case refused != nil:
+		return nil, refused
+	case err != nil:
+		return nil, fmt.Errorf("migrate: adopt: %w", err)
+	}
+	return adopted, nil
+}
+
+// prepared calls prepare on conn, if there is one, for Adopt's Ran.
+func prepared(ctx context.Context, conn *sql.Conn, prepare PrepareRan) (Ran, error) {
+	if prepare == nil {
+		return nil, nil
+	}
+	r, err := prepare(ctx, conn)
+	if err != nil {
+		return nil, fmt.Errorf("migrate: adopt: reading what ran: %w", err)
+	}
+	return r, nil
+}
+
+// adoptionRows is the ledger row of every migration of ms that ran and done
+// does not record yet, with its name, refusing a recorded migration whose
+// checksum changed.
+func (l Ledger) adoptionRows(done map[[2]string]string, ran Ran, ms []Migration) (ddl.Script, []string, error) {
+	var rows ddl.Script
+	var names []string
+	for _, m := range ms {
+		sum := Checksum(m.Script)
+		if prev, ok := done[[2]string{m.Owner, m.Name}]; ok {
+			if prev != sum {
+				return nil, nil, fmt.Errorf("%w: %s/%s", ErrChecksumMismatch, m.Owner, m.Name)
+			}
+			continue
+		}
+		var at time.Time
+		if ran != nil {
+			when, ok := ran(m)
+			if !ok {
+				continue
+			}
+			at = when
+		}
+		if at.IsZero() {
+			at = l.now()
+		}
+		row, err := l.record(m, sum, at)
+		if err != nil {
+			return nil, nil, err
+		}
+		rows = append(rows, row)
+		names = append(names, m.Owner+"/"+m.Name)
+	}
+	return rows, names, nil
 }
 
 // AdoptDB pins one connection from db and runs Adopt on it, waiting out a
