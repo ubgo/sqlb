@@ -60,7 +60,16 @@ var (
 
 // Locker serializes migration runs across processes. Lock blocks until the
 // lock is held or ctx ends, and Unlock releases it; both run on the pinned
-// connection Apply is given, since a session lock belongs to one connection.
+// connection Apply is given. A Locker that is only a Locker is held for the
+// whole run, from before the ledger is read until after the last migration.
+//
+// A Locker that also implements TxLocker is used differently: its LockTx is
+// called at the start of every transaction the ledger opens, and the lock
+// ends with that transaction; Lock and Unlock are then called only around a
+// migration whose script has a statement that must run outside a
+// transaction. PostgresXactLock, what EngineLock gives on Postgres, is one.
+// A custom Locker reports a lock it could not take in time with an error
+// wrapping ErrLocked.
 type Locker interface {
 	Lock(ctx context.Context, conn *sql.Conn) error
 	Unlock(ctx context.Context, conn *sql.Conn) error
@@ -249,7 +258,7 @@ func (l Ledger) exists(ctx context.Context, conn *sql.Conn) (bool, error) {
 }
 
 // rows reads every ledger row, oldest first.
-func (l Ledger) rows(ctx context.Context, conn *sql.Conn) ([]AppliedMigration, error) {
+func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration, error) {
 	owner := sqlb.Col[string](l.table, colOwner)
 	name := sqlb.Col[string](l.table, colName)
 	sum := sqlb.Col[string](l.table, colChecksum)
@@ -302,9 +311,25 @@ func unknown(recorded []AppliedMigration, ms []Migration) []string {
 }
 
 // Apply runs each migration the ledger has not recorded, in the order given,
-// and records it; it returns the names it applied as "owner/name". It takes
-// the lock first and holds it throughout, so a second process running Apply
-// at the same time waits and then finds the work done.
+// and records it; it returns the names it applied as "owner/name". It is
+// serialized by the ledger's lock, so a second process running Apply at the
+// same time waits and then finds the work done.
+//
+// How long the lock is held depends on the Locker. A plain Locker (a session
+// lock, MySQLNamedLock, TableLock) is taken first and held throughout. A
+// TxLocker (PostgresXactLock, EngineLock's lock on Postgres) is taken at the
+// start of each transaction instead: one that creates and reads the ledger,
+// then one per pending migration that reads the ledger again, skips the
+// migration if another process recorded it meanwhile, and otherwise runs its
+// statements and its ledger row; the lock ends with each commit or rollback,
+// on the server connection that took it, which is what keeps it working
+// behind a connection pooler in transaction mode. Each migration still
+// commits on its own, as before: a failure keeps the migrations before it
+// applied. A migration with a statement that must run outside a transaction
+// (Postgres's CONCURRENTLY forms) cannot be covered by a transaction's lock,
+// so for that migration alone the TxLocker's Lock and Unlock hold it on the
+// pinned connection, a session lock for PostgresXactLock; see
+// docs/connection-poolers.md for running such a migration behind a pooler.
 //
 // A migration already recorded with the same checksum is skipped; one
 // recorded with another fails with ErrChecksumMismatch and nothing after it
@@ -323,6 +348,9 @@ func unknown(recorded []AppliedMigration, ms []Migration) []string {
 // wait for each other instead of one failing with SQLITE_BUSY; see
 // ledger_sqlite.go for the two refusals that used to escape.
 func (l Ledger) Apply(ctx context.Context, conn *sql.Conn, ms ...Migration) (applied []string, err error) {
+	if tl, ok := l.lock.(TxLocker); ok {
+		return l.applyTx(ctx, conn, tl, ms)
+	}
 	err = l.locked(ctx, conn, ms, func(done map[[2]string]string, begin beginner) error {
 		for _, m := range ms {
 			sum := Checksum(m.Script)
@@ -360,8 +388,9 @@ func validate(ms []Migration) error {
 	return nil
 }
 
-// locked is what Apply and Adopt share, so the two serialize on one lock and
-// judge the ledger by one rule: it validates ms, takes the lock, creates the
+// locked is what Apply and Adopt share under a plain Locker (one held for the
+// whole run; a TxLocker goes through ledger_txlock.go), so the two serialize
+// on one lock and judge the ledger by one rule: it validates ms, takes the lock, creates the
 // ledger table if needed, reads every row, applies RefuseUnknown, and hands
 // fn the recorded checksums by owner and name, with the transaction opener
 // for the engine. The lock is released whatever fn returns.
@@ -390,18 +419,9 @@ func (l Ledger) locked(ctx context.Context, conn *sql.Conn, ms []Migration, fn f
 	if err := execute(ctx, conn, create, begin); err != nil {
 		return err
 	}
-	recorded, err := l.rows(ctx, conn)
+	done, err := l.judge(ctx, conn, ms)
 	if err != nil {
 		return err
-	}
-	if l.refuseUnknown {
-		if names := unknown(recorded, ms); len(names) > 0 {
-			return fmt.Errorf("%w: %s", ErrUnknownMigration, strings.Join(names, ", "))
-		}
-	}
-	done := make(map[[2]string]string, len(recorded))
-	for _, r := range recorded {
-		done[[2]string{r.Owner, r.Name}] = r.Checksum
 	}
 	return fn(done, begin)
 }
@@ -429,44 +449,39 @@ func (l Ledger) ApplyDB(ctx context.Context, db *sql.DB, ms ...Migration) ([]str
 	return l.Apply(ctx, conn, ms...)
 }
 
-// EngineLock is the lock each engine has: a session advisory lock on
-// Postgres, a named lock on MySQL, and TableLock on SQLite, which has
-// neither. key names the lock; two ledgers with the same key serialize, and
-// ones with different keys do not.
+// EngineLock is the default lock of each engine, named key: on Postgres the
+// transaction-level advisory lock (PostgresXactLock), which works directly
+// and behind a connection pooler in transaction mode; on MySQL a named lock;
+// and TableLock on SQLite, which has neither. Two ledgers with the same key
+// serialize, and ones with different keys do not. It is NewLock with only a
+// name; NewLock chooses another kind, a wait, or a Locker of the caller's.
+//
+// Up to contrib/migrate v0.1.4 it returned the session-level
+// PostgresAdvisoryLock on Postgres, which a transaction-mode pooler can leave
+// held for ever (docs/connection-poolers.md); LockSession still gives it.
 func EngineLock(d render.Dialect, key string) Locker {
-	switch render.DialectName(d) {
-	case render.DialectPostgres:
-		return PostgresAdvisoryLock{Key: advisoryKey(key)}
-	case render.DialectMySQL:
-		return MySQLNamedLock{Name: key}
-	default:
-		return TableLock{Dialect: d, Table: key + "_lock", StaleAfter: DefaultStaleAfter}
-	}
+	return engineLock(d, LockTransaction, key, 0)
 }
 
-// advisoryKey turns a lock name into Postgres's bigint advisory key, the
-// first eight bytes of its SHA-256, so the same name is the same lock in
-// every process.
-func advisoryKey(name string) int64 {
-	sum := sha256.Sum256([]byte(name))
-	var k int64
-	for _, b := range sum[:8] {
-		k = k<<8 | int64(b)
-	}
-	return k
+// PostgresAdvisoryLock is pg_advisory_lock: a session-level lock, held by the
+// server session that took it until it is unlocked or the session ends, so a
+// crashed deploy never leaves it held on a direct connection. Behind a
+// connection pooler in transaction mode it is unsafe: the lock and the unlock
+// can run on two different server connections, and the lock then stays held
+// by a pooled connection nobody owns. Use PostgresXactLock there; this one is
+// LockSession, for a caller on a direct connection that wants the lock held
+// across the whole run.
+type PostgresAdvisoryLock struct {
+	Key int64
+	// Wait is how long Lock waits for another holder: zero waits until ctx
+	// ends, a positive duration gives up after it with ErrLocked, and
+	// LockNoWait tries once.
+	Wait time.Duration
 }
 
-// PostgresAdvisoryLock is pg_advisory_lock: a session lock the server
-// releases if the connection drops, so a crashed deploy never leaves it held.
-type PostgresAdvisoryLock struct{ Key int64 }
-
-// Lock waits for the lock; a cancelled ctx cancels the wait.
+// Lock waits for the lock as Wait says; a cancelled ctx cancels the wait.
 func (p PostgresAdvisoryLock) Lock(ctx context.Context, conn *sql.Conn) error {
-	_, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", p.Key)
-	if err != nil && ctx.Err() != nil {
-		return fmt.Errorf("%w: %w", ErrLocked, ctx.Err())
-	}
-	return err
+	return pgLock(ctx, conn, pgSessionLock, p.Key, p.Wait)
 }
 
 // Unlock releases it.
@@ -476,9 +491,18 @@ func (p PostgresAdvisoryLock) Unlock(ctx context.Context, conn *sql.Conn) error 
 }
 
 // MySQLNamedLock is GET_LOCK: a named lock the server releases if the
-// session ends. MySQL takes its wait in whole seconds, so the wait is ctx's
-// remaining time rounded up, or DefaultLockWait without a deadline.
-type MySQLNamedLock struct{ Name string }
+// session ends. MySQL has no transaction-level lock, so it is MySQL's lock
+// for every kind but LockNone, held on the pinned connection for the whole
+// run, as it always was. MySQL takes its wait in whole seconds, so the wait
+// is Wait, or ctx's remaining time, rounded up, or DefaultLockWait when
+// neither is set.
+type MySQLNamedLock struct {
+	Name string
+	// Wait is how long Lock waits for another holder: zero uses ctx's
+	// deadline or DefaultLockWait, a positive duration waits that long (or
+	// until ctx's earlier deadline), and LockNoWait tries once.
+	Wait time.Duration
+}
 
 // DefaultLockWait is how long a lock waits when ctx has no deadline.
 const DefaultLockWait = 60 * time.Second
@@ -486,7 +510,10 @@ const DefaultLockWait = 60 * time.Second
 // Lock waits for the lock and fails with ErrLocked when the wait runs out.
 func (m MySQLNamedLock) Lock(ctx context.Context, conn *sql.Conn) error {
 	wait := DefaultLockWait
-	if dl, ok := ctx.Deadline(); ok {
+	if m.Wait != 0 {
+		wait = max(m.Wait, 0)
+	}
+	if dl, ok := ctx.Deadline(); ok && (m.Wait == 0 || time.Until(dl) < wait) {
 		wait = time.Until(dl)
 	}
 	secs := int64((wait + time.Second - 1) / time.Second)
@@ -521,6 +548,10 @@ type TableLock struct {
 	StaleAfter time.Duration
 	// Holder names this process in the row; empty uses a random value.
 	Holder string
+	// Wait is how long Lock waits for a fresh row of another holder: zero
+	// waits until ctx ends (or, with no deadline, StaleAfter), a positive
+	// duration gives up after it with ErrLocked, and LockNoWait tries once.
+	Wait time.Duration
 }
 
 // DefaultStaleAfter is how old a TableLock row must be to be taken over.
@@ -550,6 +581,9 @@ func (t TableLock) Lock(ctx context.Context, conn *sql.Conn) error {
 	start := time.Now()
 	created := false
 	wait := func() error {
+		if t.Wait != 0 && time.Since(start) >= max(t.Wait, 0) {
+			return fmt.Errorf("%w: %s still held after %s", ErrLocked, t.Table, max(t.Wait, 0))
+		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("%w: %w", ErrLocked, ctx.Err())

@@ -18,6 +18,7 @@ A library declares its tables as typed column values and exports them. An applic
 - [docs/engines.md](https://github.com/ubgo/sqlb/blob/main/docs/engines.md): the pg, sqlite and ch packages, which engines are real, and the rule that decides what may live in the core
 - [docs/extensions.md](https://github.com/ubgo/sqlb/blob/main/docs/extensions.md): Postgres extension sub-packages, and how to add one without editing pg
 - [docs/execution.md](https://github.com/ubgo/sqlb/blob/main/docs/execution.md): DBTX, One, Each, and why nothing is passed for the destination
+- [docs/connection-poolers.md](https://github.com/ubgo/sqlb/blob/main/docs/connection-poolers.md): contrib/migrate's ledger behind a transaction-mode pooler (PgBouncer): the transaction-level lock, each engine, the lock options and timeouts
 - [docs/conformance.md](https://github.com/ubgo/sqlb/blob/main/docs/conformance.md): the shared suite in sqlbtest and what each case proves
 - [docs/contrib.md](https://github.com/ubgo/sqlb/blob/main/docs/contrib.md): how a contrib module is built and why a driver may not live in the core
 - [docs/examples.md](https://github.com/ubgo/sqlb/blob/main/docs/examples.md): the compile-checked catalogues

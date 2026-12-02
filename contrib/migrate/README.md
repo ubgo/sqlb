@@ -70,9 +70,60 @@ applied, err := l.ApplyDB(ctx, db,
 - **Once each:** a migration the ledger has is skipped. Its identity is `Owner` and `Name`, so renaming one makes it new.
 - **Edited after it ran:** each record holds `Checksum(script)`, SHA-256 over every statement and its flags, and a migration whose script no longer matches fails with `ErrChecksumMismatch`, and nothing after it runs. The database holds what the old script did, and pretending otherwise is how schemas drift.
 - **Atomic where the engine allows:** the ledger row is the last statement of the migration's own script, so on Postgres and SQLite it commits in the same transaction as the change, and a failure leaves neither. MySQL commits DDL implicitly, so a failure there can leave the change without its row, and the next `Apply` runs it again: a MySQL migration should be safe to repeat.
-- **One deploy at a time:** `Apply` takes its `Locker` first and holds it throughout, so a second process waits and then finds the work done. `EngineLock(dialect, key)` is `PostgresAdvisoryLock` (`pg_advisory_lock`, released by the server if the connection drops), `MySQLNamedLock` (`GET_LOCK`, waiting until the context's deadline or `DefaultLockWait`), or on SQLite, which has neither, `TableLock`: a row in a lock table, taken over after `StaleAfter` (`DefaultStaleAfter`) from a holder that crashed, and naming its process in `Holder`. While another connection holds SQLite's write lock the row's insert is refused as busy, and that is treated as the lock being held. A lock not got in time is `ErrLocked`.
+- **One deploy at a time:** `Apply` is serialized by its `Locker`, so a second process waits and then finds the work done. `EngineLock(dialect, key)` is, on Postgres, `PostgresXactLock` (`pg_advisory_xact_lock`), taken as the first statement of every transaction the ledger opens (one to create and read the ledger, then one per pending migration, which reads the ledger again and skips what another process recorded meanwhile) and ended by the server with that transaction, so it works directly and behind a connection pooler in transaction mode alike ([connection poolers](../../docs/connection-poolers.md)); each migration still commits on its own with its row. On MySQL it is `MySQLNamedLock` (`GET_LOCK`, waiting until the context's deadline or `DefaultLockWait`), or on SQLite, which has neither, `TableLock`: a row in a lock table, taken over after `StaleAfter` (`DefaultStaleAfter`) from a holder that crashed, and naming its process in `Holder`. While another connection holds SQLite's write lock the row's insert is refused as busy, and that is treated as the lock being held. A lock not got in time is `ErrLocked`. MySQL's and SQLite's locks are held for the whole run, as before. See [Choosing the lock](#choosing-the-lock) for another kind, a wait, or a lock of your own.
 - **Two deploys on one SQLite file:** they wait for each other rather than one failing with `SQLITE_BUSY`, so a caller needs no retry loop. Two refusals used to escape, both measured with two handles on one file under WAL and a busy timeout. A deferred transaction whose first statement reads, a `SkipIf` guard say, holds a read lock, and SQLite refuses its upgrade to the write lock at once, without consulting `busy_timeout`, while another connection writes; so the ledger begins its SQLite transactions `BEGIN IMMEDIATE`, taking the write lock up front where the busy timeout applies. And on a file not yet in WAL mode the connection `ApplyDB` opens runs `PRAGMA journal_mode=WAL`, which fails as busy whatever the timeout while another connection is in the file; `ApplyDB` and `AppliedDB` retry that open. `BEGIN` and `COMMIT` are retried on busy too, so a handle with no busy timeout still waits; all three retries end at the context's deadline, or `DefaultLockWait` without one, with `ErrLocked`. Busy is recognised without importing a driver: a `Code() int` method on the error, as modernc.org/sqlite has, or SQLite's own message, "database is locked".
 - **Refusals:** a migration with no owner, name or script, or a name used twice, is `ErrBadMigration`; a dialect other than the three is `ErrNoLedgerDialect`.
+
+### Choosing the lock
+
+The default needs no option: `EngineLock(dialect, name)`. `NewLock(dialect, LockConfig{...})` builds another lock for `NewLedger`; every field has a default, and the zero `LockConfig` with a `Name` is `EngineLock`.
+
+| Field | Meaning | Default |
+|---|---|---|
+| `Kind` | `LockTransaction`, `LockSession` or `LockNone` | `LockTransaction` |
+| `Locker` | a lock of the app's own, used instead of a built-in one | none |
+| `Name` | the lock's name: on Postgres the key through `AdvisoryKey`, on MySQL `GET_LOCK`'s name, on SQLite the table `Name_lock` | required, except for `LockNone` or a `Locker` |
+| `Wait` | how long to wait for another deploy's lock; `LockNoWait` tries once | each engine's own: Postgres until the context ends, MySQL until its deadline or `DefaultLockWait`, SQLite until it ends or the row goes stale |
+
+Which lock each kind gives:
+
+| Kind | Postgres | MySQL | SQLite |
+|---|---|---|---|
+| `LockTransaction` | `PostgresXactLock`, inside each transaction | `MySQLNamedLock` | `TableLock` |
+| `LockSession` | `PostgresAdvisoryLock`, held for the whole run; direct connections only | `MySQLNamedLock` | `TableLock` |
+| `LockNone` | no lock | no lock | no lock |
+
+```go
+pg := sqlb.PostgresDialect{}
+
+// Wait at most two minutes for another deploy, then fail with ErrLocked.
+patient, err := migrate.NewLock(pg, migrate.LockConfig{Name: "widgets_migrations", Wait: 2 * time.Minute})
+if err != nil {
+	panic(err)
+}
+// Never wait: a second deploy fails at once while the first migrates.
+impatient, _ := migrate.NewLock(pg, migrate.LockConfig{Name: "widgets_migrations", Wait: migrate.LockNoWait})
+// The session-level lock, held for the whole run: direct connections only.
+session, _ := migrate.NewLock(pg, migrate.LockConfig{Kind: migrate.LockSession, Name: "widgets_migrations"})
+// No lock: one release job migrates, nothing else does.
+none, _ := migrate.NewLock(pg, migrate.LockConfig{Kind: migrate.LockNone})
+
+ledger, err := migrate.NewLedger(pg, "", patient)
+```
+
+A lock of the app's own, such as a lease in a coordination service, is any `Locker`; a plain one is locked once before the run and unlocked after it, on the pinned connection. One that also implements `TxLocker`, `LockTx(ctx, sqlb.DBTX) error`, is taken inside every transaction the ledger opens instead, and its `Lock` and `Unlock` are used only around a migration with a statement that must run outside a transaction. Either reports a lock it could not take with an error wrapping `ErrLocked`.
+
+```go
+lock, err := migrate.NewLock(pg, migrate.LockConfig{Locker: leaseLock{name: "widgets"}})
+if err != nil {
+	panic(err)
+}
+ledger, err := migrate.NewLedger(pg, "", lock)
+```
+
+Both snippets are `ExampleNewLock` and `ExampleLockConfig_locker` in `lock_example_test.go`, run by `go test`. A bad `LockConfig` (no name, an unknown kind) is `ErrBadLock`. `AdvisoryKey(name)` is the key a name gives, the first eight bytes of its SHA-256, unchanged from earlier releases, so deploys of this release and of the last take the same lock; ubgo/auth derives its keys the same way and has the same `LockConfig` for its own migrations and sweep.
+
+What happens behind a pooler with each choice, with long migrations, timeouts, two deploys at once, a deploy killed mid-migration, and migrations that cannot run in a transaction, is on [connection poolers](../../docs/connection-poolers.md).
 
 ### Reading the ledger
 
@@ -132,11 +183,11 @@ applied, err := l.ApplyDB(ctx, db, all...)      // runs only what is new
 - **Pass every migration the code knows,** not only the ones that ran. `ran` is a `migrate.Ran`: it says which of them ran and when. A zero time records the migration at the ledger's clock, and a nil `ran` adopts them all. With the times kept, `Applied` lists the adopted history in its original order.
 - **Same rows as `Apply`:** each row holds `Checksum(m.Script)`, so a later `Apply` recognises the migration and skips it. If the old ledger had its own checksums, check them against the old scripts before adopting; `Adopt` records the checksum of the script it is given.
 - **Refuses what `Apply` refuses, before writing anything:** a bad migration is `ErrBadMigration`; a migration already recorded with another checksum is `ErrChecksumMismatch`, whether `ran` selects it or not; from a `RefuseUnknown` ledger, a recorded migration under a given owner that the list lacks is `ErrUnknownMigration`. A migration already recorded with the same checksum is left alone, so adopting twice records nothing the second time.
-- **One transaction, under the ledger's lock:** the rows are plain `INSERT`s, so they commit together or not at all on every engine, MySQL included. `Adopt` takes the same lock as `Apply`, so two processes adopting at once, or one adopting while another applies, serialize, and the second records or runs only what is still missing.
+- **One transaction, under the ledger's lock:** the rows are plain `INSERT`s, so they commit together or not at all on every engine, MySQL included. `Adopt` takes the same lock as `Apply`, so two processes adopting at once, or one adopting while another applies, serialize, and the second records or runs only what is still missing. Under the transaction lock (the default on Postgres) the ledger is created and read in one locked transaction, and the rows are judged again and written in a second.
 
 #### Reading the old ledger under the lock
 
-`ran` takes no connection and returns no error, so a caller that must read its old ledger table to answer it would read before `Adopt`, on a connection of its own, outside the lock. On SQLite that read is not safe at start-up: when two processes open a fresh file with `journal_mode(WAL)` in the DSN, the one converting the file to WAL makes the other's first statement fail with `database is locked`, whatever the busy timeout says. The ledger waits that out for the connection it pins; a read on any other connection gets no such wait (measured: 44 of 200 rounds with two processes failed). `AdoptPrepared` and `AdoptPreparedDB` take a `migrate.PrepareRan` instead, `func(ctx, conn) (migrate.Ran, error)`, which is called once with the ledger's own connection, after the lock is taken and the ledger is read, and before any migration is judged:
+`ran` takes no connection and returns no error, so a caller that must read its old ledger table to answer it would read before `Adopt`, on a connection of its own, outside the lock. On SQLite that read is not safe at start-up: when two processes open a fresh file with `journal_mode(WAL)` in the DSN, the one converting the file to WAL makes the other's first statement fail with `database is locked`, whatever the busy timeout says. The ledger waits that out for the connection it pins; a read on any other connection gets no such wait (measured: 44 of 200 rounds with two processes failed). `AdoptPrepared` and `AdoptPreparedDB` take a `migrate.PrepareRan` instead, `func(ctx, conn) (migrate.Ran, error)`, which is called once with the ledger's own connection, after the ledger is created and read under the lock, and before any migration is judged (under the transaction lock it runs between the two locked transactions, and the rows it answers for are judged again under the lock before any is recorded):
 
 ```go
 prepare := func(ctx context.Context, conn *sql.Conn) (migrate.Ran, error) {
@@ -152,7 +203,7 @@ prepare := func(ctx context.Context, conn *sql.Conn) (migrate.Ran, error) {
 adopted, err := l.AdoptPreparedDB(ctx, db, prepare, all...)
 ```
 
-- **Read through `conn`, not the pool.** On SQLite it is the connection whose open the ledger waited out, holding the lock row; on Postgres and MySQL the lock is a session lock on it. `prepare` runs outside any transaction and should only read.
+- **Read through `conn`, not the pool.** On SQLite it is the connection whose open the ledger waited out, holding the lock row; on MySQL, and on Postgres under `LockSession`, the lock is a session lock on it. `prepare` runs outside any transaction and should only read.
 - **An error stops the adoption** before anything is recorded, the lock is released, and the error comes back wrapped, so `errors.Is` and `errors.As` find the caller's own error: a checksum mismatch the caller found in its old ledger, say.
 - **It runs on every call,** even when everything is already recorded, so the caller's own checks of its old ledger run on every start. A nil `prepare`, or a nil `Ran` from it, adopts every migration, as a nil `ran` does. Everything else is `Adopt`'s behaviour; `Adopt(ctx, conn, ran, ...)` is `AdoptPrepared` with a `prepare` that returns `ran`.
 
