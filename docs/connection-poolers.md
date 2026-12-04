@@ -12,7 +12,7 @@ Up to v0.1.4 the ledger's Postgres lock was `pg_advisory_lock`, a session-level 
 
 `EngineLock` on Postgres returns `PostgresXactLock`, the transaction-level advisory lock `pg_advisory_xact_lock`, and the ledger takes it as the first statement of every transaction it opens:
 
-1. one transaction creates the ledger table if it is missing and reads it (and refuses unknown migrations under `RefuseUnknown`);
+1. one transaction creates the ledger table if it is missing, adds any column an earlier release's ledger lacks, and reads it (and refuses unknown migrations under `RefuseUnknown`);
 2. then, for each migration that read found pending, one transaction takes the lock, reads the ledger again, skips the migration if another process recorded it meanwhile, and otherwise runs the migration's statements and its ledger row, and commits.
 
 The server ends the lock when the transaction commits or rolls back, or when its connection ends, never on a statement of the client's, and the pooler gives one transaction one server connection, so the lock is taken and ended on the same one. Nothing can be left held.

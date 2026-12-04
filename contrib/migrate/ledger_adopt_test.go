@@ -41,7 +41,7 @@ func ExampleLedger_Script() {
 		fmt.Println(st.SQL + ";")
 	}
 	// Output:
-	// CREATE TABLE IF NOT EXISTS "acme_migrations" ("owner" TEXT NOT NULL, "name" TEXT NOT NULL, "checksum" TEXT NOT NULL, "applied_at" TEXT NOT NULL, PRIMARY KEY ("owner", "name"));
+	// CREATE TABLE IF NOT EXISTS "acme_migrations" ("owner" TEXT NOT NULL, "name" TEXT NOT NULL, "checksum" TEXT NOT NULL, "applied_at" TEXT NOT NULL, "seq" BIGINT, "kind" TEXT, "generation" BIGINT, "effect" TEXT, "detail" TEXT, "applied_by" TEXT, "state" TEXT, PRIMARY KEY ("owner", "name"));
 	// CREATE TABLE widgets (id BIGINT PRIMARY KEY);
 	// INSERT INTO "acme_migrations" ("owner", "name", "checksum", "applied_at") VALUES ('acme', '0001_widgets', 'b902bef554a5858858da611211a11b382ce0f250972676ab6ccff0fd4f99acda', '2026-01-02T03:04:05Z');
 }

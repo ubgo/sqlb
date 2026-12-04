@@ -63,8 +63,8 @@ func (l Ledger) judge(ctx context.Context, q execQuerier, ms []Migration) (map[[
 		return nil, err
 	}
 	if l.refuseUnknown {
-		if names := unknown(recorded, ms); len(names) > 0 {
-			return nil, fmt.Errorf("%w: %s", ErrUnknownMigration, strings.Join(names, ", "))
+		if rows := unknown(recorded, ms); len(rows) > 0 {
+			return nil, fmt.Errorf("%w: %s", ErrUnknownMigration, strings.Join(rowNames(rows), ", "))
 		}
 	}
 	done := make(map[[2]string]string, len(recorded))
