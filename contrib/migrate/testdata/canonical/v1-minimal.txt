@@ -1,0 +1,8 @@
+sqlb-def 1
+engine "postgres"
+table "widgets" column "id" type "bigint"
+table "widgets" index #1 columns ["id"]
+table "widgets" index #1 orders [{}]
+table "widgets" foreign_key #1 columns ["id"]
+table "widgets" foreign_key #1 ref_table "widgets"
+table "widgets" foreign_key #1 ref_columns ["id"]

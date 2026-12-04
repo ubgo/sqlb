@@ -1,0 +1,54 @@
+sqlb-def 1
+engine "postgres"
+table "widgets" comment "Things for sale."
+table "widgets" primary_key ["id"]
+table "widgets" column "flags" type "json"
+table "widgets" column "flags" default "('{}')"
+table "widgets" column "id" type "bigint"
+table "widgets" column "name" type "text"
+table "widgets" column "name" comment "Unique per parent."
+table "widgets" column "parent_id" type "bigint"
+table "widgets" column "parent_id" nullable true
+table "widgets" index "widgets_parent_name_key" columns ["parent_id" "name"]
+table "widgets" index "widgets_parent_name_key" unique true
+table "widgets" foreign_key #1 columns ["id" "name"]
+table "widgets" foreign_key #1 ref_table "app.catalogue"
+table "widgets" foreign_key #1 ref_columns ["widget_id" "label"]
+table "widgets" foreign_key #1 on_delete "NO ACTION"
+table "widgets" foreign_key #1 on_update "SET DEFAULT"
+table "widgets" foreign_key #2 columns ["parent_id"]
+table "widgets" foreign_key #2 ref_table "widgets"
+table "widgets" foreign_key #2 ref_columns ["id"]
+table "widgets" foreign_key #2 on_delete "RESTRICT"
+schema "app" table "audit" column "at" type "date"
+schema "app" table "audit" column "n" type "int"
+schema "app" table "audit" column "payload" type "bytes"
+schema "app" table "audit" column "score" type "float"
+schema "app" table "audit" column "seen" type "bool"
+schema "app" table "orders" comment "One order per checkout.\nNever deleted."
+schema "app" table "orders" primary_key ["id"]
+schema "app" table "orders" column "created_at" type "timestamp"
+schema "app" table "orders" column "created_at" default "now()"
+schema "app" table "orders" column "id" type "uuid"
+schema "app" table "orders" column "note" nullable true
+schema "app" table "orders" column "note" default "'n/a'"
+schema "app" table "orders" column "note" raw "varchar(80)"
+schema "app" table "orders" column "note" comment "Shown as \"note\" in the caf\u00e9\t\\"
+schema "app" table "orders" column "total" type "decimal"
+schema "app" table "orders" column "total" default "0"
+schema "app" table "orders" column "widget_id" type "bigint"
+schema "app" table "orders" column "widget_id" nullable true
+schema "app" table "orders" index #1 columns ["total"]
+schema "app" table "orders" index #1 unique true
+schema "app" table "orders" index #1 orders [{direction "ASC" nulls "NULLS FIRST"}]
+schema "app" table "orders" index #2 columns ["widget_id"]
+schema "app" table "orders" index "orders_note_key" columns ["note"]
+schema "app" table "orders" index "orders_note_key" unique true
+schema "app" table "orders" index "orders_recent" columns ["created_at" "id"]
+schema "app" table "orders" index "orders_recent" orders [{direction "DESC" nulls "NULLS LAST"} {}]
+schema "app" table "orders" index "orders_recent" where "note IS NOT NULL"
+schema "app" table "orders" foreign_key "orders_widget_fk" columns ["widget_id"]
+schema "app" table "orders" foreign_key "orders_widget_fk" ref_table "widgets"
+schema "app" table "orders" foreign_key "orders_widget_fk" ref_columns ["id"]
+schema "app" table "orders" foreign_key "orders_widget_fk" on_delete "SET NULL"
+schema "app" table "orders" foreign_key "orders_widget_fk" on_update "CASCADE"

@@ -18,6 +18,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Types](#types)
 - [Indexes](#indexes)
 - [Engines](#engines)
+- [Checksums](#checksums)
 - [Why this is a separate module](#why-this-is-a-separate-module)
 
 ## Deliberately narrow
@@ -328,6 +329,34 @@ migrate.Engines()  // the engine names this package can render DDL for
 Worth calling rather than assuming. This package renders DDL for fewer engines than `sqlb` renders queries for, and the list is the honest answer to which.
 
 The table behind both `SQLType` and `Engines` is `schema`'s — `schema.EngineType` and `schema.EngineNames` — not this package's. It moved there so that `contrib/vet`, which checks a `Col[T]` declaration against a live catalogue, reads the same spelling this renderer writes; two copies of what a `bigint` is would have drifted.
+
+## Checksums
+
+The planned auto mode records each module's table definitions in the ledger as a checksum, so a later start can tell a definition that changed from a database that only prints it differently. That checksum is written into every database, so its input can never change: a sqlb upgrade that moved one byte would make every install look changed. It is therefore taken over a **canonical encoding**, never over rendered SQL and never over a struct's JSON, and the encoding is versioned. Nothing exported uses it yet; this section says what it is so the format is reviewable before any database holds it.
+
+A checksum is `d1:` and the hex SHA-256 of the version 1 encoding. The encoding is text, one line per field:
+
+```text
+sqlb-def 1
+engine "postgres"
+table "widgets" primary_key ["id"]
+table "widgets" column "id" type "bigint"
+table "widgets" column "parent_id" type "bigint"
+table "widgets" column "parent_id" nullable true
+schema "app" table "orders" index #1 columns ["widget_id"]
+schema "app" table "orders" index "orders_recent" columns ["created_at" "id"]
+schema "app" table "orders" index "orders_recent" orders [{direction "DESC" nulls "NULLS LAST"} {}]
+```
+
+- The first line is the format version; a later format raises it and its checksums get a new prefix, so an older checksum is recognised rather than mistaken for a change.
+- The second line names the engine. Expressions (a default, a partial index's predicate) are encoded as the text `Describe` gives, which is in the definition's own dialect, so each engine's definitions have their own encoding.
+- Every other line is `<path> <field> <value>`. Names and strings are quoted with Go's `strconv.QuoteToASCII`, which escapes every non-ASCII character by its value, so no Go release changes the bytes.
+- A field at its zero value writes no line, so a field `schema` gains later leaves every existing checksum as it was until a definition uses it.
+- Tables are sorted by schema then name, and columns, indexes and foreign keys by name, so declaration order does not matter. List values (key columns, referenced columns) keep their order, because there it is meaning.
+- An unnamed index or foreign key is written as `index #1`, `#2` after sorting the unnamed ones by their own lines, so two of them never read as one. Two tables, columns, or named indexes or foreign keys of one name are refused.
+- A table's `Alias` is not encoded: it names the table in queries and is not part of what the database holds.
+
+The tests pin the format byte for byte against fixtures in `testdata/canonical`: `v1-frozen.txt` may never change, `v1-full.txt` only gains lines as `schema` gains fields, and `v1-minimal.txt` covers zero values. A test reflects over `schema.Table`, `Column`, `Index`, `KeyOrder` and `ForeignKey` and fails on any field that is neither encoded nor listed as skipped with a reason.
 
 ## Why this is a separate module
 
