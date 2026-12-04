@@ -126,6 +126,7 @@ CREATE INDEX IF NOT EXISTS "account_recent" ON "account" ("created_at" DESC)
 - **The index must be the table's.** An index on another table fails `Build` with `ErrForeignColumn`, as a constraint of another table does, one naming a column the statement does not define with `ErrUnknownColumn`, and two of one name with `ErrDuplicateIndex`, since with the guard above the second would be skipped without a word.
 - **What is described.** Each index describes itself, every key's order and a partial index's predicate included. One `schema.Index` has no place for, an expression key or a MySQL `FULLTEXT` or `SPATIAL` index, is built but left out of the description, as a `CHECK` is.
 - **Runner flags stay the index's.** A `pg.CreateIndex(...).Concurrently()` is still a statement with `Transactional` false; the CREATE TABLE is always the Script's first statement.
+- **No concurrent index on a repeatable table.** A table that is `IfNotExists` carrying a `Concurrently` index fails `Build` with `pg.ErrConcurrentIfNotExists`: it would render `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, and a concurrent build that fails leaves an invalid index of that name, which every later run then skips without a word (measured on Postgres 17). Build such an index on its own, where a runner can find the invalid index and drop it, or carry it without `Concurrently`.
 
 Executed in each driver module: the table installed twice, the unique index enforced, and the catalogue's indexes compared with the description, on SQLite, Postgres 17 and MySQL 8.4.
 

@@ -167,3 +167,30 @@ func TestCreateTable_RefusesAnotherTablesPostgresIndex(t *testing.T) {
 		t.Errorf("a repeated name: %v", err)
 	}
 }
+
+// TestCreateTable_RefusesAConcurrentIndexOnARepeatableTable pins the one
+// pairing a carried index refuses: Concurrently on a table that is
+// IfNotExists, which would render CREATE INDEX CONCURRENTLY IF NOT EXISTS and
+// skip a failed build's invalid index on every later run. The control, the
+// same index on a table that is not IfNotExists, still builds.
+func TestCreateTable_RefusesAConcurrentIndexOnARepeatableTable(t *testing.T) {
+	ix := pg.CreateIndex(pg.Index{Name: "widgets_org"}, tWidgets).Concurrently().OnColumns(tWidgetOrg)
+	for name, q := range map[string]*pg.CreateTableReady{
+		"Ready.IfNotExists": widgetsTable().IfNotExists().Index(ix),
+		"Query.IfNotExists": pg.CreateTable(tWidgets).IfNotExists().Index(ix).Columns([]ddl.ColumnSpec{ddl.Column(tWidgetID), ddl.Column(tWidgetOrg), ddl.Column(tWidgetAt)}),
+	} {
+		if _, err := q.Build(); !errors.Is(err, pg.ErrConcurrentIfNotExists) {
+			t.Errorf("%s build: %v", name, err)
+		}
+		if _, err := q.Describe(); !errors.Is(err, pg.ErrConcurrentIfNotExists) {
+			t.Errorf("%s describe: %v", name, err)
+		}
+	}
+	s, err := widgetsTable().Index(ix).Build()
+	if err != nil {
+		t.Fatalf("the control failed, so the cases above test nothing: %v", err)
+	}
+	if s[1].SQL != `CREATE INDEX CONCURRENTLY "widgets_org" ON "widgets" ("org")` || s[1].Transactional {
+		t.Fatalf("control: %+v", s[1])
+	}
+}

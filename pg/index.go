@@ -2,6 +2,7 @@ package pg
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 
@@ -436,13 +437,26 @@ func (x *CreateIndexReady) NamedColumns() []ddl.ColumnRef {
 	return append(out, x.core.include...)
 }
 
+// ErrConcurrentIfNotExists is returned by Build for a CREATE TABLE that is
+// IfNotExists carrying an index built Concurrently. The table would make it
+// CREATE INDEX CONCURRENTLY IF NOT EXISTS, and a concurrent build that fails
+// leaves an INVALID index of that name behind, which IF NOT EXISTS then finds
+// and skips on every later run without a word, measured on Postgres 17. Build
+// a concurrent index on its own, where a runner can see the invalid index and
+// drop it, or carry it without Concurrently.
+var ErrConcurrentIfNotExists = errors.New("sqlb/pg: a concurrent index carried by an IF NOT EXISTS table would skip a failed build's invalid index")
+
 // BuildIndex renders the index for a CREATE TABLE carrying it, with IF NOT
 // EXISTS when ifNotExists is true, which the table passes when it is itself
-// IfNotExists, or when the index asked for it. A nil index fails with
-// ddl.ErrZeroValue rather than panicking.
+// IfNotExists, or when the index asked for it. A Concurrently index fails
+// with ErrConcurrentIfNotExists when ifNotExists is true. A nil index fails
+// with ddl.ErrZeroValue rather than panicking.
 func (x *CreateIndexReady) BuildIndex(ifNotExists bool) (ddl.Script, error) {
 	if x == nil {
 		return nil, ddl.ErrZeroValue
+	}
+	if ifNotExists && x.core.concurrently {
+		return nil, ErrConcurrentIfNotExists
 	}
 	if ifNotExists {
 		return x.IfNotExists().Build()
