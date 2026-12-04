@@ -65,10 +65,13 @@ func (c ColumnDef[T]) DescribeColumn(d render.Dialect) (schema.Column, error) {
 // Describe is the schema.Table this statement creates, derived from the
 // statement rather than declared beside it, so the description a migration
 // planner orders and a drift check compares cannot disagree with the DDL that
-// made the table. Columns come from their definitions, and the keys and
-// references from each engine clause that implements Describer; a CHECK and an
-// engine clause that describes nothing are not in the description, because
-// schema.Table has no place for them.
+// made the table. Columns come from their definitions, the keys and
+// references from each engine clause that implements Describer, and the
+// indexes from the keys written inside the statement followed by each index
+// it carries through Index, in that order. A CHECK, an engine clause that
+// describes nothing and a carried index whose own Describe reports
+// ErrNotDescribable, an expression key or a MySQL FULLTEXT index, are not in
+// the description, because schema.Table has no place for them.
 //
 // A statement Build refuses is not described: the error is Build's. Without
 // that, a key on a column the table does not define, or a column declared on
@@ -78,7 +81,14 @@ func (c *CreateTableReady[D]) Describe() (schema.Table, error) {
 	if _, err := c.Build(); err != nil {
 		return schema.Table{}, err
 	}
-	return c.core.describe()
+	t, err := c.core.describe()
+	if err != nil {
+		return schema.Table{}, err
+	}
+	if err := c.core.describeIndexes(&t); err != nil {
+		return schema.Table{}, err
+	}
+	return t, nil
 }
 
 // TableChecker is a table clause whose validity depends on the rest of the

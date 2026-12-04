@@ -21,6 +21,13 @@ var ErrForeignColumn = errors.New("sqlb/ddl: column belongs to another table")
 // ErrDuplicateColumn is returned when a CREATE TABLE defines one column twice.
 var ErrDuplicateColumn = errors.New("sqlb/ddl: column defined twice")
 
+// ErrNoColumns is returned by Build for a CREATE TABLE given an empty list
+// through Columns. Column takes at least one column, so the empty table does
+// not compile there; a list's length is only known when the statement is
+// built, and an empty one is refused rather than rendered as a table SQLite
+// rejects and Postgres creates with no columns at all.
+var ErrNoColumns = errors.New("sqlb/ddl: CREATE TABLE needs at least one column")
+
 // ErrUnknownPosition is returned for an engine clause aimed at a position the
 // statement does not render; the clause would otherwise vanish.
 var ErrUnknownPosition = errors.New("sqlb/ddl: clause asks for a position this statement does not render")
@@ -33,12 +40,14 @@ type createCore[D render.Dialect] struct {
 	columns     []ColumnSpec
 	constraints []Constraint
 	clauses     []TableClause[D]
+	indexes     []CarriedIndex[D]
 }
 
 func (c createCore[D]) derive() createCore[D] {
 	c.columns = slices.Clone(c.columns)
 	c.constraints = slices.Clone(c.constraints)
 	c.clauses = slices.Clone(c.clauses)
+	c.indexes = slices.Clone(c.indexes)
 	return c
 }
 
@@ -90,6 +99,23 @@ func (c *CreateTable[D]) Column(first ColumnSpec, more ...ColumnSpec) *CreateTab
 	return &CreateTableReady[D]{core: n}
 }
 
+// Columns adds the columns of a list, for a caller that holds its column
+// definitions in a slice, and so completes the statement:
+// Columns(defs) is Column(defs[0], defs[1:]...) without the indexing.
+//
+// The guarantee Column gives as a type, that a CREATE TABLE has a column, a
+// slice cannot give, because its length is a value. So it is kept at the one
+// place a value can be checked: an empty list fails Build, and Describe, with
+// ErrNoColumns, and no statement with no column is ever rendered. The method
+// takes a slice and not a variadic list on purpose, so Columns() with nothing
+// in it is not a spelling anyone writes by accident; Column stays the form for
+// columns written out, where an empty call does not compile.
+func (c *CreateTable[D]) Columns(cols []ColumnSpec) *CreateTableReady[D] {
+	n := c.core.derive()
+	n.columns = append(n.columns, cols...)
+	return &CreateTableReady[D]{core: n}
+}
+
 // IfNotExists makes the statement do nothing when the table exists.
 func (c *CreateTableReady[D]) IfNotExists() *CreateTableReady[D] {
 	n := c.core.derive()
@@ -122,11 +148,21 @@ func (c *CreateTableReady[D]) Clause(cs ...TableClause[D]) *CreateTableReady[D] 
 // CREATE TABLE into a larger script, as SQLite's table rebuild does.
 func (c *CreateTableReady[D]) Table() expr.Table { return c.core.table }
 
-// Build renders the statement. Every value in it is a literal, so the Script
-// carries no arguments.
+// Build renders the statement, followed by one CREATE INDEX per index it
+// carries, in the order Index was given them: the CREATE TABLE is always the
+// first statement of the Script, which a builder composing it into a larger
+// script, SQLite's table rebuild, relies on. Every value in it is a literal,
+// so the Script carries no arguments.
 func (c *CreateTableReady[D]) Build() (Script, error) {
-	if c.core.table.Name == "" || len(c.core.columns) == 0 {
+	if c.core.table.Name == "" {
 		return nil, ErrZeroValue
+	}
+	if len(c.core.columns) == 0 {
+		return nil, ErrNoColumns
+	}
+	indexes, err := c.core.buildIndexes()
+	if err != nil {
+		return nil, err
 	}
 	a, err := inlineArgs(c.core.dialect)
 	if err != nil {
@@ -137,7 +173,7 @@ func (c *CreateTableReady[D]) Build() (Script, error) {
 	if err := a.Err(); err != nil {
 		return nil, err
 	}
-	return Script{{SQL: b.String(), Transactional: true}}, nil
+	return append(Script{{SQL: b.String(), Transactional: true}}, indexes...), nil
 }
 
 func (c createCore[D]) write(b *strings.Builder, a *render.Args) {
@@ -292,6 +328,9 @@ func (c createCore[D]) checkWhole(a *render.Args) bool {
 		}
 		if desc == nil {
 			d, err := c.describe()
+			if err == nil {
+				err = c.describeIndexes(&d)
+			}
 			if err != nil {
 				a.Fail(err)
 				return false

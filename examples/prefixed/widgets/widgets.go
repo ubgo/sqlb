@@ -114,70 +114,93 @@ func (t Tables) emailKey() string   { return t.Accounts.Name + "_email_key" }
 func (t Tables) teamIndex() string  { return t.Members.Name + "_team_idx" }
 func (t Tables) ownerIndex() string { return t.Members.Name + "_owner_idx" }
 
-// indexStmt is a CREATE INDEX and the schema.Index it creates. Each index is
-// written once, below, and used both by the migration that creates it and by
-// the declaration's description, so the two cannot disagree about its
-// columns, its order or its predicate.
+// indexStmt is a CREATE INDEX, what a migration runs. Each index is written
+// once, below, for each engine, and used both by the migration that creates it
+// and by the declaration, whose CREATE TABLE carries it, so the two cannot
+// disagree about its columns, its order or its predicate.
 type indexStmt interface {
 	Build() (ddl.Script, error)
-	Describe() (schema.Index, error)
 }
 
-// emailIndex is the unique index ON CONFLICT names.
+// The unique index ON CONFLICT names.
+func (t Tables) pgEmailIndex() *pg.CreateIndexReady {
+	return pg.CreateIndex(pg.Index{Name: t.emailKey()}, t.Accounts).Unique().IfNotExists().OnColumns(t.AccountEmail)
+}
+
+func (t Tables) liteEmailIndex() *sqlite.CreateIndexReady {
+	return sqlite.CreateIndex(sqlite.Index{Name: t.emailKey()}, t.Accounts).Unique().IfNotExists().OnColumns(t.AccountEmail)
+}
+
+// A team's members.
+func (t Tables) pgTeamIndex() *pg.CreateIndexReady {
+	return pg.CreateIndex(pg.Index{Name: t.teamIndex()}, t.Members).IfNotExists().OnColumns(t.MemberTeam)
+}
+
+func (t Tables) liteTeamIndex() *sqlite.CreateIndexReady {
+	return sqlite.CreateIndex(sqlite.Index{Name: t.teamIndex()}, t.Members).IfNotExists().OnColumns(t.MemberTeam)
+}
+
+// A partial index: a team's owners, a handful of rows among many members, so
+// only those rows are indexed.
+func (t Tables) pgOwnerIndex() *pg.CreateIndexReady {
+	return pg.CreateIndex(pg.Index{Name: t.ownerIndex()}, t.Members).IfNotExists().
+		OnColumns(t.MemberTeam).Where(sqlb.Eq(t.MemberRole, "owner"))
+}
+
+func (t Tables) liteOwnerIndex() *sqlite.CreateIndexReady {
+	return sqlite.CreateIndex(sqlite.Index{Name: t.ownerIndex()}, t.Members).IfNotExists().
+		OnColumns(t.MemberTeam).Where(sqlb.Eq(t.MemberRole, "owner"))
+}
+
+// emailIndex, teamIndexStmt and ownerIndexStmt pick the engine's index for a
+// migration.
 func (t Tables) emailIndex(e Engine) indexStmt {
 	if e == SQLite {
-		return sqlite.CreateIndex(sqlite.Index{Name: t.emailKey()}, t.Accounts).Unique().IfNotExists().On(sqlite.IndexKey(t.AccountEmail))
+		return t.liteEmailIndex()
 	}
-	return pg.CreateIndex(pg.Index{Name: t.emailKey()}, t.Accounts).Unique().IfNotExists().On(pg.IndexKey(t.AccountEmail))
+	return t.pgEmailIndex()
 }
 
-// teamIndexStmt lists a team's members.
 func (t Tables) teamIndexStmt(e Engine) indexStmt {
 	if e == SQLite {
-		return sqlite.CreateIndex(sqlite.Index{Name: t.teamIndex()}, t.Members).IfNotExists().On(sqlite.IndexKey(t.MemberTeam))
+		return t.liteTeamIndex()
 	}
-	return pg.CreateIndex(pg.Index{Name: t.teamIndex()}, t.Members).IfNotExists().On(pg.IndexKey(t.MemberTeam))
+	return t.pgTeamIndex()
 }
 
-// ownerIndexStmt is a partial index: a team's owners, a handful of rows among
-// many members, so only those rows are indexed.
 func (t Tables) ownerIndexStmt(e Engine) indexStmt {
 	if e == SQLite {
-		return sqlite.CreateIndex(sqlite.Index{Name: t.ownerIndex()}, t.Members).IfNotExists().
-			On(sqlite.IndexKey(t.MemberTeam)).Where(sqlb.Eq(t.MemberRole, "owner"))
+		return t.liteOwnerIndex()
 	}
-	return pg.CreateIndex(pg.Index{Name: t.ownerIndex()}, t.Members).IfNotExists().
-		On(pg.IndexKey(t.MemberTeam)).Where(sqlb.Eq(t.MemberRole, "owner"))
+	return t.pgOwnerIndex()
 }
 
 // Declaration is the library's tables as they are now: one CREATE TABLE per
-// table and the indexes beside it, rendered for engine. Describe on these is
-// the schema.Table the live database is checked against (see Describe); a
-// fresh database is never created from them directly, but from Migrations,
-// and the tests prove the two end in the same schema.
+// table, carrying its indexes, rendered for engine. Describe on these is the
+// schema.Table the live database is checked against, the indexes included
+// (see Describe); a fresh database is never created from them directly, but
+// from Migrations, and the tests prove the two end in the same schema.
 func (t Tables) Declaration(e Engine) ([]Describer, error) {
-	accountIndexes := []indexStmt{t.emailIndex(e)}
-	memberIndexes := []indexStmt{t.teamIndexStmt(e), t.ownerIndexStmt(e)}
 	switch e {
 	case Postgres:
 		return []Describer{
-			indexed{pg.CreateTable(t.Accounts).
+			pg.CreateTable(t.Accounts).
 				Column(t.defID, t.defEmail, t.defActive, t.defCreatedAt, t.defBirthday, t.defProfile, t.defAvatar).
-				Clause(pg.PrimaryKey(t.AccountID)), accountIndexes},
-			indexed{pg.CreateTable(t.Members).
+				Clause(pg.PrimaryKey(t.AccountID)).Index(t.pgEmailIndex()),
+			pg.CreateTable(t.Members).
 				Column(t.defMemberAccount, t.defTeam, t.defRole).
-				Clause(pg.PrimaryKey(t.MemberAccountID, t.MemberTeam), pg.References(t.MemberAccountID, t.AccountID).OnDelete(pg.RefCascade)),
-				memberIndexes},
+				Clause(pg.PrimaryKey(t.MemberAccountID, t.MemberTeam), pg.References(t.MemberAccountID, t.AccountID).OnDelete(pg.RefCascade)).
+				Index(t.pgTeamIndex(), t.pgOwnerIndex()),
 		}, nil
 	case SQLite:
 		return []Describer{
-			indexed{sqlite.CreateTable(t.Accounts).
+			sqlite.CreateTable(t.Accounts).
 				Column(t.defID, t.defEmail, t.defActive, t.defCreatedAt, t.defBirthday, t.defProfile, t.defAvatar).
-				Clause(sqlite.PrimaryKey(t.AccountID)), accountIndexes},
-			indexed{sqlite.CreateTable(t.Members).
+				Clause(sqlite.PrimaryKey(t.AccountID)).Index(t.liteEmailIndex()),
+			sqlite.CreateTable(t.Members).
 				Column(t.defMemberAccount, t.defTeam, t.defRole).
-				Clause(sqlite.PrimaryKey(t.MemberAccountID, t.MemberTeam), sqlite.References(t.MemberAccountID, t.AccountID).OnDelete(sqlite.RefCascade)),
-				memberIndexes},
+				Clause(sqlite.PrimaryKey(t.MemberAccountID, t.MemberTeam), sqlite.References(t.MemberAccountID, t.AccountID).OnDelete(sqlite.RefCascade)).
+				Index(t.liteTeamIndex(), t.liteOwnerIndex()),
 		}, nil
 	}
 	return nil, ErrEngine
@@ -188,31 +211,6 @@ func (t Tables) Declaration(e Engine) ([]Describer, error) {
 type Describer interface {
 	Build() (ddl.Script, error)
 	Describe() (schema.Table, error)
-}
-
-// indexed adds the table's separately created indexes to its description,
-// because CREATE TABLE describes only the keys written inside it. Each index
-// describes itself, predicate and key order included.
-type indexed struct {
-	create  Describer
-	indexes []indexStmt
-}
-
-func (x indexed) Build() (ddl.Script, error) { return x.create.Build() }
-
-func (x indexed) Describe() (schema.Table, error) {
-	d, err := x.create.Describe()
-	if err != nil {
-		return schema.Table{}, err
-	}
-	for _, ix := range x.indexes {
-		desc, err := ix.Describe()
-		if err != nil {
-			return schema.Table{}, err
-		}
-		d.Indexes = append(d.Indexes, desc)
-	}
-	return d, nil
 }
 
 // Describe is every table as schema describes it, derived from the

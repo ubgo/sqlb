@@ -129,7 +129,7 @@ Releases are cut with [volt](https://github.com/ubgo/voltkit/tree/main/apps/volt
 
 <!-- BEGIN GENERATED TASKS -->
 
-Generated from `Taskfile.yml` by `python3 scripts/gen-commands-doc.py`; `task docs:commands` fails when it is stale. 53 tasks.
+Generated from `Taskfile.yml` by `python3 scripts/gen-commands-doc.py`; `task docs:commands` fails when it is stale. 54 tasks.
 
 `MODULES` is `. contrib/driver-sqlite contrib/driver-sqlite/enginetest contrib/driver-pgx contrib/driver-pgx/enginetest contrib/driver-mysql contrib/driver-mysql/enginetest contrib/vet contrib/vet/enginetest contrib/vet/cmd/sqlb contrib/migrate contrib/migrate/enginetest contrib/debug contrib/structbind contrib/structbind/enginetest`; a task that says *for each MODULE* runs its step in each of those directories.
 
@@ -607,6 +607,14 @@ Variables, each overridable on the command line as `task test:pg18 NAME=value`:
 
 ```sh
 SQLB_PG_DSN='{{.PG18_DSN}}' go test -race -count=1 ./contrib/driver-pgx/... ./contrib/driver-pgx/enginetest/... ./contrib/vet/... ./contrib/vet/enginetest/... ./contrib/migrate/... ./contrib/migrate/enginetest/...
+```
+
+### `task test:pooler`
+
+Run contrib/migrate's connection pooler proof - the test starts Postgres 17 and PgBouncer (transaction mode) in Docker itself, removes them after, and skips without Docker
+
+```sh
+testlock go test -race -count=1 -run 'TestLedger_BehindATransactionPooler|TestLocks_OnPostgres' ./contrib/migrate/enginetest/...
 ```
 
 ### `task test:race`

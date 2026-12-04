@@ -39,7 +39,10 @@ type RebuildQuery struct{ old sqlb.Table }
 func Rebuild(old sqlb.Table) *RebuildQuery { return &RebuildQuery{old: old} }
 
 // Into gives the new table's definition. Its table must have another name,
-// which the rebuild renames to the old one at the end.
+// which the rebuild renames to the old one at the end. Indexes the definition
+// carries, declared on that other name, are created after the old table is
+// dropped and before the rename, so they may reuse the old indexes' names and
+// end up on the renamed table.
 func (x *RebuildQuery) Into(def *CreateTableReady) *RebuildStatement {
 	return &RebuildStatement{old: x.old, def: def}
 }
@@ -108,11 +111,18 @@ func (x *RebuildStatement) Build() (ddl.Script, error) {
 	}
 	off, _ := ForeignKeys(false).Build()
 	on, _ := ForeignKeys(true).Build()
-	out := ddl.Script{off[0]}
-	out = append(out, created...)
+	// created is the CREATE TABLE and then the indexes the definition carries,
+	// in that order (ddl.CreateTableReady.Build). The indexes go after the old
+	// table is dropped: SQLite's index names are per schema, so the old
+	// table's indexes of the same names would refuse them before that, and
+	// the rename that follows carries them to the old name.
+	out := ddl.Script{off[0], created[0]}
 	out = append(out,
 		ddl.Statement{SQL: "INSERT INTO " + d.QuoteIdent(newT.Name) + " (" + strings.Join(names, ", ") + ") " + sel.String(), Transactional: true},
 		ddl.Statement{SQL: "DROP TABLE " + d.QuoteIdent(x.old.Name), Transactional: true},
+	)
+	out = append(out, created[1:]...)
+	out = append(out,
 		ddl.Statement{SQL: "ALTER TABLE " + d.QuoteIdent(newT.Name) + " " + kwRenameTo + " " + d.QuoteIdent(x.old.Name), Transactional: true},
 	)
 	for _, b := range x.recreate {
