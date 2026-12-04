@@ -8,6 +8,7 @@ import (
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/schema"
 )
 
 const (
@@ -319,10 +320,16 @@ func DropCollation(c Collation) *DropObjectStatement {
 }
 
 // ColumnCollation gives a text column a declared collation, qualified by its
-// schema; ColumnCollate takes a built-in collation's name.
+// schema; ColumnCollate takes a built-in collation's name. It describes the
+// column's collation as schema.name, or the name alone when c has no schema.
 func ColumnCollation[T collatable](col sqlb.Expr[T], c Collation) ddl.ColumnClause[Dialect] {
-	return ddl.NewRankedColumnClause[Dialect](colRankCollate, col, ddl.PartAfterType, func(a *sqlb.Args) string {
+	return ddl.NewDescribedColumnClause[Dialect](colRankCollate, col, ddl.PartAfterType, func(a *sqlb.Args) string {
 		return kwCollate + " " + qualified(a.Dialect(), c.Schema, c.Name)
+	}, func(sc *schema.Column, _ *sqlb.Args) {
+		sc.Collation = c.Name
+		if c.Schema != "" {
+			sc.Collation = c.Schema + "." + c.Name
+		}
 	})
 }
 

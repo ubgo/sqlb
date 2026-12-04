@@ -17,6 +17,7 @@ It **describes only**. No DDL, no database connection, no migration. A migration
 - [Nullability](#nullability)
 - [The Raw escape hatch](#the-raw-escape-hatch)
 - [Indexes](#indexes)
+- [Checks, identity, generated columns and collation](#checks-identity-generated-columns-and-collation)
 - [Foreign keys](#foreign-keys)
 - [Assembling a Set](#assembling-a-set)
 - [What assembly catches](#what-assembly-catches)
@@ -208,6 +209,35 @@ Indexes: []schema.Index{
 ```
 
 An index that sets neither means what it always meant. A nil `Orders` is "not stated": `contrib/vet` does not judge that index's order, so a description written before the field existed is compared exactly as before. An empty `Where` is "not partial". Nobody needs to write either by hand: `Describe` on an engine's `CREATE INDEX` (`pg.CreateIndex`, `sqlite.CreateIndex`, `mysql.CreateIndex`) returns the `schema.Index` with every key's order and the predicate exactly as `Build` writes it, and a `CREATE TABLE` that carries the index through `Index` lists it in its own description. `Validate` reports an `Orders` whose length differs from `Columns` and a direction or nulls value the package does not define.
+
+An index whose definition `schema.Index` cannot hold, one with an expression key or an operator class, or a MySQL `FULLTEXT` or `SPATIAL` index, is named in `Table.EngineIndexes`, an `EngineIndexRef` holding the name and nothing else. The definition stays the engine's; the name is there so a tool comparing the table with a database knows the index was declared and matches it by name instead of judging it undeclared. A `CREATE TABLE` that carries such an index, or writes a MySQL `FULLTEXT` key inside the statement, names it there when it is described.
+
+## Checks, identity, generated columns and collation
+
+Four more things a table can declare, each a field whose zero value means what the table meant before the field existed, so a declaration that never sets one is unchanged:
+
+```go
+schema.Table{
+	Name: "items",
+	Columns: []schema.Column{
+		{Name: "id", Type: schema.TypeBigInt, Identity: schema.IdentityAlways},
+		{Name: "price", Type: schema.TypeBigInt},
+		{Name: "double_price", Type: schema.TypeBigInt, Nullable: true,
+			Generated: schema.Generated{Expr: `("price" * 2)`, Stored: true}},
+		{Name: "code", Type: schema.TypeText, Collation: "C"},
+	},
+	PrimaryKey:    []string{"id"},
+	Checks:        []schema.Check{{Name: "items_price_ok", Expr: `"price" > 0`}},
+	EngineIndexes: []schema.EngineIndexRef{{Name: "items_code_lower"}},
+}
+```
+
+- `Column.Identity` is an `IdentityKind`: `IdentityNone`, the zero value, for a column the application writes; `IdentityByDefault` for one the engine numbers unless an `INSERT` gives a value, a Postgres `BY DEFAULT` identity or a MySQL `AUTO_INCREMENT`; `IdentityAlways` for a Postgres identity that refuses one.
+- `Column.Generated` is a `Generated`: `Expr`, the expression as the engine's SQL with bare columns, and `Stored`, false for a virtual column computed when read. An empty `Expr` is a column that is not generated.
+- `Column.Collation` is the collation the definition states, by the engine's name, `schema.name` when it was declared with a schema. Empty means the definition states none, and a comparison does not judge it, as a nil `Orders` is not judged.
+- `Table.Checks` is the named `CHECK` constraints, each a `Check` with a `Name` and the predicate as `Expr`. It says which rule is declared under which name; whether the engine enforces it (Postgres 18 and MySQL can declare one `NOT ENFORCED`) and whether a Postgres child table inherits it are not described.
+
+Nobody needs to write these by hand either: `Describe` on a `CREATE TABLE` fills them from the statement's own clauses, each expression exactly as `Build` writes it (see [ddl](../ddl/README.md#describing-a-table)). `Validate` reports an unknown identity kind, a stored generated column with no expression, a column that is both an identity and generated, a default on a column whose value the engine supplies, a check with no name or no expression or a name used twice, and an engine index with no name or a name another index has.
 
 ## Foreign keys
 
@@ -487,6 +517,6 @@ table "broken" declares column "id" twice
 table "broken" has primary key column "absent" that it does not declare
 ```
 
-A schema is usually written in one sitting, and being told about one typo only to discover the next is the slowest possible way to find four mistakes. `Set.Validate` runs it for every table and adds the cross-table checks.
+A schema is usually written in one sitting, and being told about one typo only to discover the next is the slowest possible way to find four mistakes. `Set.Validate` runs it for every table and adds the cross-table checks. The checks, identities, generated columns and engine indexes are validated in the same pass (see [Checks, identity, generated columns and collation](#checks-identity-generated-columns-and-collation)).
 
 `Col` and `MustCol` run a second check, per column and at the moment a typed column is declared: they return `ErrTypeMismatch` when the Go type asked for cannot hold what the column declares, which includes asking for a pointer type on a `NOT NULL` column and asking for a `string` where the declaration says `TypeInt`. A `Raw` column is not checked, because this package does not know what an engine's own spelling means; that is the stated cost of the escape hatch.

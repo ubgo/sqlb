@@ -16,8 +16,9 @@ import (
 //   - a CREATE TABLE option made with NewTableClause or NewTableClauseOn at
 //     PositionOption, in pg or mysql, rather than NewOptionClause;
 //   - a Postgres column clause at PartAfterType made with NewColumnClause
-//     rather than NewRankedColumnClause, since Postgres fixes STORAGE,
-//     COMPRESSION and COLLATE to that order;
+//     rather than NewRankedColumnClause, or with NewDescribedColumnClause and
+//     a rank of 0, since Postgres fixes STORAGE, COMPRESSION and COLLATE to
+//     that order;
 //   - a type whose Position method returns PositionOption and which has no
 //     OptionRank method, which is how mysql.Partitioning is ranked.
 //
@@ -32,7 +33,7 @@ import (
 // vacuously ever after.
 func TestOptionRank_EveryOrderSensitiveClauseIsRanked(t *testing.T) {
 	unrankedOption := regexp.MustCompile(`ddl\.NewTableClause(?:On)?\s*\[\s*Dialect\s*\]\s*\(\s*ddl\.PositionOption`)
-	unrankedAfterType := regexp.MustCompile(`ddl\.NewColumnClause\s*\[\s*Dialect\s*\]\s*\([^)]*ddl\.PartAfterType`)
+	unrankedAfterType := regexp.MustCompile(`ddl\.New(?:ColumnClause\s*\[\s*Dialect\s*\]\s*\(|DescribedColumnClause\s*\[\s*Dialect\s*\]\s*\(\s*0\s*,)[^)]*ddl\.PartAfterType`)
 	ranked := regexp.MustCompile(`ddl\.New(?:OptionClause(?:On)?|RankedColumnClause)\s*\[`)
 	// A receiver is "(T)", "(*T)", "(r T)" or "(r *T)". The receiver name, when
 	// present, must be followed by whitespace, so a lone type is captured

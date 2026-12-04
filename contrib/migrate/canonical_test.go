@@ -20,7 +20,7 @@ import (
 
 // The canonical encoding is written into every database's ledger and can
 // never change once released, so these tests pin it byte for byte and hold
-// the encoder to every field of the five schema types it reads.
+// the encoder to every field of the schema types it reads.
 //
 // The fixtures live in testdata/canonical:
 //
@@ -36,7 +36,7 @@ import (
 // The pinned checksums. checksumFrozen may never change.
 const (
 	checksumFrozen  = "d1:d5cf583559b290991f3b46f09c7519567e5d55b1799eb46a97f80bdf4a813e4c"
-	checksumFull    = checksumFrozen
+	checksumFull    = "d1:4ba0236f27f56da5fd7f0cb290c0c20da61515cbf8ba3bd425653a21ae9d4bd1"
 	checksumMinimal = "d1:a21c07a4ede6042b99395977c501cf7cbc2e43d0dd0569bc258ec0e821edf4a0"
 )
 
@@ -99,9 +99,41 @@ func frozenDefinition() []schema.Table {
 
 // fullDefinition uses every field the encoder writes today. It starts equal
 // to frozenDefinition; a PR that encodes a new schema field sets it here and
-// appends its lines to v1-full.txt, leaving frozenDefinition alone.
+// adds its lines to v1-full.txt, leaving frozenDefinition alone.
+//
+// Added with the fields for checks, identities, generated columns, collations
+// and engine indexes: an identity of each kind, a stored and a virtual
+// generated column, a collation, a check on two tables and an engine index.
 func fullDefinition() []schema.Table {
-	return frozenDefinition()
+	tables := frozenDefinition()
+	for i := range tables {
+		t := &tables[i]
+		switch t.Name {
+		case "widgets":
+			setColumn(t, "id", func(c *schema.Column) { c.Identity = schema.IdentityAlways })
+			setColumn(t, "name", func(c *schema.Column) { c.Collation = "C" })
+			t.Checks = []schema.Check{{Name: "widgets_name_ok", Expr: `"name" <> ''`}}
+			t.EngineIndexes = []schema.EngineIndexRef{{Name: "widgets_name_trgm"}}
+		case "audit":
+			setColumn(t, "n", func(c *schema.Column) { c.Identity = schema.IdentityByDefault })
+			setColumn(t, "score", func(c *schema.Column) { c.Generated = schema.Generated{Expr: `("n" * 2)`, Stored: true} })
+			setColumn(t, "seen", func(c *schema.Column) { c.Generated = schema.Generated{Expr: `("n" > 0)`} })
+		case "orders":
+			t.Checks = []schema.Check{{Name: "orders_total_ok", Expr: `"total" >= 0`}, {Name: "orders_note_ok", Expr: `"note" <> E'a\b'`}}
+		}
+	}
+	return tables
+}
+
+// setColumn applies f to the column of t named name.
+func setColumn(t *schema.Table, name string, f func(*schema.Column)) {
+	for i := range t.Columns {
+		if t.Columns[i].Name == name {
+			f(&t.Columns[i])
+			return
+		}
+	}
+	panic("fullDefinition: no column " + name)
 }
 
 // minimalDefinition is the zero-value case: one column with only a name and
@@ -163,6 +195,8 @@ func TestCanonicalEncoding_IsTheSameInAnyDeclarationOrder(t *testing.T) {
 			shuffle(r, tables[i].Columns)
 			shuffle(r, tables[i].Indexes)
 			shuffle(r, tables[i].ForeignKeys)
+			shuffle(r, tables[i].Checks)
+			shuffle(r, tables[i].EngineIndexes)
 		}
 		if got := mustEncode(t, postgres.Dialect{}, tables); got != want {
 			t.Fatalf("run %d: the encoding depends on declaration order\n--- got\n%s--- want\n%s", run, got, want)
@@ -188,22 +222,38 @@ type canonicalField struct {
 // it, so a field schema gains is a decision, never an omission.
 var canonicalFields = map[reflect.Type]map[string]canonicalField{
 	reflect.TypeFor[schema.Table](): {
-		"Name":        {how: "path"},
-		"Schema":      {how: "path"},
-		"Alias":       {how: "skipped", reason: "it names the table in queries and is not part of what the database holds"},
-		"Columns":     {how: "line", wire: "column"},
-		"PrimaryKey":  {how: "line", wire: "primary_key"},
-		"Indexes":     {how: "line", wire: "index"},
-		"ForeignKeys": {how: "line", wire: "foreign_key"},
-		"Comment":     {how: "line", wire: "comment"},
+		"Name":          {how: "path"},
+		"Schema":        {how: "path"},
+		"Alias":         {how: "skipped", reason: "it names the table in queries and is not part of what the database holds"},
+		"Columns":       {how: "line", wire: "column"},
+		"PrimaryKey":    {how: "line", wire: "primary_key"},
+		"Indexes":       {how: "line", wire: "index"},
+		"ForeignKeys":   {how: "line", wire: "foreign_key"},
+		"Comment":       {how: "line", wire: "comment"},
+		"Checks":        {how: "line", wire: "check"},
+		"EngineIndexes": {how: "line", wire: "engine_index"},
 	},
 	reflect.TypeFor[schema.Column](): {
-		"Name":     {how: "path"},
-		"Type":     {how: "line", wire: "type"},
-		"Nullable": {how: "line", wire: "nullable"},
-		"Default":  {how: "line", wire: "default"},
-		"Raw":      {how: "line", wire: "raw"},
-		"Comment":  {how: "line", wire: "comment"},
+		"Name":      {how: "path"},
+		"Type":      {how: "line", wire: "type"},
+		"Nullable":  {how: "line", wire: "nullable"},
+		"Default":   {how: "line", wire: "default"},
+		"Raw":       {how: "line", wire: "raw"},
+		"Comment":   {how: "line", wire: "comment"},
+		"Identity":  {how: "line", wire: "identity"},
+		"Generated": {how: "line", wire: "generated"},
+		"Collation": {how: "line", wire: "collation"},
+	},
+	reflect.TypeFor[schema.Generated](): {
+		"Expr":   {how: "value"},
+		"Stored": {how: "value"},
+	},
+	reflect.TypeFor[schema.Check](): {
+		"Name": {how: "path"},
+		"Expr": {how: "line", wire: "expr"},
+	},
+	reflect.TypeFor[schema.EngineIndexRef](): {
+		"Name": {how: "path"},
 	},
 	reflect.TypeFor[schema.Index](): {
 		"Name":    {how: "path"},
@@ -229,10 +279,12 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 // kindWords maps the kind word of a path segment to the schema type it names,
 // and the table's own lines to schema.Table.
 var kindWords = map[string]reflect.Type{
-	"table":       reflect.TypeFor[schema.Table](),
-	"column":      reflect.TypeFor[schema.Column](),
-	"index":       reflect.TypeFor[schema.Index](),
-	"foreign_key": reflect.TypeFor[schema.ForeignKey](),
+	"table":        reflect.TypeFor[schema.Table](),
+	"column":       reflect.TypeFor[schema.Column](),
+	"index":        reflect.TypeFor[schema.Index](),
+	"foreign_key":  reflect.TypeFor[schema.ForeignKey](),
+	"check":        reflect.TypeFor[schema.Check](),
+	"engine_index": reflect.TypeFor[schema.EngineIndexRef](),
 }
 
 // TestCanonicalEncoding_CoversEveryField reflects over the five schema types
@@ -339,15 +391,17 @@ func TestCanonicalEncoding_UnnamedObjectsNeverMerge(t *testing.T) {
 }
 
 // TestCanonicalEncoding_RefusesWhatItCannotTellApart pins every refusal: a
-// dialect with no engine name, and two tables, columns, indexes or foreign
-// keys of one name.
+// dialect with no engine name, and two tables, columns, indexes, foreign
+// keys, checks or engine indexes of one name.
 func TestCanonicalEncoding_RefusesWhatItCannotTellApart(t *testing.T) {
 	col := []schema.Column{{Name: "id", Type: schema.TypeBigInt}}
 	cases := map[string][]schema.Table{
-		"table":       {{Name: "widgets", Schema: "app", Columns: col}, {Name: "widgets", Schema: "app", Columns: col}},
-		"column":      {{Name: "widgets", Columns: append(col, col...)}},
-		"index":       {{Name: "widgets", Columns: col, Indexes: []schema.Index{{Name: "ix", Columns: []string{"id"}}, {Name: "ix", Unique: true}}}},
-		"foreign_key": {{Name: "widgets", Columns: col, ForeignKeys: []schema.ForeignKey{{Name: "fk", RefTable: "a"}, {Name: "fk", RefTable: "b"}}}},
+		"table":        {{Name: "widgets", Schema: "app", Columns: col}, {Name: "widgets", Schema: "app", Columns: col}},
+		"column":       {{Name: "widgets", Columns: append(col, col...)}},
+		"index":        {{Name: "widgets", Columns: col, Indexes: []schema.Index{{Name: "ix", Columns: []string{"id"}}, {Name: "ix", Unique: true}}}},
+		"foreign_key":  {{Name: "widgets", Columns: col, ForeignKeys: []schema.ForeignKey{{Name: "fk", RefTable: "a"}, {Name: "fk", RefTable: "b"}}}},
+		"check":        {{Name: "widgets", Columns: col, Checks: []schema.Check{{Name: "ck", Expr: "a"}, {Name: "ck", Expr: "b"}}}},
+		"engine_index": {{Name: "widgets", Columns: col, EngineIndexes: []schema.EngineIndexRef{{Name: "ix"}, {Name: "ix"}}}},
 	}
 	for name, tables := range cases {
 		if _, err := canonicalEncoding(postgres.Dialect{}, tables); !errors.Is(err, errAmbiguousDefinition) {

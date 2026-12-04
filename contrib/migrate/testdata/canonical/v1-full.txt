@@ -5,8 +5,10 @@ table "widgets" primary_key ["id"]
 table "widgets" column "flags" type "json"
 table "widgets" column "flags" default "('{}')"
 table "widgets" column "id" type "bigint"
+table "widgets" column "id" identity "ALWAYS"
 table "widgets" column "name" type "text"
 table "widgets" column "name" comment "Unique per parent."
+table "widgets" column "name" collation "C"
 table "widgets" column "parent_id" type "bigint"
 table "widgets" column "parent_id" nullable true
 table "widgets" index "widgets_parent_name_key" columns ["parent_id" "name"]
@@ -20,11 +22,16 @@ table "widgets" foreign_key #2 columns ["parent_id"]
 table "widgets" foreign_key #2 ref_table "widgets"
 table "widgets" foreign_key #2 ref_columns ["id"]
 table "widgets" foreign_key #2 on_delete "RESTRICT"
+table "widgets" check "widgets_name_ok" expr "\"name\" <> ''"
+table "widgets" engine_index "widgets_name_trgm" declared true
 schema "app" table "audit" column "at" type "date"
 schema "app" table "audit" column "n" type "int"
+schema "app" table "audit" column "n" identity "BY DEFAULT"
 schema "app" table "audit" column "payload" type "bytes"
 schema "app" table "audit" column "score" type "float"
+schema "app" table "audit" column "score" generated {expr "(\"n\" * 2)" stored true}
 schema "app" table "audit" column "seen" type "bool"
+schema "app" table "audit" column "seen" generated {expr "(\"n\" > 0)"}
 schema "app" table "orders" comment "One order per checkout.\nNever deleted."
 schema "app" table "orders" primary_key ["id"]
 schema "app" table "orders" column "created_at" type "timestamp"
@@ -52,3 +59,5 @@ schema "app" table "orders" foreign_key "orders_widget_fk" ref_table "widgets"
 schema "app" table "orders" foreign_key "orders_widget_fk" ref_columns ["id"]
 schema "app" table "orders" foreign_key "orders_widget_fk" on_delete "SET NULL"
 schema "app" table "orders" foreign_key "orders_widget_fk" on_update "CASCADE"
+schema "app" table "orders" check "orders_note_ok" expr "\"note\" <> E'a\\b'"
+schema "app" table "orders" check "orders_total_ok" expr "\"total\" >= 0"

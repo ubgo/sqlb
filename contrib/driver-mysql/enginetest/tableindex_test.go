@@ -39,7 +39,8 @@ func tiTable() *mysql.CreateTableReady {
 // indexes twice through a runner that honours SkipIf, which is how MySQL's
 // CREATE INDEX is repeatable, proves the unique index is enforced, and reads
 // the indexes back from information_schema against the description, the
-// FULLTEXT index in the catalogue and left out of the description.
+// FULLTEXT index in the catalogue and named in the description's
+// EngineIndexes rather than its Indexes.
 func TestTask_CreateATableWithItsIndexesOnMySQL(t *testing.T) {
 	db := openOrSkip(t)
 	ctx := context.Background()
@@ -104,7 +105,7 @@ func TestTask_CreateATableWithItsIndexesOnMySQL(t *testing.T) {
 		}
 		got[name] = cols + map[bool]string{true: " unique", false: ""}[nonUnique == 0]
 	}
-	if !fulltext || len(want) != 2 || !reflect.DeepEqual(got, want) {
-		t.Fatalf("catalogue %v (fulltext %v)\ndescribed %v", got, fulltext, want)
+	if !fulltext || len(want) != 2 || !reflect.DeepEqual(got, want) || len(d.EngineIndexes) != 1 || d.EngineIndexes[0].Name != "ti_widgets_note" {
+		t.Fatalf("catalogue %v (fulltext %v)\ndescribed %v, engine indexes %+v", got, fulltext, want, d.EngineIndexes)
 	}
 }

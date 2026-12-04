@@ -6,6 +6,7 @@ import (
 
 	"github.com/ubgo/sqlb/expr"
 	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
 )
 
 // Constraint is a table constraint every engine writes the same way. Only a
@@ -70,6 +71,16 @@ type check struct {
 
 // ClauseTable is the check's table, for the statement's table check.
 func (c check) ClauseTable() expr.Table { return c.c.Table }
+
+// DescribeRendered adds the check to the table's description, its predicate
+// written as WriteConstraint writes it.
+func (c check) DescribeRendered(t *schema.Table, a *render.Args) {
+	if !c.c.Valid() || c.pred == nil {
+		a.Fail(ErrZeroValue)
+		return
+	}
+	t.Checks = append(t.Checks, schema.Check{Name: c.c.Name, Expr: a.Bare(func() string { return expr.PredicateSQL(c.pred, a) })})
+}
 
 func (c check) WriteConstraint(b *strings.Builder, a *render.Args) {
 	if !c.c.Valid() || c.pred == nil {

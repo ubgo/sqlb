@@ -7,6 +7,7 @@ import (
 
 	"github.com/ubgo/sqlb/expr"
 	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
 )
 
 // ColumnRef is a column a clause names, whatever its Go type. Every expr.Expr
@@ -140,6 +141,19 @@ func NewRankedColumnClause[D render.Dialect](rank OptionRank, target ColumnRef, 
 	return columnClause[D]{target: target, part: part, rank: rank, render: render}
 }
 
+// NewDescribedColumnClause is NewColumnClause for a clause that changes its
+// column's description, an identity, a generated expression or a collation:
+// describe is called with the description of the column the clause names,
+// and with the statement's Args in bare mode, so an expression it writes into
+// the description is the text render writes into the statement. A rank of
+// zero leaves the clause unranked, as NewColumnClause does; any other rank
+// orders it as NewRankedColumnClause does. It is one constructor rather than
+// a described twin of each, because a clause's rank and its description are
+// independent facts about it.
+func NewDescribedColumnClause[D render.Dialect](rank OptionRank, target ColumnRef, part ColumnPart, render func(a *render.Args) string, describe func(c *schema.Column, a *render.Args)) ColumnClause[D] {
+	return describedColumnClause[D]{columnClause: columnClause[D]{target: target, part: part, rank: rank, render: render}, describe: describe}
+}
+
 // NewTableClauseOn makes a TableClause that names columns of the statement's
 // own table, so the statement checks each exists.
 func NewTableClauseOn[D render.Dialect](pos Position, cols []ColumnRef, render func(a *render.Args) string) TableClause[D] {
@@ -166,6 +180,22 @@ func (columnClause[D]) TableClauseOf(D)                               {}
 func (c columnClause[D]) Target() ColumnRef                           { return c.target }
 func (c columnClause[D]) Part() ColumnPart                            { return c.part }
 func (c columnClause[D]) OptionRank() OptionRank                      { return c.rank }
+
+// describedColumnClause is a column clause with its description. It embeds
+// the clause's struct, not the ColumnClause interface, so the rank the clause
+// was made with is still read by the statement's sort.
+type describedColumnClause[D render.Dialect] struct {
+	columnClause[D]
+	describe func(c *schema.Column, a *render.Args)
+}
+
+func (c describedColumnClause[D]) DescribeColumnClause(col *schema.Column, a *render.Args) {
+	if c.describe == nil {
+		a.Fail(ErrZeroValue)
+		return
+	}
+	c.describe(col, a)
+}
 
 type namingClause[D render.Dialect] struct {
 	tableClause[D]

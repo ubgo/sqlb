@@ -330,6 +330,8 @@ sqlite.References(DocAuthor, AuthorID).Deferrable(sqlite.DeferrableInitiallyDefe
 
 Only `DeferrableInitiallyDeferred` changes anything — it moves the check to `COMMIT`, so a batch may leave a reference dangling in the middle and repair it before the end. `NotDeferrable` is the default and `DeferrableInitiallyImmediate` means the same thing at run time; they exist because the spelling is recorded in the schema and read back by anything reading `sqlite_schema`. `Deferred()` is the shorthand for the one that matters.
 
+**What a `CREATE TABLE` describes.** `CreateTable(t)....Describe()` returns the `schema.Table` the statement creates (see [Describing a table](../ddl/README.md#describing-a-table)). Beyond the keys and references, `ColumnCollate` sets the column's `Collation` to `BINARY`, `NOCASE` or `RTRIM`; `GeneratedStored` and `GeneratedVirtual` set its `Generated`, the expression as `Build` writes it, and the column is described nullable, because no `NOT NULL` is written on a generated column; a `ddl.Check` is a `schema.Check`; and an expression index the table carries is named in `EngineIndexes`. `AutoincrementKey` describes the primary key and no identity, since SQLite has none: a rowid is assigned with or without it. `NotNullOnConflict`, `Strict`, `WithoutRowID` and `Temporary` describe nothing.
+
 ## Refusing a row from a trigger
 
 `RAISE` is how a trigger enforces a constraint a `CHECK` cannot express — one that looks at another table, or at the old and new row together:

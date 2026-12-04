@@ -1,6 +1,7 @@
 package pg
 
 import (
+	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/schema"
 )
@@ -51,4 +52,15 @@ func (f ForeignKeyClause) DescribeInto(t *schema.Table) {
 		RefTable: ddl.RefTableName(target.Schema, target.Name), RefColumns: names(refs),
 		OnDelete: schemaAction(f.onDelete), OnUpdate: schemaAction(f.onUpdate),
 	})
+}
+
+// DescribeRendered adds the check, its predicate written as in the statement.
+// Whether it is NO INHERIT or NOT ENFORCED is not described; see schema.Check.
+func (c CheckClause) DescribeRendered(t *schema.Table, a *sqlb.Args) {
+	d, ok := c.c.(ddl.RenderingDescriber)
+	if !ok {
+		a.Fail(ddl.ErrZeroValue)
+		return
+	}
+	d.DescribeRendered(t, a)
 }

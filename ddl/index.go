@@ -106,10 +106,12 @@ func (c createCore[D]) buildIndexes() (Script, error) {
 
 // describeIndexes adds the description of each carried index to t, in the
 // order they were given. An index schema.Index has no place for, one with an
-// expression key or a MySQL FULLTEXT index, is left out, as a CHECK and an
-// inline FULLTEXT key are: the index's own Describe reports ErrNotDescribable
-// for it, and a table description is not wrong for omitting what it cannot
-// say. Any other error is the index's and fails the description.
+// expression key or a MySQL FULLTEXT index, is named in t.EngineIndexes
+// rather than described: the index's own Describe reports ErrNotDescribable
+// for it, and a description that called it something it is not would be
+// wrong, while one that left it out entirely would let a tool comparing the
+// table with a live database judge the index undeclared. Any other error is
+// the index's and fails the description.
 func (c createCore[D]) describeIndexes(t *schema.Table) error {
 	for _, ix := range c.indexes {
 		if ix == nil {
@@ -117,6 +119,7 @@ func (c createCore[D]) describeIndexes(t *schema.Table) error {
 		}
 		d, err := ix.Describe()
 		if errors.Is(err, ErrNotDescribable) {
+			t.EngineIndexes = append(t.EngineIndexes, schema.EngineIndexRef{Name: ix.IndexName()})
 			continue
 		}
 		if err != nil {

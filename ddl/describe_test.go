@@ -3,6 +3,7 @@ package ddl_test
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,6 +82,12 @@ func TestDescribe_FailsWhereBuildWould(t *testing.T) {
 		"a key on an undefined column": ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(id)).Clause(undefined),
 		"an unknown position": ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(id)).
 			Clause(ddl.NewTableClause[postgres.Dialect](ddl.Position(99), func(*render.Args) string { return "X" })),
+		"a default on a generated column": ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(nick).Default(nil)).
+			Clause(ddl.NewDescribedColumnClause[postgres.Dialect](0, nick, ddl.PartComputed,
+				func(*render.Args) string { return `GENERATED ALWAYS AS ('x') STORED` },
+				func(c *schema.Column, _ *render.Args) { c.Generated = schema.Generated{Expr: "'x'", Stored: true} })),
+		"a check of another table": ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(id)).
+			Constraint(ddl.Check(ddl.TableConstraint{Table: sessions, Name: "sessions_ok"}, expr.Eq(sUserID, 1))),
 	} {
 		_, buildErr := stmt.Build()
 		if buildErr == nil {
@@ -89,5 +96,99 @@ func TestDescribe_FailsWhereBuildWould(t *testing.T) {
 		if _, err := stmt.Describe(); !errors.Is(err, buildErr) && (err == nil || err.Error() != buildErr.Error()) {
 			t.Errorf("%s: Describe returned %v, Build %v", name, err, buildErr)
 		}
+	}
+}
+
+// TestDescribe_ChecksAreWrittenAsTheStatementWritesThem pins that a ddl.Check
+// is described by its name and its predicate, rendered in the statement's own
+// dialect with columns bare: the same backslash is E'...' on Postgres and a
+// plain literal on SQLite, exactly as each Build writes it.
+func TestDescribe_ChecksAreWrittenAsTheStatementWritesThem(t *testing.T) {
+	con := ddl.TableConstraint{Table: users, Name: "users_email_ok"}
+	ck := ddl.Check(con, expr.Eq(email, `a\b`))
+	for _, tc := range []struct {
+		name string
+		desc func() (schema.Table, error)
+		sql  func() (ddl.Script, error)
+		want string
+	}{
+		{"postgres", ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(email)).Constraint(ck).Describe,
+			ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(email)).Constraint(ck).Build, `"email" = E'a\\b'`},
+		{"sqlite", ddl.NewCreateTable(sqlite.Dialect{}, users).Column(ddl.Column(email)).Constraint(ck).Describe,
+			ddl.NewCreateTable(sqlite.Dialect{}, users).Column(ddl.Column(email)).Constraint(ck).Build, `"email" = 'a\b'`},
+	} {
+		got, err := tc.desc()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !reflect.DeepEqual(got.Checks, []schema.Check{{Name: "users_email_ok", Expr: tc.want}}) {
+			t.Errorf("%s: checks %+v", tc.name, got.Checks)
+		}
+		s, err := tc.sql()
+		if err != nil || !strings.Contains(s[0].SQL, "CHECK ("+tc.want+")") {
+			t.Errorf("%s: the description is not the text Build wrote: %v %v", tc.name, s, err)
+		}
+		if err := got.Validate(); err != nil {
+			t.Errorf("%s: the description is invalid: %v", tc.name, err)
+		}
+	}
+}
+
+// TestDescribe_ColumnClausesDescribeTheirColumn pins the routing of a
+// ColumnClauseDescriber: the clause is handed the description of the column
+// it names, with the statement's Args in bare mode, so an expression it
+// writes there is unqualified even though its column carries an alias; a
+// clause that does not describe changes nothing; and a computed column is
+// described nullable, because the statement writes no NOT NULL on one.
+func TestDescribe_ColumnClausesDescribeTheirColumn(t *testing.T) {
+	gen := ddl.NewDescribedColumnClause[postgres.Dialect](0, nick, ddl.PartComputed,
+		func(*render.Args) string { return `GENERATED ALWAYS AS (lower("email")) STORED` },
+		func(c *schema.Column, a *render.Args) {
+			c.Generated = schema.Generated{Expr: expr.Lower(email).SQL(a), Stored: true}
+		})
+	plain := ddl.NewColumnClause[postgres.Dialect](email, ddl.PartAfterType, func(*render.Args) string { return `COLLATE "C"` })
+	stmt := ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(email), ddl.Column(nick).NotNull()).Clause(plain, gen)
+	got, err := stmt.Describe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []schema.Column{
+		{Name: "email", Type: schema.TypeText},
+		{Name: "nick", Type: schema.TypeText, Nullable: true, Generated: schema.Generated{Expr: `lower("email")`, Stored: true}},
+	}
+	if !reflect.DeepEqual(got.Columns, want) {
+		t.Fatalf("got  %+v\nwant %+v", got.Columns, want)
+	}
+	s, err := stmt.Build()
+	if err != nil || strings.Contains(s[0].SQL, `"nick" text NOT NULL`) {
+		t.Fatalf("the statement wrote NOT NULL on the computed column, so the description is wrong: %v %v", s, err)
+	}
+}
+
+// TestDescribe_DescribedColumnClauseKeepsItsRank pins that a described
+// column clause made with a rank is still sorted by it: the description is
+// added beside the clause, not by wrapping it in a value that hides its
+// OptionRank, which would let a Postgres COLLATE render before STORAGE.
+func TestDescribe_DescribedColumnClauseKeepsItsRank(t *testing.T) {
+	first := ddl.NewRankedColumnClause[postgres.Dialect](1, email, ddl.PartAfterType, func(*render.Args) string { return "FIRST" })
+	second := ddl.NewDescribedColumnClause[postgres.Dialect](2, email, ddl.PartAfterType,
+		func(*render.Args) string { return "SECOND" }, func(c *schema.Column, _ *render.Args) { c.Collation = "C" })
+	s, err := ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(email)).Clause(second, first).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(s[0].SQL, "FIRST SECOND") {
+		t.Fatalf("the ranked order was lost: %s", s[0].SQL)
+	}
+}
+
+// TestDescribe_FailsWhenADescriberFails pins that an error a describer
+// records on the Args fails Describe rather than leaving a hole in the
+// description: a described column clause made with no describe function is
+// refused with ErrZeroValue.
+func TestDescribe_FailsWhenADescriberFails(t *testing.T) {
+	broken := ddl.NewDescribedColumnClause[postgres.Dialect](0, email, ddl.PartAfterType, func(*render.Args) string { return `COLLATE "C"` }, nil)
+	if _, err := ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(email)).Clause(broken).Describe(); !errors.Is(err, ddl.ErrZeroValue) {
+		t.Fatalf("got %v, want ErrZeroValue", err)
 	}
 }

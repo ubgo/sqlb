@@ -173,10 +173,11 @@ func TestCreateTable_RefusesAnIndexThatIsNotItsOwn(t *testing.T) {
 	}
 }
 
-// TestCreateTable_LeavesOutAnIndexItCannotDescribe pins that an index whose
+// TestCreateTable_NamesAnIndexItCannotDescribe pins that an index whose
 // Describe reports ErrNotDescribable, an expression key, is left out of the
-// table's description, as a CHECK is, and still built.
-func TestCreateTable_LeavesOutAnIndexItCannotDescribe(t *testing.T) {
+// table's Indexes and named in its EngineIndexes, so a tool comparing the
+// table with a database still knows it was declared, and is still built.
+func TestCreateTable_NamesAnIndexItCannotDescribe(t *testing.T) {
 	q := ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(id)).
 		Index(fakeIndex{name: "users_expr", table: users, descErr: ddl.ErrNotDescribable}, ixOn("users_id", id))
 	s, err := q.Build()
@@ -189,5 +190,8 @@ func TestCreateTable_LeavesOutAnIndexItCannotDescribe(t *testing.T) {
 	}
 	if !reflect.DeepEqual(d.Indexes, []schema.Index{{Name: "users_id", Columns: []string{"id"}}}) {
 		t.Fatalf("described %+v", d.Indexes)
+	}
+	if !reflect.DeepEqual(d.EngineIndexes, []schema.EngineIndexRef{{Name: "users_expr"}}) {
+		t.Fatalf("engine indexes %+v", d.EngineIndexes)
 	}
 }

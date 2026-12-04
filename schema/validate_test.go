@@ -174,3 +174,63 @@ func TestIndex_ValidateChecksOrders(t *testing.T) {
 		}
 	}
 }
+
+// TestTable_ValidateChecksTheValueSourcesAndChecks pins what Validate says
+// about the fields a CREATE TABLE's description gained for checks, identity,
+// generated columns and engine indexes: every problem in one pass, each in its
+// own sentence, and a table using each field correctly is valid, so a zero
+// value of every new field changes nothing for a table that never set it.
+func TestTable_ValidateChecksTheValueSourcesAndChecks(t *testing.T) {
+	err := schema.Table{
+		Name: "t",
+		Columns: []schema.Column{
+			{Name: "a", Type: schema.TypeBigInt, Identity: "SOMETIMES"},
+			{Name: "b", Type: schema.TypeBigInt, Generated: schema.Generated{Stored: true}},
+			{Name: "c", Type: schema.TypeBigInt, Identity: schema.IdentityAlways, Generated: schema.Generated{Expr: `"a" + 1`}},
+			{Name: "d", Type: schema.TypeBigInt, Default: "0", Generated: schema.Generated{Expr: `"a" + 1`, Stored: true}},
+			{Name: "e", Type: schema.TypeBigInt, Default: "0", Identity: schema.IdentityByDefault},
+		},
+		Indexes:       []schema.Index{{Name: "t_a", Columns: []string{"a"}}},
+		Checks:        []schema.Check{{Expr: `"a" > 0`}, {Name: "t_pos", Expr: `"a" > 0`}, {Name: "t_pos", Expr: `"b" > 0`}, {Name: "t_empty"}},
+		EngineIndexes: []schema.EngineIndexRef{{}, {Name: "t_a"}, {Name: "t_fts"}, {Name: "t_fts"}},
+	}.Validate()
+	if err == nil {
+		t.Fatal("expected errors")
+	}
+	for _, want := range []string{
+		`column t.a has an unknown identity kind "SOMETIMES"`,
+		"column t.b is a stored generated column with no expression",
+		"column t.c is both an identity and generated",
+		"column t.d has a default and a generated value",
+		"column t.e has a default and a generated value",
+		`table "t" has a check with no name`,
+		`table "t" declares check "t_pos" twice`,
+		`check "t_empty" on "t" has no expression`,
+		`table "t" has an engine index with no name`,
+		`table "t" declares index "t_a" twice`,
+		`table "t" declares index "t_fts" twice`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the report does not mention %q:\n%v", want, err)
+		}
+	}
+	if n := strings.Count(err.Error(), "\n") + 1; n != 11 {
+		t.Errorf("want exactly 11 problems, got %d:\n%v", n, err)
+	}
+
+	valid := schema.Table{
+		Name: "t",
+		Columns: []schema.Column{
+			{Name: "id", Type: schema.TypeBigInt, Identity: schema.IdentityAlways},
+			{Name: "n", Type: schema.TypeBigInt, Identity: schema.IdentityByDefault},
+			{Name: "twice", Type: schema.TypeBigInt, Nullable: true, Generated: schema.Generated{Expr: `"n" * 2`, Stored: true}},
+			{Name: "thrice", Type: schema.TypeBigInt, Nullable: true, Generated: schema.Generated{Expr: `"n" * 3`}},
+			{Name: "name", Type: schema.TypeText, Collation: "C"},
+		},
+		Checks:        []schema.Check{{Name: "t_n", Expr: `"n" > 0`}},
+		EngineIndexes: []schema.EngineIndexRef{{Name: "t_name_lower"}},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Errorf("a table using every new field correctly: %v", err)
+	}
+}
