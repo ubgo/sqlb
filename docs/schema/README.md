@@ -207,7 +207,7 @@ Indexes: []schema.Index{
 }
 ```
 
-An index that sets neither means what it always meant. A nil `Orders` is "not stated": `contrib/vet` does not judge that index's order, so a description written before the field existed is compared exactly as before. An empty `Where` is "not partial". Nobody needs to write either by hand: `Describe` on an engine's `CREATE INDEX` (`pg.CreateIndex`, `sqlite.CreateIndex`) returns the `schema.Index` with every key's order and the predicate exactly as `Build` writes it. `Validate` reports an `Orders` whose length differs from `Columns` and a direction or nulls value the package does not define.
+An index that sets neither means what it always meant. A nil `Orders` is "not stated": `contrib/vet` does not judge that index's order, so a description written before the field existed is compared exactly as before. An empty `Where` is "not partial". Nobody needs to write either by hand: `Describe` on an engine's `CREATE INDEX` (`pg.CreateIndex`, `sqlite.CreateIndex`, `mysql.CreateIndex`) returns the `schema.Index` with every key's order and the predicate exactly as `Build` writes it, and a `CREATE TABLE` that carries the index through `Index` lists it in its own description. `Validate` reports an `Orders` whose length differs from `Columns` and a direction or nulls value the package does not define.
 
 ## Foreign keys
 

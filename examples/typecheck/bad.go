@@ -131,6 +131,14 @@ func main() {
 	_ = mysql.StepUpdate(mysql.Update(t).Set(sqlb.Set(name, "b")))                                                                          // an unfiltered UPDATE in a trigger body
 	_ = mysql.IndexPrefix(flag, 10)                                                                                                         // a prefix key on a boolean column
 	_ = mysql.CreateTable(t).Column(ddl.Column(name)).Clause(pg.Unlogged())                                                                 // a Postgres table clause on MySQL
+	_ = pg.CreateTable(t).Column(ddl.Column(name)).Index(sqlite.CreateIndex(sqlite.Index{Name: "i"}, t).OnColumns(name))                    // a SQLite index carried by a Postgres table
+	_ = mysql.CreateTable(t).Column(ddl.Column(name)).Index(pg.CreateIndex(pg.Index{Name: "i"}, t).OnColumns(name))                         // a Postgres index carried by a MySQL table
+	_ = pg.CreateTable(t).Column(ddl.Column(name)).Index(pg.CreateIndex(pg.Index{Name: "i"}, t))                                            // an index with no key carried by a table
+	_, _ = pg.CreateTable(t).Index(pg.CreateIndex(pg.Index{Name: "i"}, t).OnColumns(name)).Build()                                          // carrying an index does not give the table a column
+	_ = pg.CreateIndex(pg.Index{Name: "i"}, t).OnColumns()                                                                                  // OnColumns needs at least one column
+	_ = sqlite.CreateIndex(sqlite.Index{Name: "i"}, t).OnColumns()                                                                          // OnColumns needs at least one column
+	_ = mysql.CreateIndex(mysql.Index{Name: "i"}, t).OnColumns()                                                                            // OnColumns needs at least one column
+	_ = pg.CreateIndex(pg.Index{Name: "i"}, t).OnColumns(pg.IndexKey(name).Desc())                                                          // a key with a direction is On's, not a plain column
 	_, _ = pg.AlterEnum(pg.Enum[status]{Name: "s"}).Build()                                                                                 // ALTER TYPE with no action
 
 	// RETURNING is a capability, checked by a type constraint.

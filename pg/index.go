@@ -2,6 +2,7 @@ package pg
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 
@@ -235,6 +236,53 @@ func (x *CreateIndexQuery) On(first IndexElement, more ...IndexElement) *CreateI
 	return &CreateIndexReady{core: c}
 }
 
+// OnColumns gives the keys as plain columns, at least one, and so completes
+// the statement: OnColumns(a, b) is On(IndexKey(a), IndexKey(b)), the same
+// SQL and the same description. It takes columns of any Go type in one call,
+// as PRIMARY KEY does. A key with a direction, an operator class or NULLS
+// placement, and an expression key, is written with On; On is not widened to
+// take a bare column because the column type lives in a layer below ddl and
+// cannot implement IndexElement, and a parameter type both satisfy would also
+// accept anything else with a name.
+func (x *CreateIndexQuery) OnColumns(first ddl.ColumnRef, more ...ddl.ColumnRef) *CreateIndexReady {
+	c := x.core.derive()
+	for _, r := range append([]ddl.ColumnRef{first}, more...) {
+		c.keys = append(c.keys, columnKey{r})
+	}
+	return &CreateIndexReady{core: c}
+}
+
+// columnKey is a plain column key, what OnColumns makes of each column. It is
+// a type of its own rather than IndexKeyElem because a ddl.ColumnRef carries
+// no Go type to instantiate IndexKeyElem with.
+type columnKey struct{ ref ddl.ColumnRef }
+
+// WriteIndexElement renders the column's bare name.
+func (k columnKey) WriteIndexElement(b *strings.Builder, a *sqlb.Args) {
+	if k.ref == nil || k.ref.Name() == "" {
+		a.Fail(ddl.ErrNotAColumn)
+		return
+	}
+	b.WriteString(a.Dialect().QuoteIdent(k.ref.Name()))
+}
+
+// IndexColumns is the column itself, or nothing for a value that is not a
+// column, which WriteIndexElement refuses with ddl.ErrNotAColumn rather than
+// the table check reporting it as another table's column.
+func (k columnKey) IndexColumns() []ddl.ColumnRef {
+	if k.ref == nil || k.ref.Name() == "" {
+		return nil
+	}
+	return []ddl.ColumnRef{k.ref}
+}
+
+func (k columnKey) describeKey() (string, schema.KeyOrder, bool) {
+	if k.ref == nil {
+		return "", schema.KeyOrder{}, false
+	}
+	return k.ref.Name(), schema.KeyOrder{}, true
+}
+
 // Unique makes the index refuse duplicate keys.
 func (x *CreateIndexReady) Unique() *CreateIndexReady {
 	c := x.core.derive()
@@ -365,6 +413,55 @@ func (x *CreateIndexReady) Build() (ddl.Script, error) {
 		return b.String()
 	})
 	return s, err
+}
+
+// CarriedIndexOf marks the index as Postgres's, so CreateTable(t).Index takes it
+// and another engine's CREATE TABLE does not compile with it.
+func (*CreateIndexReady) CarriedIndexOf(Dialect) {}
+
+// IndexName is the index's name, which a CREATE TABLE carrying it checks is
+// not carried twice.
+func (x *CreateIndexReady) IndexName() string { return x.core.ix.Name }
+
+// ClauseTable is the table the index is on, which a CREATE TABLE carrying it
+// checks against its own.
+func (x *CreateIndexReady) ClauseTable() sqlb.Table { return x.core.t }
+
+// NamedColumns is every column the index names, its column keys and INCLUDE
+// columns, which a CREATE TABLE carrying it checks it defines.
+func (x *CreateIndexReady) NamedColumns() []ddl.ColumnRef {
+	var out []ddl.ColumnRef
+	for _, k := range x.core.keys {
+		out = append(out, k.IndexColumns()...)
+	}
+	return append(out, x.core.include...)
+}
+
+// ErrConcurrentIfNotExists is returned by Build for a CREATE TABLE that is
+// IfNotExists carrying an index built Concurrently. The table would make it
+// CREATE INDEX CONCURRENTLY IF NOT EXISTS, and a concurrent build that fails
+// leaves an INVALID index of that name behind, which IF NOT EXISTS then finds
+// and skips on every later run without a word, measured on Postgres 17. Build
+// a concurrent index on its own, where a runner can see the invalid index and
+// drop it, or carry it without Concurrently.
+var ErrConcurrentIfNotExists = errors.New("sqlb/pg: a concurrent index carried by an IF NOT EXISTS table would skip a failed build's invalid index")
+
+// BuildIndex renders the index for a CREATE TABLE carrying it, with IF NOT
+// EXISTS when ifNotExists is true, which the table passes when it is itself
+// IfNotExists, or when the index asked for it. A Concurrently index fails
+// with ErrConcurrentIfNotExists when ifNotExists is true. A nil index fails
+// with ddl.ErrZeroValue rather than panicking.
+func (x *CreateIndexReady) BuildIndex(ifNotExists bool) (ddl.Script, error) {
+	if x == nil {
+		return nil, ddl.ErrZeroValue
+	}
+	if ifNotExists && x.core.concurrently {
+		return nil, ErrConcurrentIfNotExists
+	}
+	if ifNotExists {
+		return x.IfNotExists().Build()
+	}
+	return x.Build()
 }
 
 // predicateSQL renders a partial index's predicate with its columns bare, as

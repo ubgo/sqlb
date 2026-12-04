@@ -80,6 +80,26 @@ var ddlMethods = map[string]struct {
 			return b.Column(ddl.Column(id)), b.Column(ddl.Column(id), ddl.Column(email))
 		},
 	},
+	"CreateTable.Columns": {
+		func() builder { return baseCreate().Column(ddl.Column(id)) },
+		func() (builder, builder) {
+			b := baseCreate()
+			_ = b.Columns([]ddl.ColumnSpec{ddl.Column(email)})
+			return b.Column(ddl.Column(id)), b.Columns([]ddl.ColumnSpec{ddl.Column(id), ddl.Column(email)})
+		},
+	},
+	"CreateTable.Index": {
+		func() builder { return baseCreate().Column(ddl.Column(id)) },
+		func() (builder, builder) {
+			b := baseCreate()
+			d := b.Index(ixOn("users_id", id))
+			return b.Column(ddl.Column(id)), d.Column(ddl.Column(id))
+		},
+	},
+	"CreateTableReady.Index": {
+		func() builder { return baseReady() },
+		func() (builder, builder) { b := baseReady(); return b, b.Index(ixOn("users_id", id)) },
+	},
 	"CreateTableReady.IfNotExists": {
 		func() builder { return baseReady() },
 		func() (builder, builder) { b := baseReady(); return b, b.IfNotExists() },

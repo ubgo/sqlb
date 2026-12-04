@@ -232,6 +232,52 @@ func (x *CreateIndexQuery) On(first IndexElement, more ...IndexElement) *CreateI
 	return &CreateIndexReady{core: c}
 }
 
+// OnColumns gives the keys as plain columns, at least one, and so completes
+// the statement: OnColumns(a, b) is On(IndexKey(a), IndexKey(b)), the same
+// SQL and the same description. It takes columns of any Go type in one call,
+// as PRIMARY KEY does. A key with a direction or a collation, and an
+// expression key, is written with On; On is not widened to take a bare column
+// because the column type lives in a layer below ddl and cannot implement
+// IndexElement.
+func (x *CreateIndexQuery) OnColumns(first ddl.ColumnRef, more ...ddl.ColumnRef) *CreateIndexReady {
+	c := x.core.derive()
+	for _, r := range append([]ddl.ColumnRef{first}, more...) {
+		c.keys = append(c.keys, columnKey{r})
+	}
+	return &CreateIndexReady{core: c}
+}
+
+// columnKey is a plain column key, what OnColumns makes of each column. It is
+// a type of its own rather than IndexKeyElem because a ddl.ColumnRef carries
+// no Go type to instantiate IndexKeyElem with.
+type columnKey struct{ ref ddl.ColumnRef }
+
+// WriteIndexElement renders the column's bare name.
+func (k columnKey) WriteIndexElement(b *strings.Builder, a *sqlb.Args) {
+	if k.ref == nil || k.ref.Name() == "" {
+		a.Fail(ddl.ErrNotAColumn)
+		return
+	}
+	b.WriteString(a.Dialect().QuoteIdent(k.ref.Name()))
+}
+
+// IndexColumns is the column itself, or nothing for a value that is not a
+// column, which WriteIndexElement refuses with ddl.ErrNotAColumn rather than
+// the table check reporting it as another table's column.
+func (k columnKey) IndexColumns() []ddl.ColumnRef {
+	if k.ref == nil || k.ref.Name() == "" {
+		return nil
+	}
+	return []ddl.ColumnRef{k.ref}
+}
+
+func (k columnKey) describeKey() (string, schema.KeyOrder, bool) {
+	if k.ref == nil {
+		return "", schema.KeyOrder{}, false
+	}
+	return k.ref.Name(), schema.KeyOrder{}, true
+}
+
 // Unique makes the index refuse duplicate keys.
 func (x *CreateIndexReady) Unique() *CreateIndexReady {
 	c := x.core.derive()
@@ -283,6 +329,42 @@ func (x *CreateIndexReady) Build() (ddl.Script, error) {
 		}
 		return b.String()
 	})
+}
+
+// CarriedIndexOf marks the index as SQLite's, so CreateTable(t).Index takes it
+// and another engine's CREATE TABLE does not compile with it.
+func (*CreateIndexReady) CarriedIndexOf(Dialect) {}
+
+// IndexName is the index's name, which a CREATE TABLE carrying it checks is
+// not carried twice.
+func (x *CreateIndexReady) IndexName() string { return x.core.ix.Name }
+
+// ClauseTable is the table the index is on, which a CREATE TABLE carrying it
+// checks against its own.
+func (x *CreateIndexReady) ClauseTable() sqlb.Table { return x.core.t }
+
+// NamedColumns is every column the index's keys name, which a CREATE TABLE
+// carrying it checks it defines; an expression key names none.
+func (x *CreateIndexReady) NamedColumns() []ddl.ColumnRef {
+	var out []ddl.ColumnRef
+	for _, k := range x.core.keys {
+		out = append(out, k.IndexColumns()...)
+	}
+	return out
+}
+
+// BuildIndex renders the index for a CREATE TABLE carrying it, with IF NOT
+// EXISTS when ifNotExists is true, which the table passes when it is itself
+// IfNotExists, or when the index asked for it. A nil index fails with
+// ddl.ErrZeroValue rather than panicking.
+func (x *CreateIndexReady) BuildIndex(ifNotExists bool) (ddl.Script, error) {
+	if x == nil {
+		return nil, ddl.ErrZeroValue
+	}
+	if ifNotExists {
+		return x.IfNotExists().Build()
+	}
+	return x.Build()
 }
 
 // keyDescriber is an index key that can say which column it is and how it is

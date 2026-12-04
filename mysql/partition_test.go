@@ -185,3 +185,21 @@ func TestIndexGuards_AndMultiStepTriggers(t *testing.T) {
 		t.Errorf("a zero step among several: %v", err)
 	}
 }
+
+// TestPartitioning_SeesTheIndexesATableCarries pins that a unique index a
+// CREATE TABLE carries is checked like an inline unique key: MySQL refuses
+// one without the partition column (1503) as it refuses the key, so Build
+// refuses it before the CREATE INDEX reaches the server. A plain index is not
+// constrained, which is the control.
+func TestPartitioning_SeesTheIndexesATableCarries(t *testing.T) {
+	table := mysql.CreateTable(orders).Column(ddl.Column(orderID), ddl.Column(orderYear), ddl.Column(orderOwner)).
+		Clause(mysql.PrimaryKey(orderID, orderYear), mysql.PartitionByHash(mysql.PartitionOn(orderYear), 2))
+	unique := mysql.CreateIndex(mysql.Index{Name: "orders_owner"}, orders).Unique().OnColumns(orderOwner)
+	if _, err := table.Index(unique).Build(); !errors.Is(err, mysql.ErrPartitionKeyNotInKey) {
+		t.Fatalf("a unique index without the partition column: %v", err)
+	}
+	plain := mysql.CreateIndex(mysql.Index{Name: "orders_owner"}, orders).OnColumns(orderOwner)
+	if _, err := table.Index(plain).Build(); err != nil {
+		t.Fatalf("the control failed, so the case above tests nothing: %v", err)
+	}
+}

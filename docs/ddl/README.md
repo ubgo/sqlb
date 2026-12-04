@@ -12,6 +12,7 @@ It is **authored** DDL, never derived. A builder renders the statement its autho
 
 - [Setup](#setup)
 - [Creating a table](#creating-a-table)
+- [A table and its indexes](#a-table-and-its-indexes)
 - [Column types](#column-types)
 - [Defaults](#defaults)
 - [Constraints](#constraints)
@@ -76,15 +77,15 @@ var (
 
 ## Creating a table
 
-`NewCreateTable` has no `Build` until `Column` has been called, because a table with no column is rejected by SQLite and useless on Postgres. That is a type, not a check: `CreateTable` has no `Build` to call, and `Column` returns a `CreateTableReady`, which has one.
+`NewCreateTable` has no `Build` until `Column` or `Columns` has been called, because a table with no column is rejected by SQLite and useless on Postgres. That is a type, not a check: `CreateTable` has no `Build` to call, and `Column` returns a `CreateTableReady`, which has one. `Column` takes at least one column written out, so `Column()` does not compile; `Columns` takes a slice, for definitions a library keeps in a list and shares between engines.
 
 ```go
 cols := []ddl.ColumnSpec{
 	ddl.Column(accID), ddl.Column(accEmail), ddl.Column(accNick),
 	ddl.Column(accStatus).Default("active"),
 }
-ddl.NewCreateTable(postgres.Dialect{}, accounts).IfNotExists().Column(cols[0], cols[1:]...).Build()
-ddl.NewCreateTable(sqlite.Dialect{}, accounts).IfNotExists().Column(cols[0], cols[1:]...).Build()
+ddl.NewCreateTable(postgres.Dialect{}, accounts).IfNotExists().Columns(cols).Build()
+ddl.NewCreateTable(sqlite.Dialect{}, accounts).IfNotExists().Columns(cols).Build()
 ```
 
 ```sql
@@ -97,6 +98,37 @@ CREATE TABLE IF NOT EXISTS "account" ("id" INTEGER NOT NULL, "email" TEXT NOT NU
 `IfNotExists` checks the name only, not the shape. A table that exists with other columns is left as it is, which is what a library running its install on every boot wants and exactly why it is not a migration tool.
 
 A column declared on another table is refused with `ErrForeignColumn`, and one defined twice with `ErrDuplicateColumn`. The table is compared by schema and name, not alias, so a plugin borrowing a table under its own alias is still the same table.
+
+A slice's length is a value, not a type, so the guarantee `Column` gives at compile time `Columns` gives at `Build`: an empty list fails `Build` and `Describe` with `ErrNoColumns`, and a table with no column is never rendered. `Columns(cols)` is `Column(cols[0], cols[1:]...)` without the indexing, and the same statement.
+
+## A table and its indexes
+
+An index other than a key is a `CREATE INDEX` of its own, so a library writes it beside the table. `Index` gives it to the table instead: one value then builds the `CREATE TABLE` followed by each `CREATE INDEX` in the order given, and `Describe` lists the indexes after the keys written inside the table, so a description cannot leave an index out. It takes the engine's complete `CreateIndex`, `pg.CreateIndexReady`, `sqlite.CreateIndexReady` or `mysql.CreateIndexReady`, through the `CarriedIndex` interface, and the dialect is in its type, so a Postgres index on a SQLite table does not compile.
+
+```go
+cols := []ddl.ColumnSpec{
+	ddl.Column(accID), ddl.Column(accEmail), ddl.Column(accNick),
+	ddl.Column(accStatus).Default("active"), ddl.Column(accCreated),
+}
+pg.CreateTable(accounts).IfNotExists().Columns(cols).Clause(pg.PrimaryKey(accID)).Index(
+	pg.CreateIndex(pg.Index{Name: "account_email"}, accounts).Unique().OnColumns(accEmail),
+	pg.CreateIndex(pg.Index{Name: "account_recent"}, accounts).On(pg.IndexKey(accCreated).Desc()),
+).Build()
+```
+
+```sql
+CREATE TABLE IF NOT EXISTS "account" ("id" BIGINT NOT NULL, "email" TEXT NOT NULL, "nick" TEXT, "status" TEXT NOT NULL DEFAULT 'active', "created_at" TIMESTAMPTZ NOT NULL, PRIMARY KEY ("id"))
+CREATE UNIQUE INDEX IF NOT EXISTS "account_email" ON "account" ("email")
+CREATE INDEX IF NOT EXISTS "account_recent" ON "account" ("created_at" DESC)
+```
+
+- **IF NOT EXISTS reaches the indexes.** A repeatable table writes every index it carries repeatable too, because a second run skips the table and would fail on its first plain index; MySQL, which has no `CREATE INDEX IF NOT EXISTS`, gets the catalogue `SkipIf` its `IfNotExists` writes. There is one coherent form, so the statement writes it rather than refusing. An index that asked for `IfNotExists` on a table that did not keeps it.
+- **The index must be the table's.** An index on another table fails `Build` with `ErrForeignColumn`, as a constraint of another table does, one naming a column the statement does not define with `ErrUnknownColumn`, and two of one name with `ErrDuplicateIndex`, since with the guard above the second would be skipped without a word.
+- **What is described.** Each index describes itself, every key's order and a partial index's predicate included. One `schema.Index` has no place for, an expression key or a MySQL `FULLTEXT` or `SPATIAL` index, is built but left out of the description, as a `CHECK` is.
+- **Runner flags stay the index's.** A `pg.CreateIndex(...).Concurrently()` is still a statement with `Transactional` false; the CREATE TABLE is always the Script's first statement.
+- **No concurrent index on a repeatable table.** A table that is `IfNotExists` carrying a `Concurrently` index fails `Build` with `pg.ErrConcurrentIfNotExists`: it would render `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, and a concurrent build that fails leaves an invalid index of that name, which every later run then skips without a word (measured on Postgres 17). Build such an index on its own, where a runner can find the invalid index and drop it, or carry it without `Concurrently`.
+
+Executed in each driver module: the table installed twice, the unique index enforced, and the catalogue's indexes compared with the description, on SQLite, Postgres 17 and MySQL 8.4.
 
 ## Column types
 
@@ -313,7 +345,7 @@ COMMENT ON TYPE "auth"."user_status" IS 'Account lifecycle; add a value with Alt
 
 **Guarded.** `pg.Guarded(s)` makes a create Postgres cannot write `IF NOT EXISTS` for safe to repeat, by catching the one condition that statement raises on a second run. It accepts only a `pg.Guardable`: `CreateEnum`, and `AddConstraintStatement(c)`, which is `ADD CONSTRAINT` as a statement of its own on the table the constraint's `TableConstraint` names and refuses an unnamed constraint with `ErrUnnamedConstraint`, because an unnamed foreign key raises nothing on a second run and is added twice. The condition differs by kind, measured: a type, a foreign key or a check raises `duplicate_object`; a unique or primary key raises `duplicate_table`, because the index behind it is a relation. Like `IF NOT EXISTS`, it checks the name only. The dollar-quote tag changes if the statement contains it.
 
-**Indexes.** `CreateIndex(ix, t)` has no `Build` until `On` gives at least one key: `IndexKey(col)` for a column, `IndexExpr(e)` for an expression, each with `Desc`, `Asc`, `NullsFirst`, `NullsLast` and `Opclass`. `Unique`, `IfNotExists`, `Concurrently` and `Using` can come before or after `On`; `Include`, `With`, `Where` and `NullsNotDistinct` after. The methods are `pg.BTree`, `Hash`, `GiST`, `SPGiST`, `GIN` and `BRIN`, an open `IndexMethod` set an extension adds to, and the jsonb classes are `pg.JSONBPathOps` and `pg.JSONBOps`. `NewOpClass[T]`, `NewIndexParam` and `IndexElement` are how an extension package adds its own. A key or included column from another table fails with `ErrForeignColumn`. `Describe()` on a complete `CreateIndex` returns its `schema.Index`: name, key columns, uniqueness, every key's `Desc`/`Asc` and `NullsFirst`/`NullsLast` as `Orders`, and the `Where` predicate exactly as `Build` writes it, for a table's description (see [Describing a table](#describing-a-table)).
+**Indexes.** `CreateIndex(ix, t)` has no `Build` until `On` gives at least one key: `IndexKey(col)` for a column, `IndexExpr(e)` for an expression, each with `Desc`, `Asc`, `NullsFirst`, `NullsLast` and `Opclass`. When every key is a plain column, `OnColumns(a, b)` takes the columns themselves, of any Go type, and is `On(IndexKey(a), IndexKey(b))` exactly; `On` cannot take a bare column, because the column type lives in a layer below `ddl` and cannot be an `IndexElement`. `Unique`, `IfNotExists`, `Concurrently` and `Using` can come before or after `On`; `Include`, `With`, `Where` and `NullsNotDistinct` after. The methods are `pg.BTree`, `Hash`, `GiST`, `SPGiST`, `GIN` and `BRIN`, an open `IndexMethod` set an extension adds to, and the jsonb classes are `pg.JSONBPathOps` and `pg.JSONBOps`. `NewOpClass[T]`, `NewIndexParam` and `IndexElement` are how an extension package adds its own. A key or included column from another table fails with `ErrForeignColumn`. `Describe()` on a complete `CreateIndex` returns its `schema.Index`: name, key columns, uniqueness, every key's `Desc`/`Asc` and `NullsFirst`/`NullsLast` as `Orders`, and the `Where` predicate exactly as `Build` writes it, for a table's description (see [Describing a table](#describing-a-table)).
 
 `Concurrently` builds without blocking writes, and Postgres refuses it inside a transaction, so its `Statement` has `Transactional` false and a runner must execute it alone. `RenameIndex` and `DropIndex` (one statement per index, with `IfExists`, `Concurrently` and `Cascade`) complete the set.
 
@@ -399,7 +431,7 @@ Three of those four SQLite refuses only when the table has rows; on an empty tab
 
 ## SQLite: indexes, views, triggers and PRAGMA
 
-**Indexes.** `sqlite.Index` is declared once. `sqlite.CreateIndex(ix, t)` takes `Unique` and `IfNotExists`, has no `Build` until `On` gives a key (`IndexKey(col)` or `IndexExpr(e)`, each an `IndexElement` with `Desc`, `Asc` and `Collate`), and takes `Where` for a partial index. `Describe()` returns its `schema.Index` with every key's direction as `Orders` and the predicate as `Where`; a key's collation is not described. `DropIndex(ix)` is a `DropStatement` with `IfExists`, like `DropView` and `DropTrigger`.
+**Indexes.** `sqlite.Index` is declared once. `sqlite.CreateIndex(ix, t)` takes `Unique` and `IfNotExists`, has no `Build` until `On` gives a key (`IndexKey(col)` or `IndexExpr(e)`, each an `IndexElement` with `Desc`, `Asc` and `Collate`) or `OnColumns` gives plain columns, and takes `Where` for a partial index. `Describe()` returns its `schema.Index` with every key's direction as `Orders` and the predicate as `Where`; a key's collation is not described. `DropIndex(ix)` is a `DropStatement` with `IfExists`, like `DropView` and `DropTrigger`.
 
 **Views.** `sqlite.CreateView(v).IfNotExists().As(body)` over a `*sqlite.SelectQuery`, rendered inline. There is no `OrReplace`, because `CREATE OR REPLACE VIEW` is a syntax error in SQLite; replacing a view is `DropView` then `CreateView`.
 
@@ -434,7 +466,7 @@ sqlite.Rebuild(sessions).
 	Recreate(byUser)
 ```
 
-`CopyAs(to, e)` fills a new column with an expression of its own Go type over the old table, so a type change is writable only with a conversion that produces the new type. `Recreate` lists the indexes, triggers and views on the old table, which the `DROP` removes; the rebuild cannot discover them without reading the database, so a rebuild that forgets one loses it, and the execution test compares `sqlite_schema` before and after. `ErrRebuildIncomplete` and `ErrRebuildSameName` refuse a rebuild with nothing to copy or no new name. The stages are `RebuildQuery` and `RebuildStatement`, and a `CopyPair` is one copied column.
+`CopyAs(to, e)` fills a new column with an expression of its own Go type over the old table, so a type change is writable only with a conversion that produces the new type. Indexes the new definition carries through `Index`, declared on the new name, are created after the old table is dropped and before the rename: SQLite's index names are per schema, so the old table's indexes of the same names refuse them any earlier, and the rename carries them to the old name. `Recreate` lists the indexes, triggers and views on the old table, which the `DROP` removes; the rebuild cannot discover them without reading the database, so a rebuild that forgets one loses it, and the execution test compares `sqlite_schema` before and after. `ErrRebuildIncomplete` and `ErrRebuildSameName` refuse a rebuild with nothing to copy or no new name. The stages are `RebuildQuery` and `RebuildStatement`, and a `CopyPair` is one copied column.
 
 The `Script` it builds holds no `BEGIN` or `COMMIT`. Its first and last statements turn foreign-key enforcement off and on and are `OutsideTransaction`; the runner executes everything between in one transaction. The foreign-key check before the end is `MustReturnNoRows`, because `PRAGMA foreign_key_check` reports a broken reference by returning a row rather than by failing: a runner must query it and fail on any row. `contrib/driver-sqlite` runs it with a runner that honours all three flags, and shows the check failing a rebuild that carries a dangling reference.
 
@@ -568,7 +600,7 @@ That only ever affects a caller's own clause, because every order-sensitive clau
 
 A column describes itself through `ColumnDescriber`, which `ColumnDef` implements. Its type is a portable `schema.Type` when it has one, and otherwise the dialect's spelling in `Raw`: a `RawType`, or an engine type such as `pg.Enum`. Nullability comes from the definition, and the default is the literal or expression the dialect writes. An engine clause adds what it knows through `Describer`: a primary key, a unique or plain index, a foreign key whose `RefTable` is written by `RefTableName` so a `schema.Set` can resolve it. A clause with nothing to describe, `UNLOGGED` or `STRICT`, is left out, and so is a `CHECK`, which `schema.Table` has no place for.
 
-A separate `CREATE INDEX` is not part of `CREATE TABLE`, so it describes itself: `Describe()` on `pg.CreateIndex` and `sqlite.CreateIndex` returns the `schema.Index` to append to the table's `Indexes`, with every key's sort order and a partial index's predicate, so `contrib/vet` verifies both. An expression key has no place in `schema.Index` and is `ddl.ErrNotDescribable`; the access method, `INCLUDE` columns, operator classes, storage parameters and collations are not described. A `sqlite.UniqueOn` key with a direction describes its order too; a key given none states no order, as before. `mysql.CreateIndex` has no `Describe`.
+A separate `CREATE INDEX` describes itself: `Describe()` on `pg.CreateIndex`, `sqlite.CreateIndex` and `mysql.CreateIndex` returns its `schema.Index`, with every key's sort order and a partial index's predicate, so `contrib/vet` verifies both. Give the index to the table with `Index` and the table's `Describe` lists it (see [A table and its indexes](#a-table-and-its-indexes)); nothing has to be appended by hand. An expression key, and a MySQL `FULLTEXT` or `SPATIAL` index, has no place in `schema.Index` and is `ddl.ErrNotDescribable` on its own and left out of a table's description; the access method, `INCLUDE` columns, operator classes, storage parameters, collations and MySQL prefix lengths are not described. A `sqlite.UniqueOn` key with a direction describes its order too; a key given none states no order, as before.
 
 A column `Build` cannot spell fails `Describe` too, so a description never exists for DDL that does not. `contrib/migrate`'s `Install` orders tables by their descriptions, and `contrib/vet`'s `CompareTables` compares a database against them.
 
@@ -620,7 +652,8 @@ pg.CreateTable(Bookings).
 
 These are pinned as negative builds in `examples/typecheck`, which the gate fails if they ever compile:
 
-- building a `CREATE TABLE` with no column, or an `ALTER TABLE` with no action, and calling `Column` with no column;
+- building a `CREATE TABLE` with no column, or an `ALTER TABLE` with no action, and calling `Column` with no column (`Columns` with an empty slice compiles and fails `Build` with `ErrNoColumns`);
+- giving a table another engine's index, or an index with no key, and calling `OnColumns` with no column;
 - a SQLite table clause or `ALTER` clause on a Postgres statement;
 - a default of the wrong Go type, `ddl.Column(accEmail).Default(42)`;
 - a rename between columns of two Go types;

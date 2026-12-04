@@ -114,20 +114,21 @@ case SQLite:
 desc, err := create.Describe()
 ```
 
-`Describe` returns the `schema.Table` the statement creates: columns, types, nullability, defaults, and the keys and foreign keys its clauses declare. An index created by a separate `CREATE INDEX` is not part of `CREATE TABLE`, so add it to the description's `Indexes`. Write each index once, as the builder value the migration also uses, and take its description from it: `Describe` on a `pg.CreateIndex` or `sqlite.CreateIndex` returns the `schema.Index` with its columns, every key's sort order and a partial index's predicate, so the live check verifies all three. The example's partial owner index:
+`Describe` returns the `schema.Table` the statement creates: columns, types, nullability, defaults, the keys and foreign keys its clauses declare, and the indexes it carries. A table's other indexes are separate `CREATE INDEX` statements, so give them to the table with `Index`: one value then builds the `CREATE TABLE` followed by each `CREATE INDEX`, and describes the table with them. Write each index once, as the builder value the migration also uses: `Describe` on a `pg.CreateIndex`, `sqlite.CreateIndex` or `mysql.CreateIndex` returns the `schema.Index` with its columns, every key's sort order and a partial index's predicate, so the live check verifies all three. The example's partial owner index, and the members table carrying it:
 
 ```go
-func (t Tables) ownerIndexStmt(e Engine) indexStmt {
-	if e == SQLite {
-		return sqlite.CreateIndex(sqlite.Index{Name: t.ownerIndex()}, t.Members).IfNotExists().
-			On(sqlite.IndexKey(t.MemberTeam)).Where(sqlb.Eq(t.MemberRole, "owner"))
-	}
+func (t Tables) pgOwnerIndex() *pg.CreateIndexReady {
 	return pg.CreateIndex(pg.Index{Name: t.ownerIndex()}, t.Members).IfNotExists().
-		On(pg.IndexKey(t.MemberTeam)).Where(sqlb.Eq(t.MemberRole, "owner"))
+		OnColumns(t.MemberTeam).Where(sqlb.Eq(t.MemberRole, "owner"))
 }
+
+pg.CreateTable(t.Members).
+	Column(t.defMemberAccount, t.defTeam, t.defRole).
+	Clause(pg.PrimaryKey(t.MemberAccountID, t.MemberTeam)).
+	Index(t.pgTeamIndex(), t.pgOwnerIndex())
 ```
 
-Migration 0003 builds it, and the example's `indexed` type appends its `Describe()` to the members table's description; a descending key, `pg.IndexKey(t.MemberTeam).Desc()`, is described the same way. A hand-written `schema.Index` with no `Orders` and no `Where` still works and is checked as before: by columns and uniqueness, its order not judged. The declaration is never run against a database; it is what the migrations must arrive at, and the tests in step 8 prove they do.
+Migration 0003 builds the owner index on its own, and the declaration's `CREATE TABLE` carries the same value, so its description lists it; a descending key, `pg.IndexKey(t.MemberTeam).Desc()` given to `On`, is described the same way. `OnColumns` is `On` for keys that are plain columns. An index must be on the table that carries it and name only columns the table defines, or `Build` fails, and an index `schema.Index` cannot describe (an expression key, a MySQL `FULLTEXT` index) is built but left out of the description. A hand-written `schema.Index` with no `Orders` and no `Where` still works and is checked as before: by columns and uniqueness, its order not judged. The declaration is never run against a database; it is what the migrations must arrive at, and the tests in step 8 prove they do.
 
 Name derived objects from the real table name, so the prefix reaches them: `t.Accounts.Name + "_email_key"`.
 

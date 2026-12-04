@@ -9,6 +9,7 @@ import (
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/schema"
 )
 
 // The MySQL statements around a table: indexes, views, triggers, TRUNCATE and
@@ -240,6 +241,51 @@ func (x *CreateIndexQuery) On(first IndexElement, more ...IndexElement) *CreateI
 	return &CreateIndexReady{core: c}
 }
 
+// OnColumns gives the key parts as plain columns, at least one, and so
+// completes the statement: OnColumns(a, b) is On(IndexKey(a), IndexKey(b)),
+// the same SQL and the same description. It takes columns of any Go type in
+// one call, as PRIMARY KEY does. A descending, prefix or expression key part
+// is written with On; On is not widened to take a bare column because the
+// column type lives in a layer below ddl and cannot implement IndexElement.
+func (x *CreateIndexQuery) OnColumns(first ddl.ColumnRef, more ...ddl.ColumnRef) *CreateIndexReady {
+	c := x.core.derive()
+	for _, r := range append([]ddl.ColumnRef{first}, more...) {
+		c.keys = append(c.keys, columnKey{r})
+	}
+	return &CreateIndexReady{core: c}
+}
+
+// columnKey is a plain column key part, what OnColumns makes of each column.
+// It is a type of its own rather than IndexKeyElem because a ddl.ColumnRef
+// carries no Go type to instantiate IndexKeyElem with.
+type columnKey struct{ ref ddl.ColumnRef }
+
+// WriteIndexElement renders the column's bare name.
+func (k columnKey) WriteIndexElement(b *strings.Builder, a *sqlb.Args) {
+	if k.ref == nil || k.ref.Name() == "" {
+		a.Fail(ddl.ErrNotAColumn)
+		return
+	}
+	b.WriteString(a.Dialect().QuoteIdent(k.ref.Name()))
+}
+
+// IndexColumns is the column itself, or nothing for a value that is not a
+// column, which WriteIndexElement refuses with ddl.ErrNotAColumn rather than
+// the table check reporting it as another table's column.
+func (k columnKey) IndexColumns() []ddl.ColumnRef {
+	if k.ref == nil || k.ref.Name() == "" {
+		return nil
+	}
+	return []ddl.ColumnRef{k.ref}
+}
+
+func (k columnKey) describeKey() (string, schema.KeyOrder, bool) {
+	if k.ref == nil {
+		return "", schema.KeyOrder{}, false
+	}
+	return k.ref.Name(), schema.KeyOrder{}, true
+}
+
 // IfNotExists makes the index repeatable. MySQL has no IF NOT EXISTS for
 // CREATE INDEX, so the statement carries a SkipIf query for the index in
 // information_schema.statistics, which contrib/migrate's Execute runs first
@@ -281,6 +327,97 @@ func (x *CreateIndexReady) Build() (ddl.Script, error) {
 		return s, err
 	}
 	return withSkipIf(s, err, func(a *sqlb.Args) string { return indexExists(a, c.t, c.ix) })
+}
+
+// CarriedIndexOf marks the index as MySQL's, so CreateTable(t).Index takes it
+// and another engine's CREATE TABLE does not compile with it.
+func (*CreateIndexReady) CarriedIndexOf(Dialect) {}
+
+// IndexName is the index's name, which a CREATE TABLE carrying it checks is
+// not carried twice.
+func (x *CreateIndexReady) IndexName() string { return x.core.ix.Name }
+
+// ClauseTable is the table the index is on, which a CREATE TABLE carrying it
+// checks against its own.
+func (x *CreateIndexReady) ClauseTable() sqlb.Table { return x.core.t }
+
+// NamedColumns is every column the index's key parts name, which a CREATE
+// TABLE carrying it checks it defines; an expression key part names none.
+func (x *CreateIndexReady) NamedColumns() []ddl.ColumnRef {
+	var out []ddl.ColumnRef
+	for _, k := range x.core.keys {
+		out = append(out, k.IndexColumns()...)
+	}
+	return out
+}
+
+// BuildIndex renders the index for a CREATE TABLE carrying it, with the
+// catalogue SkipIf IfNotExists writes when ifNotExists is true, which the
+// table passes when it is itself IfNotExists, or when the index asked for it.
+// A nil index fails with ddl.ErrZeroValue rather than panicking.
+func (x *CreateIndexReady) BuildIndex(ifNotExists bool) (ddl.Script, error) {
+	if x == nil {
+		return nil, ddl.ErrZeroValue
+	}
+	if ifNotExists {
+		return x.IfNotExists().Build()
+	}
+	return x.Build()
+}
+
+// keyDescriber is an index key part that can say which column it is and how
+// it is sorted; an expression key part reports ok false.
+type keyDescriber interface {
+	describeKey() (column string, order schema.KeyOrder, ok bool)
+}
+
+// describeKey describes a column or prefix key part as its column: a prefix
+// length has no place in schema.Index, as Postgres's operator class has none,
+// and information_schema.statistics names the column for it too.
+func (k IndexKeyElem[T]) describeKey() (string, schema.KeyOrder, bool) {
+	if k.isExpr {
+		return "", schema.KeyOrder{}, false
+	}
+	o := schema.KeyOrder{}
+	if k.desc {
+		o.Direction = schema.Descending
+	}
+	return k.e.Name(), o, true
+}
+
+// Describe is the schema.Index this statement creates: its name, key columns,
+// uniqueness and each key part's direction. It is what a CREATE TABLE
+// carrying the index adds to its description, and what a library lists in
+// its own, so the description and the CREATE INDEX cannot disagree.
+//
+// Orders is set for every key part, one given no direction stating none. A
+// prefix key part is described as its column. A FULLTEXT or SPATIAL index,
+// which schema.Index has no kind for, and an expression key part are
+// ddl.ErrNotDescribable, as an inline FULLTEXT key is left out of a CREATE
+// TABLE's description. A statement Build refuses is not described: the error
+// is Build's.
+func (x *CreateIndexReady) Describe() (schema.Index, error) {
+	if _, err := x.Build(); err != nil {
+		return schema.Index{}, err
+	}
+	c := x.core
+	if c.kind != kwCreateIndex && c.kind != kwCreateUnique {
+		return schema.Index{}, ddl.ErrNotDescribable
+	}
+	ix := schema.Index{Name: c.ix.Name, Unique: c.kind == kwCreateUnique}
+	for _, k := range c.keys {
+		d, ok := k.(keyDescriber)
+		if !ok {
+			return schema.Index{}, ddl.ErrNotDescribable
+		}
+		col, order, ok := d.describeKey()
+		if !ok {
+			return schema.Index{}, ddl.ErrNotDescribable
+		}
+		ix.Columns = append(ix.Columns, col)
+		ix.Orders = append(ix.Orders, order)
+	}
+	return ix, nil
 }
 
 // withSkipIf renders a guard query into a one-statement script's SkipIf.
