@@ -119,10 +119,13 @@ def exported_names(rel):
 
 
 def all_methods():
-    """Every exported method name on any type in the module."""
+    """Every exported method name on any type in the repository, the contrib
+    modules included: a contrib README chains methods of its own module's
+    types (migrate.Ledger.ApplyDB), and leaving contrib out reported them as
+    missing."""
     out = set()
     for root, dirs, files in os.walk(REPO):
-        dirs[:] = [d for d in dirs if d not in (".git", "contrib", "examples")]
+        dirs[:] = [d for d in dirs if d not in (".git", "examples")]
         for name in files:
             if not name.endswith(".go") or name.endswith("_test.go"):
                 continue
