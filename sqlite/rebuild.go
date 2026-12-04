@@ -61,7 +61,8 @@ func (x *RebuildStatement) Copy(first CopyPair, more ...CopyPair) *RebuildStatem
 
 // Recreate names the indexes, triggers and views on the old table, which the
 // DROP removes and nothing brings back. The rebuild cannot find them without
-// reading the database, which ADR-0003 keeps out, so the author lists them;
+// reading the database, which this package never does, so the caller lists
+// them (a planner that reads the catalogue can fill the list itself);
 // a rebuild that forgets one silently loses it, which is why the execution
 // test compares sqlite_schema before and after.
 func (x *RebuildStatement) Recreate(bs ...interface{ Build() (ddl.Script, error) }) *RebuildStatement {

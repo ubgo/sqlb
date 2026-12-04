@@ -132,7 +132,7 @@ var ErrCheckFailed = errors.New("migrate: a check statement returned rows")
 // caller holding a pool.
 //
 // It holds no ledger and takes no lock: which scripts run, once, and in what
-// order across deploys is the application's decision, per ADR-0003.
+// order across deploys is decided by its caller, the application or a Ledger.
 func Execute(ctx context.Context, conn *sql.Conn, s ddl.Script) error {
 	return execute(ctx, conn, s, beginDeferred)
 }

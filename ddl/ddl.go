@@ -6,7 +6,8 @@
 // column cannot be created under one name or type and queried under another;
 // nothing here inspects Go declarations and decides what to emit. Which
 // statements run, in what order and when, stays the application's decision.
-// The scope and its limits are ADR-0003.
+// The scope and its limits are ADR-0003. Comparing declarations with a live
+// database and deciding what to emit belongs to contrib/migrate, never here.
 //
 // The package sits above stmt rather than beside it. A view's body is a
 // stmt.Select and a SQLite trigger's body is stmt statements, and engine
