@@ -79,7 +79,8 @@ func (leaseLock) Unlock(context.Context, *sql.Conn) error { return nil }
 
 // ExampleLockConfig_locker passes a lock of the app's own in place of the
 // built-in one. A plain Locker is held for the whole run; one that also has
-// LockTx (a TxLocker) is taken inside each transaction instead.
+// TryLockTx and TxWait (a TxLocker) is taken inside each transaction
+// instead.
 func ExampleLockConfig_locker() {
 	pg := sqlb.PostgresDialect{}
 	lock, err := migrate.NewLock(pg, migrate.LockConfig{Locker: leaseLock{name: "widgets"}})

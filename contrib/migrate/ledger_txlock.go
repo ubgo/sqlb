@@ -15,15 +15,11 @@ import (
 // created and read, then every pending migration commits on its own with its
 // ledger row.
 
-// inLockedTx opens a transaction on conn, takes tl's lock in it, runs fn in
-// it and commits; any failure rolls back, which ends the lock.
+// inLockedTx opens a transaction on conn that holds tl's lock, runs fn in it
+// and commits; any failure rolls back, which ends the lock.
 func (l Ledger) inLockedTx(ctx context.Context, conn *sql.Conn, tl TxLocker, fn func(tx txn) error) error {
-	tx, err := l.beginner()(ctx, conn)
+	tx, err := l.lockedTx(ctx, conn, tl)
 	if err != nil {
-		return err
-	}
-	if err := tl.LockTx(ctx, tx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	if err := fn(tx); err != nil {
@@ -31,6 +27,31 @@ func (l Ledger) inLockedTx(ctx context.Context, conn *sql.Conn, tl TxLocker, fn 
 		return err
 	}
 	return tx.Commit()
+}
+
+// lockedTx returns an open transaction on conn in which tl's lock is taken.
+// Each attempt is a transaction of its own that tries the lock once and is
+// rolled back at once when another process holds it; the wait between
+// attempts runs with no transaction open. A transaction that waited for the
+// lock would hold a snapshot while it waited, and another process's CREATE
+// INDEX CONCURRENTLY, running under the same key, waits for every older
+// snapshot to end: the two would wait for each other.
+func (l Ledger) lockedTx(ctx context.Context, conn *sql.Conn, tl TxLocker) (txn, error) {
+	var locked txn
+	err := retryLock(ctx, tl.TxWait(), "the migration lock", func() (bool, error) {
+		tx, err := l.beginner()(ctx, conn)
+		if err != nil {
+			return false, err
+		}
+		got, err := tl.TryLockTx(ctx, tx)
+		if err != nil || !got {
+			_ = tx.Rollback()
+			return false, err
+		}
+		locked = tx
+		return true, nil
+	})
+	return locked, err
 }
 
 // judge reads every ledger row on q, refuses unknown migrations when the
