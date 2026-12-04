@@ -587,10 +587,12 @@ func TestLocks_OnPostgres(t *testing.T) {
 	t.Run("a migration outside a transaction is held by the session lock", func(t *testing.T) {
 		// CREATE INDEX CONCURRENTLY cannot run in a transaction, so the
 		// transaction lock holds its session form around this migration. It
-		// waits for every transaction older than itself, the other deploy's
-		// lock wait among them, while that deploy waits for its lock: Postgres
-		// ends the deadlock by failing the waiting deploy, which a restart
-		// finds done. The session lock of v0.1.4 behaved the same.
+		// waits for every transaction older than itself; the other deploy
+		// waits for the lock between single tries with no transaction open,
+		// so the build never waits for it and neither deploy fails. Up to
+		// v0.1.5 the waiting deploy failed with "deadlock detected"
+		// (SQLSTATE 40P01); the deterministic proof is
+		// TestLedger_PostgresConcurrentIndexWithASecondReplicaWaiting.
 		ms := []migrate.Migration{
 			{Owner: "acme", Name: "001_t", Script: ddl.Script{{SQL: "CREATE TABLE kc_t (id INTEGER)", Transactional: true}}},
 			{Owner: "acme", Name: "002_idx", Script: ddl.Script{{SQL: "CREATE INDEX CONCURRENTLY kc_t_id ON kc_t (id)"}}},
@@ -604,8 +606,8 @@ func TestLocks_OnPostgres(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				got, err := l.ApplyDB(ctx, direct, ms...)
-				if err != nil && !strings.Contains(err.Error(), "40P01") {
-					t.Errorf("a deploy failed with something other than the deadlock: %v", err)
+				if err != nil {
+					t.Errorf("a deploy beside a CONCURRENTLY migration failed: %v", err)
 				}
 				mu.Lock()
 				all = append(all, got...)

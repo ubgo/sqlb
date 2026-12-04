@@ -29,18 +29,34 @@ func (c *countingLock) seen() string {
 	return strings.Join(c.calls, ",")
 }
 
-// countingTxLock is an app's own lock taken inside each transaction.
-type countingTxLock struct{ countingLock }
+// countingTxLock is an app's own lock taken inside each transaction. The
+// first busy attempts report the lock held by another process.
+type countingTxLock struct {
+	countingLock
+	busy int
+	wait time.Duration
+}
 
-func (c *countingTxLock) LockTx(ctx context.Context, tx sqlb.DBTX) error {
+var _ migrate.TxLocker = (*countingTxLock)(nil)
+
+func (c *countingTxLock) TryLockTx(ctx context.Context, tx sqlb.DBTX) (bool, error) {
 	// The lock statement runs inside the ledger's transaction: prove it
 	// is given something that runs statements.
 	if _, err := tx.ExecContext(ctx, "SELECT 1"); err != nil {
-		return err
+		return false, err
 	}
-	c.add("locktx")
-	return nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.busy > 0 {
+		c.busy--
+		c.calls = append(c.calls, "held")
+		return false, nil
+	}
+	c.calls = append(c.calls, "locktx")
+	return true, nil
 }
+
+func (c *countingTxLock) TxWait() time.Duration { return c.wait }
 
 // busyLock is an app's lock another process holds.
 type busyLock struct{}
@@ -83,6 +99,23 @@ func TestLedger_CustomLockers(t *testing.T) {
 	}
 	if got, err := l.ApplyDB(ctx, db, migrations("ct")...); err != nil || len(got) != 0 {
 		t.Fatalf("a second run: %v, %v", got, err)
+	}
+
+	// A TxLocker held by another process is tried again in a new
+	// transaction each time, and the run goes on once it is free.
+	retried := &countingTxLock{busy: 2}
+	l, _ = migrate.NewLedger(d, "cr_ledger", retried)
+	if got, err := l.ApplyDB(ctx, sqliteFile(t), migrations("cr")...); err != nil || len(got) != 2 {
+		t.Fatalf("a TxLocker held at first: %v, %v", got, err)
+	}
+	if retried.seen() != "held,held,locktx,locktx,locktx" {
+		t.Fatalf("a TxLocker held at first saw %q", retried.seen())
+	}
+	// One that stays held past its TxWait fails the run with ErrLocked.
+	held := &countingTxLock{busy: 1 << 30, wait: migrate.LockNoWait}
+	l, _ = migrate.NewLedger(d, "ch_ledger", held)
+	if _, err := l.ApplyDB(ctx, sqliteFile(t), migrations("ch")...); !errors.Is(err, migrate.ErrLocked) || held.seen() != "held" {
+		t.Fatalf("a held TxLocker with LockNoWait: %v after %q, want ErrLocked after one try", err, held.seen())
 	}
 
 	l, _ = migrate.NewLedger(d, "cb_ledger", busyLock{})

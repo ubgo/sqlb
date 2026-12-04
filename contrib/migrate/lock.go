@@ -154,18 +154,32 @@ func AdvisoryKey(name string) int64 {
 }
 
 // TxLocker is a Locker whose lock is taken inside a transaction and ends with
-// it. The ledger calls LockTx first in every transaction it opens, then reads
-// the ledger in that transaction, so whatever the transaction does is
-// serialized and nothing has to be unlocked: commit, rollback, a cancelled
-// context or a dropped connection all end the lock with the transaction.
-// Lock and Unlock are still called, on the pinned connection, around a
-// migration whose script has a statement that must run outside a transaction.
+// it. The ledger takes it first in every transaction it opens, then reads the
+// ledger in that transaction, so whatever the transaction does is serialized
+// and nothing has to be unlocked: commit, rollback, a cancelled context or a
+// dropped connection all end the lock with the transaction. Lock and Unlock
+// are still called, on the pinned connection, around a migration whose
+// script has a statement that must run outside a transaction.
+//
+// The ledger, not the lock, does the waiting, and it never waits inside a
+// transaction: each attempt is a transaction of its own that tries the lock
+// once and is rolled back at once when the lock is held, and the ledger
+// sleeps between attempts with no transaction open, until TxWait has passed.
+// A transaction left open while it waits would hold a snapshot, and Postgres's
+// CREATE INDEX CONCURRENTLY waits for every older snapshot to end, so a
+// replica waiting for the key while another runs a concurrent build under it
+// would be waited for by the build it waits for: "deadlock detected", and an
+// invalid index.
 type TxLocker interface {
 	Locker
-	// LockTx takes the lock inside tx, waiting as the lock's settings say,
-	// and fails with an error wrapping ErrLocked when it is not taken in
-	// time. sqlb.DBTX is the transaction's ExecContext and QueryContext.
-	LockTx(ctx context.Context, tx sqlb.DBTX) error
+	// TryLockTx tries the lock once inside tx, without waiting, and reports
+	// whether it was taken. sqlb.DBTX is the transaction's ExecContext and
+	// QueryContext.
+	TryLockTx(ctx context.Context, tx sqlb.DBTX) (bool, error)
+	// TxWait is how long the ledger keeps trying: zero until ctx ends, a
+	// positive duration gives up after it with ErrLocked, and LockNoWait
+	// tries once.
+	TxWait() time.Duration
 }
 
 // PostgresXactLock is Postgres's transaction-level advisory lock,
@@ -177,27 +191,35 @@ type TxLocker interface {
 // transaction one server connection, so the lock is taken and ended on the
 // same one and cannot be left held by a pooled connection nobody owns.
 //
+// It is taken with pg_try_advisory_xact_lock, one attempt per transaction:
+// the ledger waits between attempts with no transaction open (TxLocker), so
+// a waiting replica never holds a snapshot that another replica's CREATE
+// INDEX CONCURRENTLY would wait for.
+//
 // Lock and Unlock are pg_advisory_lock and pg_advisory_unlock, the session
 // lock under the same key, which the ledger uses only around a migration
 // with a statement that cannot run in a transaction (CREATE INDEX
 // CONCURRENTLY); the two kinds share one key space, so either excludes the
-// other.
+// other. Lock waits the same way, between single tries.
 type PostgresXactLock struct {
 	Key int64
 	// Wait is how long to wait for another holder: zero waits until ctx
 	// ends, a positive duration gives up after it with ErrLocked, and
-	// LockNoWait tries once (pg_try_advisory_xact_lock).
+	// LockNoWait tries once.
 	Wait time.Duration
 }
 
-// LockTx takes pg_advisory_xact_lock in tx.
-func (p PostgresXactLock) LockTx(ctx context.Context, tx sqlb.DBTX) error {
-	return pgLock(ctx, tx, pgXactLock, p.Key, p.Wait)
+// TryLockTx tries pg_try_advisory_xact_lock once in tx.
+func (p PostgresXactLock) TryLockTx(ctx context.Context, tx sqlb.DBTX) (bool, error) {
+	return tryOnce(ctx, tx, "pg_try_advisory_xact_lock", p.Key)
 }
+
+// TxWait is Wait.
+func (p PostgresXactLock) TxWait() time.Duration { return p.Wait }
 
 // Lock takes the session lock under the same key on conn.
 func (p PostgresXactLock) Lock(ctx context.Context, conn *sql.Conn) error {
-	return pgLock(ctx, conn, pgSessionLock, p.Key, p.Wait)
+	return pgSessionLock(ctx, conn, p.Key, p.Wait)
 }
 
 // Unlock releases the session lock Lock took.
@@ -205,31 +227,39 @@ func (p PostgresXactLock) Unlock(ctx context.Context, conn *sql.Conn) error {
 	return PostgresAdvisoryLock{Key: p.Key}.Unlock(ctx, conn)
 }
 
-// pgLockFuncs are the blocking and the trying form of one advisory lock.
-type pgLockFuncs struct{ block, try string }
+// pgSessionLock takes the session advisory lock key on conn, outside any
+// transaction, by trying pg_try_advisory_lock until wait has passed. It never
+// blocks in pg_advisory_lock: a statement blocked on a lock holds a snapshot
+// for as long as it waits, and the holder's CREATE INDEX CONCURRENTLY waits
+// for that snapshot, which is a deadlock. Trying also sends no cancel request
+// through a pooler and leaves the server's lock_timeout to the migration's
+// own statements.
+func pgSessionLock(ctx context.Context, conn *sql.Conn, key int64, wait time.Duration) error {
+	return retryLock(ctx, wait, fmt.Sprintf("advisory lock %d", key), func() (bool, error) {
+		return tryOnce(ctx, conn, "pg_try_advisory_lock", key)
+	})
+}
 
-var (
-	pgXactLock    = pgLockFuncs{block: "pg_advisory_xact_lock", try: "pg_try_advisory_xact_lock"}
-	pgSessionLock = pgLockFuncs{block: "pg_advisory_lock", try: "pg_try_advisory_lock"}
-)
+// Between two attempts on a held lock retryLock sleeps lockPoll, doubling
+// after every attempt up to lockPollMax: prompt when the holder is quick,
+// and a few statements a second per waiting replica when it is building an
+// index for minutes.
+const lockPollMax = time.Second
 
-// pgLock takes the advisory lock key with f on q. A zero wait blocks in the
-// server until the lock is free or ctx ends; otherwise it tries, and tries
-// again every lockPoll, until wait has passed (once for LockNoWait). Trying
-// rather than blocking under a statement deadline keeps the transaction
-// usable when the wait runs out, sends no cancel request through a pooler,
-// and leaves the server's lock_timeout to the migration's own statements.
-func pgLock(ctx context.Context, q sqlb.DBTX, f pgLockFuncs, key int64, wait time.Duration) error {
-	if wait == 0 {
-		_, err := q.ExecContext(ctx, "SELECT "+f.block+"($1)", key)
-		if err != nil && ctx.Err() != nil {
-			return fmt.Errorf("%w: %w", ErrLocked, ctx.Err())
-		}
-		return err
+// retryLock calls try until it reports the lock taken, fails, or wait has
+// passed: zero waits until ctx ends, a positive duration gives up after it,
+// and LockNoWait (any negative wait) tries once. A wait that runs out, or a
+// ctx that ends, is an error wrapping ErrLocked; what names the lock in it.
+// try must hold nothing when it reports the lock not taken, so the sleep
+// between attempts holds nothing either.
+func retryLock(ctx context.Context, wait time.Duration, what string, try func() (bool, error)) error {
+	var giveUp time.Time
+	if wait != 0 {
+		giveUp = time.Now().Add(max(wait, 0))
 	}
-	giveUp := time.Now().Add(max(wait, 0))
+	pause := lockPoll
 	for {
-		got, err := tryOnce(ctx, q, f.try, key)
+		got, err := try()
 		if err != nil {
 			if ctx.Err() != nil {
 				return fmt.Errorf("%w: %w", ErrLocked, ctx.Err())
@@ -239,14 +269,19 @@ func pgLock(ctx context.Context, q sqlb.DBTX, f pgLockFuncs, key int64, wait tim
 		if got {
 			return nil
 		}
-		if !time.Now().Before(giveUp) {
-			return fmt.Errorf("%w: advisory lock %d still held after %s", ErrLocked, key, max(wait, 0))
+		sleep := pause
+		if !giveUp.IsZero() {
+			if !time.Now().Before(giveUp) {
+				return fmt.Errorf("%w: %s still held after %s", ErrLocked, what, max(wait, 0))
+			}
+			sleep = min(sleep, time.Until(giveUp))
 		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("%w: %w", ErrLocked, ctx.Err())
-		case <-time.After(min(lockPoll, time.Until(giveUp))):
+		case <-time.After(sleep):
 		}
+		pause = min(2*pause, lockPollMax)
 	}
 }
 

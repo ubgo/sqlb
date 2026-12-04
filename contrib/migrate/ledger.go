@@ -63,13 +63,17 @@ var (
 // connection Apply is given. A Locker that is only a Locker is held for the
 // whole run, from before the ledger is read until after the last migration.
 //
-// A Locker that also implements TxLocker is used differently: its LockTx is
-// called at the start of every transaction the ledger opens, and the lock
-// ends with that transaction; Lock and Unlock are then called only around a
-// migration whose script has a statement that must run outside a
-// transaction. PostgresXactLock, what EngineLock gives on Postgres, is one.
-// A custom Locker reports a lock it could not take in time with an error
-// wrapping ErrLocked.
+// A Locker that also implements TxLocker is used differently: its TryLockTx
+// is the first statement of every transaction the ledger opens, a held lock
+// is tried again in a new transaction, and the lock ends with the
+// transaction; Lock and Unlock are then called only around a migration whose
+// script has a statement that must run outside a transaction.
+// PostgresXactLock, what EngineLock gives on Postgres, is one. A custom
+// Locker reports a lock it could not take in time with an error wrapping
+// ErrLocked. On Postgres, a custom Lock that waits inside one blocked
+// statement holds a snapshot while it waits, and a CREATE INDEX CONCURRENTLY
+// run under the lock waits for that snapshot: a deadlock. The built-in locks
+// wait between single tries for that reason.
 type Locker interface {
 	Lock(ctx context.Context, conn *sql.Conn) error
 	Unlock(ctx context.Context, conn *sql.Conn) error
@@ -479,9 +483,12 @@ type PostgresAdvisoryLock struct {
 	Wait time.Duration
 }
 
-// Lock waits for the lock as Wait says; a cancelled ctx cancels the wait.
+// Lock waits for the lock as Wait says, trying pg_try_advisory_lock with no
+// transaction open rather than blocking in pg_advisory_lock, so a waiting
+// process holds no snapshot that the holder's CREATE INDEX CONCURRENTLY would
+// wait for; a cancelled ctx ends the wait.
 func (p PostgresAdvisoryLock) Lock(ctx context.Context, conn *sql.Conn) error {
-	return pgLock(ctx, conn, pgSessionLock, p.Key, p.Wait)
+	return pgSessionLock(ctx, conn, p.Key, p.Wait)
 }
 
 // Unlock releases it.
@@ -557,7 +564,8 @@ type TableLock struct {
 // DefaultStaleAfter is how old a TableLock row must be to be taken over.
 const DefaultStaleAfter = 15 * time.Minute
 
-// lockPoll is how often a waiting TableLock tries again.
+// lockPoll is how often a waiting TableLock tries again, and the first pause
+// of a waiting Postgres advisory lock (retryLock).
 const lockPoll = 50 * time.Millisecond
 
 func (t TableLock) holder() string {
