@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -14,10 +15,7 @@ import (
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
-	"github.com/ubgo/sqlb/mysql"
-	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
-	"github.com/ubgo/sqlb/sqlite"
 )
 
 // A migration ledger records which migrations have run, so a deploy applies
@@ -52,7 +50,8 @@ var (
 	// ErrNoLedgerDialect is a Ledger for a dialect it has no table for.
 	ErrNoLedgerDialect = errors.New("migrate: the ledger supports postgres, mysql and sqlite")
 	// ErrUnknownMigration is a ledger row Apply was not given, for an owner it
-	// was given, from a Ledger made with RefuseUnknown: the database has been
+	// was given, from a Ledger made with RefuseUnknown: a migration, or a
+	// change the migrator recorded as breaking. The database has been
 	// migrated by newer code than the code now running, typically after a
 	// rollback, and nothing is applied to a schema this code never knew.
 	ErrUnknownMigration = errors.New("migrate: the database has a migration this code does not know")
@@ -130,7 +129,12 @@ func NewLedger(d render.Dialect, table string, lock Locker) (Ledger, error) {
 // only 001 and 002, and plain Apply would skip what it recognises and start
 // the old code on a schema it was never written for. Owners Apply was not
 // given are not judged, because one ledger table can serve several packages,
-// each knowing only its own migrations. l itself is unchanged.
+// each knowing only its own migrations. Of the rows the migrator writes into
+// the same table only a change whose Effect is EffectBreaking is judged: a
+// state, an additive change, a baseline, a statement, a step or an extension
+// leaves a schema the given code runs on, so this release keeps starting
+// beside the migrator and refuses only what would break it. l itself is
+// unchanged.
 func (l Ledger) RefuseUnknown() Ledger {
 	l.refuseUnknown = true
 	return l
@@ -160,24 +164,6 @@ func Checksum(s ddl.Script) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// createLedger is the ledger table's CREATE TABLE IF NOT EXISTS for the
-// dialect, written by the dialect's own builders.
-func (l Ledger) createLedger() (ddl.Script, error) {
-	owner := sqlb.Col[string](l.table, colOwner)
-	name := sqlb.Col[string](l.table, colName)
-	sum := sqlb.Col[string](l.table, colChecksum)
-	at := sqlb.Col[string](l.table, colAppliedAt)
-	cols := []ddl.ColumnSpec{ddl.Column(owner), ddl.Column(name), ddl.Column(sum), ddl.Column(at)}
-	switch render.DialectName(l.dialect) {
-	case render.DialectPostgres:
-		return pg.CreateTable(l.table).IfNotExists().Column(cols[0], cols[1:]...).Clause(pg.PrimaryKey(owner, name)).Build()
-	case render.DialectMySQL:
-		return mysql.CreateTable(l.table).IfNotExists().Column(cols[0], cols[1:]...).Clause(mysql.PrimaryKey(owner, name)).Build()
-	default:
-		return sqlite.CreateTable(l.table).IfNotExists().Column(cols[0], cols[1:]...).Clause(sqlite.PrimaryKey(owner, name)).Build()
-	}
-}
-
 // record is the ledger row for m as a statement of its own, every value a
 // literal, so it joins the migration's script and commits in the same
 // transaction as its last statements where the engine has transactional DDL.
@@ -194,12 +180,29 @@ func (l Ledger) record(m Migration, sum string, at time.Time) (ddl.Statement, er
 }
 
 // AppliedMigration is one row of the ledger: which migration ran, the
-// checksum of the script that ran, and when.
+// checksum of the script that ran, and when. A row the migrator wrote also
+// says what kind of row it is and where it stands in the ledger's order; a row
+// Apply or Adopt wrote, or one read from a ledger an earlier release created,
+// is a RowMigration with a zero Seq, Generation and Effect.
 type AppliedMigration struct {
 	Owner, Name, Checksum string
 	// AppliedAt is when Apply recorded the migration, in UTC, to the
-	// nanosecond where the clock had it.
+	// nanosecond where the clock had it. It orders only the rows written
+	// without a Seq; Seq orders the rest.
 	AppliedAt time.Time
+	// Kind is what the row records. A row with none, every row Apply and
+	// Adopt write, is RowMigration; a kind this release does not name is
+	// kept as written.
+	Kind RowKind
+	// Seq is the row's place in the ledger's order, from 1, taken under the
+	// lock; zero for a row written without one.
+	Seq int64
+	// Generation is the owner's generation the row was written under; zero
+	// for a row written without one.
+	Generation int64
+	// Effect is a change row's effect on code that does not know it; empty
+	// for every other row.
+	Effect Effect
 }
 
 // appliedAtLayout is how the ledger writes applied_at: text, in UTC, the
@@ -209,9 +212,12 @@ type AppliedMigration struct {
 // Go after parsing.
 const appliedAtLayout = time.RFC3339Nano
 
-// Applied returns every migration the ledger records, oldest first; two
-// recorded at the same instant come in owner, then name, order, so the result
-// is deterministic. A database with no ledger table has applied none, and
+// Applied returns every row the ledger records, oldest first: the rows
+// written without a sequence, which are every row Apply and Adopt write, by
+// when they were recorded, two at the same instant in owner, then name, order,
+// so the result is deterministic; then the rows the migrator wrote, by Seq.
+// Besides migrations the migrator records rows of other kinds, which Kind
+// tells apart. A database with no ledger table has applied none, and
 // that is an empty list rather than an error, because a database nobody has
 // migrated yet is an ordinary thing to ask about. The table's existence is
 // read from the engine's catalogue rather than inferred from an error, so a
@@ -261,14 +267,36 @@ func (l Ledger) exists(ctx context.Context, conn *sql.Conn) (bool, error) {
 	return found, nil
 }
 
-// rows reads every ledger row, oldest first.
+// rows reads every ledger row, in Applied's order. It selects the four
+// original columns, and each column added since only where the catalogue shows
+// the table has it, so it reads a ledger no release has upgraded yet.
 func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration, error) {
-	owner := sqlb.Col[string](l.table, colOwner)
-	name := sqlb.Col[string](l.table, colName)
-	sum := sqlb.Col[string](l.table, colChecksum)
-	at := sqlb.Col[string](l.table, colAppliedAt)
+	present, err := l.presentColumns(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
 	var o, n, s, a string
-	q, err := sqlb.NewSelect(l.dialect).Columns(sqlb.Bind(owner, &o), sqlb.Bind(name, &n), sqlb.Bind(sum, &s), sqlb.Bind(at, &a)).From(l.table).Build()
+	var seq, gen *int64
+	var kind, effect *string
+	cols := []sqlb.Binding{
+		sqlb.Bind(sqlb.Col[string](l.table, colOwner), &o),
+		sqlb.Bind(sqlb.Col[string](l.table, colName), &n),
+		sqlb.Bind(sqlb.Col[string](l.table, colChecksum), &s),
+		sqlb.Bind(sqlb.Col[string](l.table, colAppliedAt), &a),
+	}
+	if present[colSeq] {
+		cols = append(cols, sqlb.Bind(sqlb.Col[*int64](l.table, colSeq), &seq))
+	}
+	if present[colKind] {
+		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.table, colKind), &kind))
+	}
+	if present[colGeneration] {
+		cols = append(cols, sqlb.Bind(sqlb.Col[*int64](l.table, colGeneration), &gen))
+	}
+	if present[colEffect] {
+		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.table, colEffect), &effect))
+	}
+	q, err := sqlb.NewSelect(l.dialect).Columns(cols...).From(l.table).Build()
 	if err != nil {
 		return nil, err
 	}
@@ -278,13 +306,33 @@ func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration,
 		if err != nil {
 			return fmt.Errorf("migrate: ledger row %s/%s: applied_at %q: %w", o, n, a, err)
 		}
-		out = append(out, AppliedMigration{Owner: o, Name: n, Checksum: s, AppliedAt: when.UTC()})
+		r := AppliedMigration{Owner: o, Name: n, Checksum: s, AppliedAt: when.UTC(), Kind: RowMigration}
+		if seq != nil {
+			r.Seq = *seq
+		}
+		if kind != nil {
+			r.Kind = RowKind(*kind)
+		}
+		if gen != nil {
+			r.Generation = *gen
+		}
+		if effect != nil {
+			r.Effect = Effect(*effect)
+		}
+		out = append(out, r)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	slices.SortStableFunc(out, func(x, y AppliedMigration) int {
+		// A row without a sequence, zero, was written before the ledger had
+		// one or by an Apply that writes none, and comes before every row
+		// that has one, whatever the times say; those rows alone are ordered
+		// by time.
+		if c := cmp.Compare(x.Seq, y.Seq); c != 0 {
+			return c
+		}
 		if c := x.AppliedAt.Compare(y.AppliedAt); c != 0 {
 			return c
 		}
@@ -296,20 +344,31 @@ func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration,
 	return out, nil
 }
 
-// unknown names, as "owner/name", every recorded migration under an owner of
-// ms that ms does not contain, oldest first.
-func unknown(recorded []AppliedMigration, ms []Migration) []string {
+// unknown is every recorded row under an owner of ms that ms does not
+// contain and that is judged at all (AppliedMigration.judged), oldest first:
+// what RefuseUnknown refuses and Status reports as Unknown, decided in one
+// place so the two cannot disagree.
+func unknown(recorded []AppliedMigration, ms []Migration) []AppliedMigration {
 	owners := map[string]bool{}
 	given := map[[2]string]bool{}
 	for _, m := range ms {
 		owners[m.Owner] = true
 		given[[2]string{m.Owner, m.Name}] = true
 	}
-	var out []string
+	out := []AppliedMigration{}
 	for _, r := range recorded {
-		if owners[r.Owner] && !given[[2]string{r.Owner, r.Name}] {
-			out = append(out, r.Owner+"/"+r.Name)
+		if r.judged() && owners[r.Owner] && !given[[2]string{r.Owner, r.Name}] {
+			out = append(out, r)
 		}
+	}
+	return out
+}
+
+// rowNames is each row as "owner/name", in order.
+func rowNames(rs []AppliedMigration) []string {
+	out := make([]string, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, r.Owner+"/"+r.Name)
 	}
 	return out
 }

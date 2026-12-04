@@ -252,13 +252,17 @@ func (l Ledger) AdoptDB(ctx context.Context, db *sql.DB, ran Ran, ms ...Migratio
 }
 
 // TableScript is the statement that creates the ledger table if it is not
-// there, CREATE TABLE IF NOT EXISTS for the ledger's dialect: the statement
-// Apply runs before anything else.
+// there, CREATE TABLE IF NOT EXISTS for the ledger's dialect with every
+// column the ledger has: the statement Apply runs before anything else. It
+// does not alter a ledger an earlier release created, which has only the
+// first four columns: the rows a script records need no more, and the next
+// Apply or Adopt adds the rest itself, with statements guarded in ways only a
+// runner that honours SkipIf keeps, which is why they are not here.
 func (l Ledger) TableScript() (ddl.Script, error) {
 	if l.dialect == nil {
 		return nil, fmt.Errorf("%w: a zero Ledger; use NewLedger", ErrNoLedgerDialect)
 	}
-	return l.createLedger()
+	return l.createTable()
 }
 
 // RecordStatement is the INSERT that records m in the ledger, with every

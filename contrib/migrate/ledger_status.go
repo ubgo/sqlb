@@ -30,10 +30,13 @@ type Status struct {
 	// ErrChecksumMismatch.
 	Changed []string
 	// Unknown are the ledger's rows under an owner that was given whose
-	// name was not: migrations a newer release applied. Oldest first, as
-	// Applied returns them. Rows of owners that were not given are not
-	// judged, by the same rule as RefuseUnknown, because one ledger table
-	// can serve several packages.
+	// name was not: migrations a newer release applied, and changes the
+	// migrator applied that break code which does not know them. Oldest
+	// first, as Applied returns them. Every other row the migrator writes (a
+	// state, an additive change, a baseline, a statement, a step, an
+	// extension) is not judged, because it leaves a schema this program can
+	// run on; nor are rows of owners that were not given, by the same rule
+	// as RefuseUnknown, because one ledger table can serve several packages.
 	Unknown []AppliedMigration
 }
 
@@ -48,13 +51,7 @@ func (s Status) Current() bool {
 }
 
 // UnknownNames is Unknown as "owner/name", oldest first.
-func (s Status) UnknownNames() []string {
-	out := make([]string, 0, len(s.Unknown))
-	for _, r := range s.Unknown {
-		out = append(out, r.Owner+"/"+r.Name)
-	}
-	return out
-}
+func (s Status) UnknownNames() []string { return rowNames(s.Unknown) }
 
 // Status compares the ledger with ms without changing anything: it takes no
 // lock and creates no table, so a database nobody has migrated yet reports
@@ -114,16 +111,6 @@ func compare(recorded []AppliedMigration, ms []Migration) Status {
 			out.Applied = append(out.Applied, name)
 		}
 	}
-	owners := map[string]bool{}
-	given := map[[2]string]bool{}
-	for _, m := range ms {
-		owners[m.Owner] = true
-		given[[2]string{m.Owner, m.Name}] = true
-	}
-	for _, r := range recorded {
-		if owners[r.Owner] && !given[[2]string{r.Owner, r.Name}] {
-			out.Unknown = append(out.Unknown, r)
-		}
-	}
+	out.Unknown = unknown(recorded, ms)
 	return out
 }

@@ -1,0 +1,171 @@
+package migrate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/mysql"
+	"github.com/ubgo/sqlb/pg"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/sqlite"
+)
+
+// Bringing the ledger table to its current shape. A database may have no
+// ledger, a ledger an earlier release created with the original four
+// columns, or one already upgraded, and every release must start on all
+// three. So the ledger is never altered by comparing versions: the table is
+// created with every column when it is missing, and each column added since
+// is added by a statement of its own that does nothing when the column is
+// there. The same statements run on every start, which is what makes the
+// upgrade safe to repeat and safe for two processes starting at once under
+// the lock.
+
+// createLedger is the ledger table brought to its current shape, what Apply
+// and Adopt run before they read it: createTable, then upgradeTable.
+func (l Ledger) createLedger() (ddl.Script, error) {
+	script, err := l.createTable()
+	if err != nil {
+		return nil, err
+	}
+	upgrade, err := l.upgradeTable()
+	if err != nil {
+		return nil, err
+	}
+	return append(script, upgrade...), nil
+}
+
+// createTable is CREATE TABLE IF NOT EXISTS with every column, the original
+// four and every one added since: TableScript. It needs no guard beyond its
+// own IF NOT EXISTS, so a script that starts with it runs as plain text on a
+// database with no ledger. On a ledger an earlier release created it does
+// nothing, and the next start's upgradeTable adds what is missing.
+func (l Ledger) createTable() (ddl.Script, error) {
+	owner := sqlb.Col[string](l.table, colOwner)
+	name := sqlb.Col[string](l.table, colName)
+	cols := append([]ddl.ColumnSpec{
+		ddl.Column(owner),
+		ddl.Column(name),
+		ddl.Column(sqlb.Col[string](l.table, colChecksum)),
+		ddl.Column(sqlb.Col[string](l.table, colAppliedAt)),
+	}, l.addedColumns()...)
+	switch render.DialectName(l.dialect) {
+	case render.DialectPostgres:
+		return pg.CreateTable(l.table).IfNotExists().Column(cols[0], cols[1:]...).Clause(pg.PrimaryKey(owner, name)).Build()
+	case render.DialectMySQL:
+		return mysql.CreateTable(l.table).IfNotExists().Column(cols[0], cols[1:]...).Clause(mysql.PrimaryKey(owner, name)).Build()
+	default:
+		return sqlite.CreateTable(l.table).IfNotExists().Column(cols[0], cols[1:]...).Clause(sqlite.PrimaryKey(owner, name)).Build()
+	}
+}
+
+// upgradeTable is one guarded ADD COLUMN per column added since the first
+// release, in the order they were added, each a no-op where the column is
+// there. The guard is the engine's own where it has one, Postgres's ADD
+// COLUMN IF NOT EXISTS, and a catalogue query as the statement's SkipIf on
+// SQLite and MySQL, which have none for a column; that is why it runs only
+// where the ledger runs its own statements, which honour SkipIf, and is not
+// part of TableScript, whose statements a person may run as plain text. Each
+// column is a statement of its own because MySQL commits every ALTER TABLE on
+// its own: a start that fails part-way leaves some columns added, and the
+// next start adds the rest.
+func (l Ledger) upgradeTable() (ddl.Script, error) {
+	var script ddl.Script
+	for _, c := range l.addedColumns() {
+		add, err := l.addColumn(c)
+		if err != nil {
+			return nil, err
+		}
+		script = append(script, add...)
+	}
+	return script, nil
+}
+
+// addedColumns are the columns added to the ledger after its first release,
+// in the order they were added, every one nullable so the rows written before
+// it stay valid. MySQL's text spelling is VARCHAR(255), too short for a
+// state's encoding or a change's description, so those two are MEDIUMTEXT
+// there, which holds 16 MB; the other engines' text has no length.
+func (l Ledger) addedColumns() []ddl.ColumnSpec {
+	detail := ddl.Column(sqlb.Col[*string](l.table, colDetail))
+	state := ddl.Column(sqlb.Col[*string](l.table, colState))
+	if render.DialectName(l.dialect) == render.DialectMySQL {
+		detail = detail.As(ddl.RawType[*string]("MEDIUMTEXT"))
+		state = state.As(ddl.RawType[*string]("MEDIUMTEXT"))
+	}
+	return []ddl.ColumnSpec{
+		ddl.Column(sqlb.Col[*int64](l.table, colSeq)),
+		ddl.Column(sqlb.Col[*string](l.table, colKind)),
+		ddl.Column(sqlb.Col[*int64](l.table, colGeneration)),
+		ddl.Column(sqlb.Col[*string](l.table, colEffect)),
+		detail,
+		ddl.Column(sqlb.Col[*string](l.table, colAppliedBy)),
+		state,
+	}
+}
+
+// addColumn is the guarded statement that adds c to the ledger table unless
+// the table has it.
+func (l Ledger) addColumn(c ddl.ColumnSpec) (ddl.Script, error) {
+	if render.DialectName(l.dialect) == render.DialectPostgres {
+		return pg.AlterTable(l.table).Clause(pg.AddColumnIfNotExists(c)).Build()
+	}
+	var script ddl.Script
+	var err error
+	a := sqlb.NewInlineArgs(l.dialect)
+	var guard string
+	if render.DialectName(l.dialect) == render.DialectMySQL {
+		script, err = mysql.AlterTable(l.table).Action(ddl.AddColumn(c)).Build()
+		guard = "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = " + a.Literal(l.table.Name) + " AND column_name = " + a.Literal(c.ColumnName())
+	} else {
+		script, err = sqlite.AlterTable(l.table).Action(ddl.AddColumn(c)).Build()
+		guard = "SELECT 1 FROM pragma_table_info(" + a.Literal(l.table.Name) + ") WHERE name = " + a.Literal(c.ColumnName())
+	}
+	if err = errors.Join(err, a.Err()); err != nil {
+		return nil, fmt.Errorf("migrate: the ledger's column %s: %w", c.ColumnName(), err)
+	}
+	for i := range script {
+		script[i].SkipIf = guard
+	}
+	return script, nil
+}
+
+// presentColumns reads from the catalogue which columns the ledger table has.
+// A read selects a column added after the first release only where the table
+// has it, because Applied and Status take no lock and change nothing, so they
+// may meet a ledger an earlier release created that no newer release has
+// upgraded yet; and on MySQL a start that failed part-way may have added only
+// some. A table that is not there has no columns.
+func (l Ledger) presentColumns(ctx context.Context, q execQuerier) (map[string]bool, error) {
+	var query string
+	var arg any
+	switch render.DialectName(l.dialect) {
+	case render.DialectPostgres:
+		query = "SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped"
+		arg = l.table.Qualified(l.dialect)
+	case render.DialectMySQL:
+		query = "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?"
+		arg = l.table.Name
+	default:
+		query = "SELECT name FROM pragma_table_info(?)"
+		arg = l.table.Name
+	}
+	rows, err := q.QueryContext(ctx, query, arg)
+	if err != nil {
+		return nil, fmt.Errorf("migrate: the ledger %s's columns: %w", l.table.Name, err)
+	}
+	present := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, errors.Join(fmt.Errorf("migrate: the ledger %s's columns: %w", l.table.Name, err), rows.Close())
+		}
+		present[name] = true
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("migrate: the ledger %s's columns: %w", l.table.Name, err)
+	}
+	return present, nil
+}
