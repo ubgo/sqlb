@@ -156,10 +156,10 @@ func normalPredicate(s string) string {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		switch {
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+		switch c {
+		case ' ', '\t', '\n', '\r':
 			space = true
-		case c == '\'' || c == '"' || c == '`':
+		case '\'', '"', '`':
 			j := closingQuote(s, i)
 			lit := s[i : j+1]
 			if c != '\'' {
