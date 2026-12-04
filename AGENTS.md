@@ -4,7 +4,7 @@ Instructions for AI agents working in this repository. Humans should read [CONTR
 
 ## What this is
 
-A typed SQL layer for Go libraries that own database tables and cannot depend on an ORM. Read [docsi/STATUS.md](./docsi/STATUS.md) first: it says which engines are real, what has been executed against a database, and every known gap, so you do not spend a session re-deriving it. Then [docs/README.md](./docs/README.md) for the topic index.
+A typed SQL layer for Go libraries that own database tables and cannot depend on an ORM. Maintainers have private notes in `docsi/`, which a public clone does not contain; when it is there, read `docsi/STATUS.md` first: it says which engines are real, what has been executed against a database, and every known gap, so you do not spend a session re-deriving it. Then [docs/README.md](./docs/README.md) for the topic index.
 
 ## Before you finish
 
