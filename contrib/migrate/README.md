@@ -26,7 +26,7 @@ It orders the statements to create a database that does not yet exist, and it ru
 
 It does **not diff against a live database**; `contrib/vet`'s `CompareTables` does that, and reports rather than repairs. Its **ledger is opt-in and records, nothing more**: `Ledger.Apply` runs the migrations it is handed, once each, under a lock, `Ledger.Adopt` records ones that already ran without running them (`Ledger.AdoptPrepared` when deciding which ran means reading the database), `Ledger.Script` writes what `Apply` would run as statements, and `Ledger.Applied` reads back what it recorded. Which migrations exist, what they are called, what order they come in and when a deploy runs them stay the application's decision, per ADR-0003: there is no migration directory, no file loader, no command line and no down migration.
 
-So this is not a migration tool in the golang-migrate or Atlas sense, and it does not want to become one.
+So today this is not a migration tool in the golang-migrate or Atlas sense. That is changing on purpose: an auto mode is planned for this module, where each module hands over its table definitions and the application makes one call that compares them with the live database and applies the safe changes (new tables and columns, wider types, new indexes) under one central ledger, never dropping anything it was not told to. Until it ships, everything below is what exists. The root module stays as it is: `ddl` and the engine packages render the statement they are given and decide nothing.
 
 ## Installing from DDL
 

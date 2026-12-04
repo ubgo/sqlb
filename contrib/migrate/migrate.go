@@ -72,7 +72,9 @@ func SQLType(d render.Dialect, c schema.Column) (string, error) {
 //
 // Foreign keys are rendered inline rather than as separate ALTER statements,
 // which is why the creation order from Set.Sorted matters: an inline reference
-// to a table that does not exist yet is rejected by every engine here.
+// to a table that does not exist yet is rejected by Postgres and MySQL. SQLite
+// accepts it and checks the reference only when a row is written, so the order
+// is kept there too, for one rule on every engine.
 func CreateTable(d render.Dialect, t schema.Table) (string, error) {
 	if err := t.Validate(); err != nil {
 		return "", err
