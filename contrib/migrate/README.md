@@ -10,6 +10,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 
 ## Contents
 
+- [Example](#example)
 - [Auto mode](#auto-mode)
 - [Moving from numbered migrations](#moving-from-numbered-migrations)
 - [The command line](#the-command-line)
@@ -30,6 +31,20 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Extensions](#extensions)
 - [Why this is a separate module](#why-this-is-a-separate-module)
 
+## Example
+
+[`enginetest/acme`](enginetest/acme/doc.go) is a whole application written with what this module ships, and `go test` runs it. Each module declares its tables once, as the `pg.CreateTable` and `sqlite.CreateTable` builders it already writes, with their indexes and comments, and returns them as a `Contribution`:
+
+- `widgets`, a module in two releases: the second adds a nullable column and raises the module's generation;
+- `orders`, a module switching from two numbered migrations, with a `Once` backfill of a new column;
+- `search`, a Postgres-only plugin whose trigram index needs `pg_trgm`;
+- `app`, the one list of contributions and the one `Config`: `Legacy` names the rows orders' numbered migrations left, `Extensions` declares `pg_trgm` for the plugin;
+- `cmd/migrate`, the [command line](#the-command-line) embedded with `cli.Main` in ten lines.
+
+The `acme` package's `Example` is the whole flow on Postgres, and prints what each start applied. It starts from the database the last numbered release left, with three orders. The release that switches adopts the two migration rows, creates `pg_trgm`, adds orders' status column, its check and a comment, creates widgets and the plugin's table after it, and runs the backfill once over the two paid orders. The next release adds the column, and a later start applies nothing. With `SQLB_PG_DSN` set it runs in a database of its own, created and dropped by the test; without it, it prints a `SKIPPED` line. The `app` package's `Example` is the first start on SQLite, and always runs.
+
+The snippets on this page each show one piece; the example is where they meet.
+
 ## Auto mode
 
 Each library hands the application its tables as a `Contribution` ([Contributions](#contributions)), and the application makes one call before it serves:
@@ -39,7 +54,7 @@ cfg := migrate.Config{Dialect: pg.Dialect{}, Direct: directDB, Report: slog.Defa
 res, err := migrate.Auto(ctx, db, cfg, widgets.Contribution(), orders.Contribution())
 ```
 
-`Auto` compares every owner's definitions with the live database and applies the safe changes, recording each in one central ledger. It validates every contribution before it uses a connection, brings the ledger table to its current shape, creates the extensions the application declares and the database lacks ([Extensions](#extensions)), and then takes each owner in foreign-key order:
+`Auto` compares every owner's definitions with the live database and applies the safe changes, recording each in one central ledger ([the example](#example) is this call in a whole application). It validates every contribution before it uses a connection, brings the ledger table to its current shape, creates the extensions the application declares and the database lacks ([Extensions](#extensions)), and then takes each owner in foreign-key order:
 
 1. It judges this release's generation against the ledger's ([Generations](#generations)). For an older release it changes nothing for the owner, reports what differs, and starts or refuses under `Config.Newer`.
 2. It runs the owner's hand-written migrations that the ledger has not recorded, each as one change, then plans the owner again, so the definitions are compared with what the migrations made.
