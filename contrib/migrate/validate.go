@@ -122,6 +122,8 @@ type validation struct {
 	// legacy is every owner Config.Legacy names an old ledger of, whose
 	// hand-written migrations are in the database rather than in its code.
 	legacy map[string]bool
+	// declared is every extension Config.Extensions declares, by name.
+	declared map[string]bool
 }
 
 // rules are validation's rules, in the order their refusals are reported.
@@ -145,6 +147,7 @@ var rules = []struct {
 	{"statements", checkStatements},
 	{"statement engines", checkStatementEngines},
 	{"done by", checkDoneBy},
+	{"requires", checkRequires},
 }
 
 // validateContributions checks contributions for a run against cfg.Dialect, returning
@@ -159,9 +162,12 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: Config.Dialect is %s; migrate runs on postgres, sqlite and mysql", errInvalidContribution, engine)
 	}
-	v := &validation{engine: engine, limit: limit, legacy: map[string]bool{}}
+	v := &validation{engine: engine, limit: limit, legacy: map[string]bool{}, declared: map[string]bool{}}
 	for _, f := range cfg.Legacy {
 		v.legacy[f.Owner] = true
+	}
+	for _, x := range cfg.Extensions {
+		v.declared[x.Name] = true
 	}
 	var errs []error
 	for i, c := range cs {
@@ -215,7 +221,7 @@ func checkOwnerName(v *validation) []refusal {
 		switch o.c.Owner {
 		case "":
 			out = append(out, refusal{owner: o.label, reason: "a contribution needs an owner, the name its ledger rows are recorded under"})
-		case "app":
+		case appOwner:
 			out = append(out, refusal{owner: o.label, reason: `the owner "app" is reserved for the rows the run writes for the application itself, its extensions`})
 		}
 	}
@@ -732,6 +738,24 @@ func checkDoneBy(v *validation) []refusal {
 					refuse(fmt.Sprintf("DoneBy names migration %q, which the owner never had: Contribution.Migrations lists none of that name and Config.Legacy names no old ledger of the owner's", m))
 				}
 				seen[m] = true
+			}
+		}
+	}
+	return out
+}
+
+// checkRequires refuses an extension a contribution requires that the
+// application does not declare in Config.Extensions. The application declares
+// each extension once, with its schema and version, so two libraries can
+// never ask for one extension in two places, and a library never creates one
+// itself; a requirement nobody declared would otherwise surface later, as a
+// type or function missing from the first table that uses it.
+func checkRequires(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		for _, name := range o.c.Requires {
+			if !v.declared[name] {
+				out = append(out, refusal{owner: o.label, object: extensionPath(name), reason: "required, and the application does not declare it in Config.Extensions; declare it there once, with its schema and version, for every library that requires it"})
 			}
 		}
 	}

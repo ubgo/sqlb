@@ -22,7 +22,10 @@ import (
 //
 //  1. Validate every contribution, before any connection is used.
 //  2. Bring the ledger table to its current shape (not under DryRun).
-//  3. For each owner, in foreign-key order, plan from what the ledger and the
+//  3. Create the extensions the application declares and the database
+//     lacks, and refuse one it has in another schema or below its version
+//     (extension.go), before any owner, whose tables may use them.
+//  4. For each owner, in foreign-key order, plan from what the ledger and the
 //     catalogue say now: judge the release's generation against the
 //     ledger's (an older release reports what differs and changes nothing),
 //     then list the hand-written migrations still to run, then read the
@@ -32,7 +35,7 @@ import (
 //     all of it is read in one REPEATABLE READ transaction, rolled back, so
 //     the plan is the database at one moment even while another process
 //     changes it (session.snapshot).
-//  4. Apply the plan's changes one at a time through the change runner. The
+//  5. Apply the plan's changes one at a time through the change runner. The
 //     runner reads the ledger again under the lock before each change and
 //     runs nothing when another process recorded a row since the plan was
 //     made; the owner is then planned again, and finds less or nothing to
@@ -40,17 +43,17 @@ import (
 //     so the definitions are compared with what the migrations made. The
 //     statements and steps run after the definitions' changes, in the order
 //     written, each a change of its own.
-//  5. Write the owner's state row last, when its definitions or its
+//  6. Write the owner's state row last, when its definitions or its
 //     generation moved, so a run that stops part-way leaves the previous
 //     state recorded and the next run still sees every difference.
-//  6. Under Config.AllowDrop, once every owner is done, drop what the owners
+//  7. Under Config.AllowDrop, once every owner is done, drop what the owners
 //     retired and the database still has, planned from one snapshot again
 //     and applied a change at a time (drop.go); an owner this release is
 //     older for drops nothing.
 //
 // An owner with old ledgers in Config.Legacy is planned with the rows they
 // would adopt counted as baseline already, and Auto adopts them, under the
-// lock, before step 4, then plans the owner again.
+// lock, before step 5, then plans the owner again.
 //
 // PlanDB, Check and Inspect make the same plan and run nothing: no lock, no
 // ledger upgrade, no row, no adoption. They plan every owner from one
@@ -86,6 +89,16 @@ type Config struct {
 	// database may still hold rows it has not adopted: once adopted it costs
 	// one read per plan and writes nothing.
 	Legacy []LegacyLedger
+	// Extensions is every extension the database needs, each declared once
+	// with its schema and lowest version; a contribution only names the ones
+	// it needs (Contribution.Requires), which must be declared here. Before
+	// any owner a run creates each one the database lacks, recorded under
+	// the ledger owner "app", and refuses to start while the database has
+	// one in another schema than declared or below AtLeast; a role that may
+	// not create one stops the run with ErrExtensionPrivilege. A run never
+	// drops an extension. Postgres only: on SQLite and MySQL a declared
+	// extension is refused with ErrNotInPhase1.
+	Extensions []Extension
 	// Direct is a pool that reaches Postgres without a transaction pooler.
 	// A Postgres change with a statement that cannot run in a transaction,
 	// CREATE INDEX CONCURRENTLY, runs on one of its connections under the
@@ -214,7 +227,8 @@ func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Resu
 	return res, err
 }
 
-// PlanDB is the plan Auto would apply, without applying it: for each owner in
+// PlanDB is the plan Auto would apply, without applying it: the extensions
+// Config.Extensions declares and the database lacks, then for each owner in
 // foreign-key order, its pending hand-written migrations and then the changes
 // its definitions need, then, under Config.AllowDrop, the drops, made from the
 // ledger and the catalogue as they are now. It takes no lock and changes nothing, so it runs beside a live
@@ -222,7 +236,8 @@ func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Resu
 // hand-written migration is listed, and the definitions are planned against
 // the database as it is before the migration runs, which Auto does not do:
 // Auto plans them again after the migration, so its plan may be shorter.
-// It returns the error Auto would stop with: ErrRefused, ErrNewerDatabase,
+// It returns the error Auto would stop with: ErrRefused (an extension refused
+// among them), ErrNewerDatabase,
 // ErrUnknownMigration or the error adopting its legacy ledgers would stop
 // with, naming the owner. An owner this release is older than
 // the database for has nothing in the plan.
@@ -232,15 +247,18 @@ func PlanDB(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Ch
 		return nil, err
 	}
 	defer s.close()
-	plans, drops, err := s.plans(ctx)
+	rp, err := s.plans(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := Changes{}
-	for _, p := range plans {
+	for _, c := range rp.extensions.changes {
+		out = append(out, c.export())
+	}
+	for _, p := range rp.owners {
 		out = append(out, p.pending()...)
 	}
-	for _, c := range drops.changes {
+	for _, c := range rp.drops.changes {
 		out = append(out, c.export())
 	}
 	return out, nil
@@ -266,7 +284,10 @@ func Check(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) erro
 
 // Inspect is how each owner stands, read-only: one OwnerStatus per
 // contribution, in foreign-key order, with its generations, its ledger rows,
-// what Auto would apply and every finding. Unlike PlanDB it does not stop at
+// what Auto would apply and every finding. When Config.Extensions declares
+// any, an OwnerStatus for the ledger owner "app" comes first: its extension
+// rows, the extensions Auto would create, and the refusal Auto would stop
+// with before any owner. Unlike PlanDB it does not stop at
 // an owner Auto would refuse; the status says why in Refusal, and the owners
 // after it are inspected too. It fails only when the database cannot be read
 // or a contribution is invalid.
@@ -276,8 +297,15 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 		return nil, err
 	}
 	defer s.close()
-	out := make([]OwnerStatus, 0, len(s.owners))
+	out := make([]OwnerStatus, 0, len(s.owners)+1)
 	err = s.snapshot(ctx, func(q execQuerier) error {
+		ext, err := s.extensionPlan(ctx, q)
+		if err != nil {
+			return err
+		}
+		if len(s.cfg.Extensions) > 0 {
+			out = append(out, ext.status())
+		}
 		var plans []ownerPlan
 		for _, o := range s.owners {
 			p, err := s.plan(ctx, q, o)
@@ -287,7 +315,7 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 			plans = append(plans, p)
 			out = append(out, p.status())
 		}
-		if slices.ContainsFunc(plans, func(p ownerPlan) bool { return p.stop != nil }) {
+		if ext.stop != nil || slices.ContainsFunc(plans, func(p ownerPlan) bool { return p.stop != nil }) {
 			// Auto would stop before its drops.
 			return nil
 		}
@@ -327,6 +355,9 @@ func open(ctx context.Context, db *sql.DB, cfg Config, cs []Contribution) (*sess
 	}
 	if !cfg.Newer.valid() {
 		return nil, fmt.Errorf("%w: %d", errUnknownNewerPolicy, cfg.Newer)
+	}
+	if err := validExtensions(cfg.Dialect, cfg.Extensions); err != nil {
+		return nil, err
 	}
 	owners, err := validateContributions(cfg, cs)
 	if err != nil {
@@ -400,14 +431,18 @@ func (cfg Config) ledger() (Ledger, error) {
 	return l, nil
 }
 
-// apply is the run under the lock: the ledger brought to its shape, then each
-// owner planned and its plan applied a change at a time, then the drops. A change the runner
+// apply is the run under the lock: the ledger brought to its shape, then the
+// extensions, then each owner planned and its plan applied a change at a
+// time, then the drops. A change the runner
 // did not run because the ledger moved since the plan, and a hand-written
 // migration that ran, send the owner back to be planned again; an owner
 // whose plan has nothing left but its state row ends with that row, and one
 // with nothing at all writes nothing.
 func (s *session) apply(ctx context.Context, res *Result) error {
 	if err := s.ledger.upgrade(ctx, s.conn); err != nil {
+		return err
+	}
+	if err := s.applyExtensions(ctx, res); err != nil {
 		return err
 	}
 	// dropping is every owner this release is not older for, whose
@@ -484,8 +519,12 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 // dryRun is Auto under Config.DryRun: every owner planned, read-only, and
 // what would run reported.
 func (s *session) dryRun(ctx context.Context, res *Result) error {
-	plans, drops, err := s.plans(ctx)
-	for _, p := range plans {
+	rp, err := s.plans(ctx)
+	s.found(ctx, res, rp.extensions.findings)
+	for _, c := range rp.extensions.changes {
+		s.report.planned(ctx, c.export())
+	}
+	for _, p := range rp.owners {
 		s.keep(ctx, res, p)
 		for _, a := range p.adopting {
 			s.report.wouldAdopt(ctx, a)
@@ -494,38 +533,52 @@ func (s *session) dryRun(ctx context.Context, res *Result) error {
 			s.report.planned(ctx, c)
 		}
 	}
-	s.found(ctx, res, drops.findings)
-	for _, c := range drops.changes {
+	s.found(ctx, res, rp.drops.findings)
+	for _, c := range rp.drops.changes {
 		s.report.planned(ctx, c.export())
 	}
 	return err
 }
 
-// plans plans each owner in order, then the drop phase, read-only and from
-// one snapshot, and stops at the first owner a run would stop at, returning
-// the plans made so far, that owner's included, with the error the run would
-// stop with; the drops are planned only when no owner stops, and their
-// refusal is the error then.
-func (s *session) plans(ctx context.Context) ([]ownerPlan, dropPhase, error) {
-	var out []ownerPlan
-	var drops dropPhase
+// runPlan is a whole run planned read-only from one snapshot: the extension
+// phase, each owner in order, and the drop phase.
+type runPlan struct {
+	extensions extensionPhase
+	owners     []ownerPlan
+	drops      dropPhase
+}
+
+// plans plans the extension phase, then each owner in order, then the drop
+// phase, read-only and from one snapshot, and stops where a run would stop:
+// at a refused extension, before any owner, or at the first owner a run would
+// stop at, returning what it planned so far, that owner's plan included, with
+// the error the run would stop with; the drops are planned only when nothing
+// before them stops, and their refusal is the error then.
+func (s *session) plans(ctx context.Context) (runPlan, error) {
+	var rp runPlan
 	err := s.snapshot(ctx, func(q execQuerier) (err error) {
+		if rp.extensions, err = s.extensionPlan(ctx, q); err != nil {
+			return err
+		}
+		if rp.extensions.stop != nil {
+			return rp.extensions.stop
+		}
 		for _, o := range s.owners {
 			p, err := s.plan(ctx, q, o)
 			if err != nil {
 				return err
 			}
-			out = append(out, p)
+			rp.owners = append(rp.owners, p)
 			if p.stop != nil {
 				return p.stop
 			}
 		}
-		if drops, err = s.dropPlan(ctx, q, current(out)); err != nil {
+		if rp.drops, err = s.dropPlan(ctx, q, current(rp.owners)); err != nil {
 			return err
 		}
-		return drops.stop
+		return rp.drops.stop
 	})
-	return out, drops, err
+	return rp, err
 }
 
 // snapshot runs fn with what a plan reads from: on Postgres a REPEATABLE
