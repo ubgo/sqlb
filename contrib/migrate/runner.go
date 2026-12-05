@@ -317,7 +317,8 @@ func (r runner) setLockTimeout(ctx context.Context, q execQuerier, local bool) e
 // hand-written migration's row is named and checksummed as Ledger.Apply
 // names and checksums it, with no detail, so a release that only knows Apply
 // reads it as the migration it ran. A statement's row is statement/<name>,
-// checksummed over the text it ran, and a step's step/<name>/<version>, its
+// checksummed over the text it ran, or, for one a migration already did
+// (DoneBy), over the text it did not run, and a step's step/<name>/<version>, its
 // checksum the version.
 func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) error {
 	d := r.ledger.dialect
@@ -329,6 +330,9 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 		name, detail = c.name, ""
 	case RowStatement:
 		name = statementRowName(c.name)
+		if c.doneBy != "" {
+			sum = Checksum(c.text)
+		}
 	case RowStep:
 		name, sum = stepRowName(c.name, c.version), strconv.Itoa(c.version)
 	}

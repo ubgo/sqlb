@@ -152,7 +152,7 @@ func TestStatementChanges_RunWhatTheLedgerDoesNotRecord(t *testing.T) {
 	sumOnce, sumView := Checksum(ddl.Script(sqlText("UPDATE ONE"))), Checksum(ddl.Script(sqlText("CREATE OR REPLACE VIEW V2")))
 
 	// Nothing recorded: all three run, in the order written, after nothing.
-	changes, changed, findings := statementChanges(o, nil)
+	changes, changed, findings := statementChanges(o, nil, nil, nil)
 	if len(changed)+len(findings) > 0 {
 		t.Fatalf("a fresh ledger reported %v %v", changed, findings)
 	}
@@ -178,7 +178,7 @@ func TestStatementChanges_RunWhatTheLedgerDoesNotRecord(t *testing.T) {
 		AppliedMigration{Name: "statement/totals_view", Kind: RowStatement, Checksum: sumView},
 		AppliedMigration{Name: "step/index_labels/2", Kind: RowStep, Checksum: "2"},
 	)
-	if changes, changed, findings := statementChanges(o, now); len(changes)+len(changed)+len(findings) > 0 {
+	if changes, changed, findings := statementChanges(o, now, nil, nil); len(changes)+len(changed)+len(findings) > 0 {
 		t.Fatalf("an up-to-date ledger planned %v %v %v", changes, changed, findings)
 	}
 
@@ -189,7 +189,7 @@ func TestStatementChanges_RunWhatTheLedgerDoesNotRecord(t *testing.T) {
 		AppliedMigration{Name: "statement/totals_view", Kind: RowStatement, Checksum: "old"},
 		AppliedMigration{Name: "step/index_labels/1", Kind: RowStep, Checksum: "1"},
 	)
-	changes, changed, findings = statementChanges(o, old)
+	changes, changed, findings = statementChanges(o, old, nil, nil)
 	if !slices.Equal(changed, []string{"statement/backfill"}) || len(findings) != 1 || findings[0].Refused ||
 		findings[0].Object != `statement "backfill"` || !strings.Contains(findings[0].Message, "give it a new name") {
 		t.Errorf("the changed Once: %v %+v", changed, findings)
@@ -200,7 +200,7 @@ func TestStatementChanges_RunWhatTheLedgerDoesNotRecord(t *testing.T) {
 	}
 
 	// A row of another kind under the same name is not the statement's.
-	if changes, _, _ := statementChanges(o, ledgerRows(AppliedMigration{Name: "statement/backfill", Kind: RowBaseline, Checksum: sumOnce})); len(changes) != 3 {
+	if changes, _, _ := statementChanges(o, ledgerRows(AppliedMigration{Name: "statement/backfill", Kind: RowBaseline, Checksum: sumOnce}), nil, nil); len(changes) != 3 {
 		t.Errorf("a baseline row was read as the statement's: %d changes", len(changes))
 	}
 }

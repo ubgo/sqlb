@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -42,6 +43,9 @@ type Statement struct {
 	version int
 	// step is a Step's function.
 	step StepFunc
+	// doneBy names the hand-written migrations, any one of which already
+	// did a Once statement's work: set by DoneBy, nil otherwise.
+	doneBy []string
 }
 
 // statementKind is how a statement decides whether to run. Its zero value is
@@ -66,6 +70,27 @@ const (
 // work, give it a new name.
 func Once(name string, scripts ...EngineScript) Statement {
 	return Statement{kind: runOnce, name: name, scripts: scripts}
+}
+
+// DoneBy is the Once statement s, counted as already done on a database
+// whose ledger records any one of the owner's hand-written migrations named,
+// as a migration row or as a baseline row adoption made: the work a numbered
+// migration did and the module moved out of it when it switched. There the
+// statement is not run; its row is recorded without running it, checksummed
+// over the text it would have run, so status and the state agree and no
+// later start runs it. On a database whose ledger records none of the
+// owner's numbered migrations, a fresh one, it runs as a Once does. On one
+// that records some but none of these, it is refused rather than run: the
+// name is misspelt, or the database is older than that migration, and
+// running a non-idempotent statement a migration already ran would do its
+// work twice. Validation refuses DoneBy on an OnChange statement or a step,
+// and a name the owner cannot have had: none of its Contribution.Migrations,
+// when Config.Legacy names no old ledger of the owner's. DoneBy returns a
+// derived statement and leaves s as it was; called again, it adds the names.
+func (s Statement) DoneBy(migration string, more ...string) Statement {
+	names := make([]string, 0, len(s.doneBy)+1+len(more))
+	s.doneBy = append(append(append(names, s.doneBy...), migration), more...)
+	return s
 }
 
 // OnChange is a statement that runs again whenever its rendered text
@@ -252,7 +277,11 @@ type ownedStatement struct {
 // ledger rows: each that must run, in the order written, as a change after
 // the tables'; and for each Once whose text changed after it ran, its row's
 // name for OwnerStatus.Changed and a finding, since it is not run again.
-func statementChanges(o owned, rows []AppliedMigration) (changes []change, changed []string, findings []Finding) {
+// numbered is the owner's hand-written migrations the ledger records, as
+// migration or baseline rows, the rows adopting would make counted, and
+// planned the plan's migrations that run before the statements: what a Once
+// with DoneBy is judged by (doneByChange).
+func statementChanges(o owned, rows []AppliedMigration, numbered map[string]AppliedMigration, planned []change) (changes []change, changed []string, findings []Finding) {
 	ran := map[string]AppliedMigration{}
 	for _, r := range rows {
 		if r.Kind == RowStatement || r.Kind == RowStep {
@@ -274,6 +303,12 @@ func statementChanges(o owned, rows []AppliedMigration) (changes []change, chang
 		prev, ok := ran[statementRowName(s.name)]
 		sum := Checksum(st.script)
 		switch {
+		case !ok && s.kind == runOnce && len(s.doneBy) > 0:
+			var refused *Finding
+			if c, refused = doneByChange(c, s, st.script, numbered, planned); refused != nil {
+				findings = append(findings, *refused)
+				continue
+			}
 		case !ok && s.kind == runOnce:
 			c.detail = "run once"
 		case !ok:
@@ -291,4 +326,35 @@ func statementChanges(o owned, rows []AppliedMigration) (changes []change, chang
 		changes = append(changes, c)
 	}
 	return changes, changed, findings
+}
+
+// doneByChange is c, the change of a Once statement s with DoneBy that has
+// no row, once judged against the owner's numbered migrations. When the
+// ledger records one of the migrations DoneBy names, or the plan runs one
+// before the statements, c runs nothing and records the statement's row,
+// checksummed over text, the statement's text on the run's engine. When the
+// ledger records none of the owner's numbered migrations, a fresh database,
+// c runs the statement. When it records some but none of these, the
+// statement is refused: the name is misspelt or the database is older than
+// that migration, and running it could do the migration's work twice.
+func doneByChange(c change, s Statement, text ddl.Script, numbered map[string]AppliedMigration, planned []change) (change, *Finding) {
+	for _, m := range s.doneBy {
+		_, recorded := numbered[m]
+		if recorded || slices.ContainsFunc(planned, func(p change) bool { return p.name == m }) {
+			c.doneBy, c.text, c.script, c.rows = m, text, nil, true
+			c.detail = "done by migration " + quote(m) + ", recorded without running"
+			return c, nil
+		}
+	}
+	if len(numbered) == 0 {
+		c.detail = "run once"
+		return c, nil
+	}
+	quoted := make([]string, len(s.doneBy))
+	for i, m := range s.doneBy {
+		quoted[i] = quote(m)
+	}
+	return c, &Finding{Owner: c.owner, Object: c.path, Refused: true, Message: fmt.Sprintf(
+		"done by %s, which the ledger does not record for the owner, though it records %d of the owner's numbered migrations: the name is misspelt, or the database is older than that migration, which a switch with DoneBy does not support; run here, the statement could do that migration's work a second time. Correct the name, or bring the database to that migration with the release before the switch first",
+		strings.Join(quoted, " or "), len(numbered))}
 }

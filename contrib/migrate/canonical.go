@@ -71,16 +71,22 @@ import (
 //
 // An owner's statements and steps follow its tables, sorted by name, one line
 // each, saying what decides whether each runs: a Once statement runs once
-// whatever its text, so only its name is written; an OnChange statement runs
-// again when its text changes, so its text's checksum is; a step runs again
-// when its version is raised, so its version is:
+// whatever its text, so only its name is written, and, when DoneBy names
+// the migrations that already did its work, which decide whether it runs on
+// a database that ran them, their names, sorted and without repeats; an
+// OnChange statement runs again when its text changes, so its text's
+// checksum is; a step runs again when its version is raised, so its version
+// is:
 //
 //	statement "backfill_paid" once true
+//	statement "prices_in_cents" once true
+//	statement "prices_in_cents" done_by ["0006_prices_in_cents"]
 //	statement "orders_total_fn" on_change "9f2c..."
 //	step "index_labels" version "2"
 //
 // An owner with no statements writes none of these lines, which is why
-// adding them moved no existing encoding.
+// adding them moved no existing encoding, and a Once with no DoneBy writes no
+// done_by line, which is why adding DoneBy moved none either.
 //
 // An index or foreign key may be unnamed, because an unnamed constraint is
 // legal SQL and Describe reports one with an empty name. Unnamed objects of
@@ -379,6 +385,9 @@ func statementsEncoding(d render.Dialect, ss []Statement) (string, error) {
 		switch s.kind {
 		case runOnce:
 			e.line(s.path(), "once", "true")
+			doneBy := slices.Clone(s.doneBy)
+			slices.Sort(doneBy)
+			e.list(s.path(), "done_by", slices.Compact(doneBy))
 		case runOnChange:
 			script, _, err := s.render(d)
 			if err != nil {

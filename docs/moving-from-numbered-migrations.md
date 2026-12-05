@@ -11,6 +11,7 @@ A module whose tables were made by numbered migrations, each run once through `m
 - [Step 3: deploy the bridge first](#step-3-deploy-the-bridge-first)
 - [Step 4: name the old ledger once, in Config.Legacy](#step-4-name-the-old-ledger-once-in-configlegacy)
 - [Step 5: a status gate before migrating](#step-5-a-status-gate-before-migrating)
+- [Step 6: move a data step out of a numbered migration](#step-6-move-a-data-step-out-of-a-numbered-migration)
 - [A ledger table of the module's own](#a-ledger-table-of-the-modules-own)
 - [What adoption does to the ledger](#what-adoption-does-to-the-ledger)
 - [Rolling deploys, half-adopted ledgers and changed checksums](#rolling-deploys-half-adopted-ledgers-and-changed-checksums)
@@ -182,6 +183,39 @@ func start(ctx context.Context, db *sql.DB) error {
 ```
 
 `OwnerStatus.Adopting` is the adoption's dry run: every row `Auto` would adopt for the owner, with where it comes from (`From`, empty in place). The rows are not in `Pending` or in `PlanDB`'s `Changes`, which hold changes to the schema: an adoption changes only the ledger, so `Check`, the gate for servers that do not migrate, passes on a database whose tables are already what the release declares, adopted or not. `OwnerStatus.Applied` is the ledger as it is, so before adoption it still shows the five rows as migrations. A dry run reports one `migrate: would adopt` line per row.
+
+## Step 6: move a data step out of a numbered migration
+
+Deleting the migrations also deletes the data work some of them did. Say the shop had a sixth migration, `0006_prices_in_cents`, which ran `UPDATE widgets SET price = price * 100`. A database still at the fifth migration needs that work after the switch, so it becomes a `Once` statement, which runs after the owner's tables. But every database that already ran the sixth migration has no row for the statement, and a `Once` runs where its row is missing: the prices would be multiplied by 100 a second time. `DoneBy` names the migration that did the work:
+
+```go
+var (
+	W     = sqlb.Table{Name: "widgets"}
+	Price = sqlb.Col[int64](W, "price")
+)
+
+func Contribution() migrate.Contribution {
+	return migrate.Contribution{
+		Owner: "acme/shop", Generation: 2, Tables: []migrate.Table{widgets, orders},
+		Statements: []migrate.Statement{
+			migrate.Once("prices_in_cents",
+				migrate.Write(sqlb.NewUpdate(pg.Dialect{}).Table(W).Set(sqlb.SetExpr(Price, sqlb.Mul(Price, sqlb.Param[int64](100)))).All())).
+				DoneBy("0006_prices_in_cents"),
+		},
+	}
+}
+```
+
+On a database whose ledger records `0006_prices_in_cents`, as a migration row or as the baseline row adoption makes of it, in the same start or an earlier one, the statement is not run: its row is recorded with the detail `done by migration "0006_prices_in_cents", recorded without running`, and the prices stay as the migration left them. On a fresh database the ledger records none of the owner's numbered migrations, so the statement runs, on tables created empty. A ledger that records the owner's numbered migrations but not the one named is refused, naming the statement and the name: either the name is misspelt, or the database is older than that migration, which the switch does not support for an owner with `DoneBy` (bring such a database to that migration with the old release first). So the switch test of step 2 catches a misspelt name: `Auto` returns `migrate.ErrRefused` instead of running the statement. With `DoneBy` the test expects one applied change, the statement recorded without running:
+
+```go
+res, err := migrate.Auto(t.Context(), db, config, Contribution())
+if err != nil || len(res.Applied) != 1 || res.Applied[0].Detail != `done by migration "0006_prices_in_cents", recorded without running` {
+	t.Fatalf("the switch applied\n%s: %v", res.Applied.Text(), err)
+}
+```
+
+`DoneBy` may name several migrations, any one of which counts. Validation refuses a name the owner cannot have had: one its `Contribution.Migrations` does not list, when `Config.Legacy` names no old ledger of the owner's. `TestDoneBy_*` in `contrib/migrate/enginetest` are this step on Postgres 17 and 18.
 
 ## A ledger table of the module's own
 
