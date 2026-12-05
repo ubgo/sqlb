@@ -252,19 +252,26 @@ func (l Ledger) AppliedDB(ctx context.Context, db *sql.DB) ([]AppliedMigration, 
 }
 
 // exists reports whether the ledger table is there, asked of each engine's
-// catalogue. Postgres resolves the quoted name through the search path, as
-// every other ledger statement does; MySQL looks in the current database;
-// SQLite in the main schema.
-func (l Ledger) exists(ctx context.Context, conn *sql.Conn) (bool, error) {
-	var found bool
-	var err error
+// catalogue on q, a connection or a transaction. Postgres resolves the quoted
+// name through the search path, as every other ledger statement does; MySQL
+// looks in the current database; SQLite in the main schema.
+func (l Ledger) exists(ctx context.Context, q execQuerier) (bool, error) {
+	var query, arg string
 	switch render.DialectName(l.dialect) {
 	case render.DialectPostgres:
-		err = conn.QueryRowContext(ctx, "SELECT to_regclass($1) IS NOT NULL", l.table.Qualified(l.dialect)).Scan(&found)
+		query, arg = "SELECT to_regclass($1) IS NOT NULL", l.table.Qualified(l.dialect)
 	case render.DialectMySQL:
-		err = conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)", l.table.Name).Scan(&found)
+		query, arg = "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)", l.table.Name
 	default:
-		err = conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", l.table.Name).Scan(&found)
+		query, arg = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", l.table.Name
+	}
+	var found bool
+	rows, err := q.QueryContext(ctx, query, arg)
+	if err == nil {
+		if rows.Next() {
+			err = rows.Scan(&found)
+		}
+		err = errors.Join(err, rows.Err(), rows.Close())
 	}
 	if err != nil {
 		return false, fmt.Errorf("migrate: does the ledger %s exist: %w", l.table.Name, err)

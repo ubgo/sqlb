@@ -445,17 +445,23 @@ func (s *session) plan(ctx context.Context, o owned) (ownerPlan, error) {
 	for _, m := range o.c.Migrations {
 		listed[m.Name] = true
 	}
-	recorded := map[string]string{}
+	// recorded is every migration the ledger says ran for the owner: its own
+	// rows, and the baseline rows AdoptLedger made, which count as applied
+	// for a migration of the same name and are never judged unknown.
+	recorded := map[string]AppliedMigration{}
 	for _, r := range rows {
 		if r.Owner != owner {
 			continue
 		}
 		p.rows = append(p.rows, r)
-		if r.Kind == RowMigration {
-			recorded[r.Name] = r.Checksum
+		switch r.Kind {
+		case RowMigration:
+			recorded[r.Name] = r
 			if !listed[r.Name] {
 				p.unknown = append(p.unknown, r)
 			}
+		case RowBaseline:
+			recorded[r.Name] = r
 		}
 	}
 	p.judged, p.stop = judgeOwner(owner, rows, o.c.Generation, s.cfg.Newer)
@@ -470,10 +476,14 @@ func (s *session) plan(ctx context.Context, o owned) (ownerPlan, error) {
 			switch {
 			case !ok:
 				p.migrations = append(p.migrations, migrationChange(o, m))
-			case prev != sum:
+			case prev.Kind == RowBaseline:
+				// Adopted: verified once, by AdoptLedger's translation, and
+				// never again (spec 10.6), so a library may keep listing a
+				// migration whose script it has since rewritten.
+			case prev.Checksum != sum:
 				p.changed = append(p.changed, m.Name)
 				p.findings = append(p.findings, Finding{Owner: owner, Object: migrationPath(m.Name), Message: fmt.Sprintf(
-					"ran with checksum %s and its script now has %s; left as it ran, not run again (a sqlb release that renders it differently is the likely cause; an edited migration needs a new one)", prev, sum)})
+					"ran with checksum %s and its script now has %s; left as it ran, not run again (a sqlb release that renders it differently is the likely cause; an edited migration needs a new one)", prev.Checksum, sum)})
 			}
 		}
 	}

@@ -9,7 +9,9 @@
 //
 // Auto brings a live database to every library's contribution, one change at
 // a time under one central ledger; PlanDB, Check and Inspect make the same
-// plan and run nothing. Beneath it, Plan and Install order the DDL to create
+// plan and run nothing; AdoptLedger turns the rows numbered migrations left,
+// in the central ledger or a table of a library's own, into baseline rows, so
+// a module can switch from its migrations to its declarations. Beneath it, Plan and Install order the DDL to create
 // a schema that does not yet exist so foreign keys resolve, Execute runs a
 // ddl.Script the way its flags say, and Ledger applies an application's own
 // numbered migrations once each. When a deploy runs any of it stays the

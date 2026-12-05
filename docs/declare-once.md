@@ -11,8 +11,8 @@ The whole path is in [`examples/prefixed/widgets`](../examples/prefixed/widgets/
 - [Step 1: the columns, once, under a prefix](#step-1-the-columns-once-under-a-prefix)
 - [Step 2: each column's definition, once](#step-2-each-columns-definition-once)
 - [Step 3: the declaration and its description](#step-3-the-declaration-and-its-description)
-- [Step 4: numbered migrations](#step-4-numbered-migrations)
-- [Step 5: databases the old strings already created](#step-5-databases-the-old-strings-already-created)
+- [Step 4, the old way: numbered migrations](#step-4-the-old-way-numbered-migrations)
+- [Step 5, the old way: databases the old strings already created](#step-5-the-old-way-databases-the-old-strings-already-created)
 - [Moving an existing migration history onto the ledger](#moving-an-existing-migration-history-onto-the-ledger)
 - [Step 6: the queries](#step-6-the-queries)
 - [Step 7: the live-schema check](#step-7-the-live-schema-check)
@@ -27,7 +27,7 @@ The whole path is in [`examples/prefixed/widgets`](../examples/prefixed/widgets/
 | Table and typed columns, `sqlb.Table` and `sqlb.Expr[T]` | written once, built at run time from the prefix |
 | `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE ... ADD COLUMN` | the `ddl` builders, over those same column values |
 | the `schema.Table` description | `Describe` on the `CREATE TABLE`, never written by hand |
-| numbered migrations | written with the `ddl` builders, applied once each by the `contrib/migrate` ledger |
+| the changes that bring a database to the declaration | `contrib/migrate`'s auto mode, from the declaration; numbered migrations written with the `ddl` builders were the old way (steps 4 and 5) |
 | the check that a database matches | `vet.CheckTables` against the description |
 
 No code is generated and no DDL is derived from Go declarations: the library still writes every statement, and the builders only stop the statements being strings.
@@ -132,7 +132,9 @@ Migration 0003 builds the owner index on its own, and the declaration's `CREATE 
 
 Name derived objects from the real table name, so the prefix reaches them: `t.Accounts.Name + "_email_key"`.
 
-## Step 4: numbered migrations
+## Step 4, the old way: numbered migrations
+
+Steps 4 and 5 are the old way. Since `contrib/migrate` has auto mode, a module hands its declarations to one `migrate.Auto` call, which compares them with the live database and makes the changes, so no migration is written beside the declaration; a module that already has numbered migrations switches as [Moving from numbered migrations](./moving-from-numbered-migrations.md) shows, keeping its history as baseline rows. The two steps stay for a module that has not switched yet.
 
 Migrations are written with the same builders over the same definitions, numbered, and never edited once released. Each is a `migrate.Migration` with the library as owner:
 
@@ -158,7 +160,7 @@ applied, err := led.ApplyDB(ctx, db, ms...)
 
 Each migration runs once, in one transaction on Postgres and SQLite, under a lock so two processes starting together do not both run it. `RefuseUnknown` makes an older release refuse a database a newer one migrated. A released migration edited afterwards, a column's type changed in 0001 say, fails the next deploy with `migrate.ErrChecksumMismatch` instead of being skipped: the edit belongs in a new number. A change that is not add-only, a dropped or retyped column, is a new migration written by hand with the `ddl` builders (`ddl.DropColumn`, a SQLite table rebuild), and the declaration changes in the same commit.
 
-## Step 5: databases the old strings already created
+## Step 5, the old way: databases the old strings already created
 
 Databases already exist that the old module created with `CREATE TABLE IF NOT EXISTS` strings and no ledger. They must move to the ledger without losing data:
 
@@ -170,6 +172,8 @@ Databases already exist that the old module created with `CREATE TABLE IF NOT EX
 `TestTask_AdoptTablesAnEarlierReleaseCreated` runs exactly this on both engines: the old strings, a row, then the ledger; 0001, 0002 and 0003 are recorded, the row is intact, and the live check passes.
 
 ## Moving an existing migration history onto the ledger
+
+This section moves a history onto a `Ledger` that keeps running numbered migrations. A module switching to auto mode instead copies its old ledger table into the central ledger with `migrate.AdoptLedger` and a `LegacyLedger` naming the table, as [A ledger table of the module's own](./moving-from-numbered-migrations.md#a-ledger-table-of-the-modules-own) shows.
 
 Step 5 fits a schema the old module created in one step. A module that already has a ledger of its own is different: its users' databases hold a history of numbered migrations, some from the module and some contributed by plugins under their own owners, and most of them `ALTER TABLE ... ADD COLUMN`, which has no `IF NOT EXISTS` on SQLite or MySQL. Folding that history into one idempotent 0001 is not possible, and running it again fails. The ledger adopts it instead:
 
