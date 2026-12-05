@@ -231,24 +231,33 @@ change: drop not null table "widgets" column "color" [additive] "drop not null; 
     ALTER TABLE "widgets" DROP CONSTRAINT "widgets_color_sqlb_nn"
 
 == undeclared objects: reported and left in place (postgres)
-finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since dropping a column is not built yet
+finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since Config.AllowDrop is not set
 finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
 finding: acme/widgets: table "widgets" index "widgets_by_legacy": the database has this index and no definition declares it; left in place
 finding: acme/widgets: table "widgets" foreign_key "widgets_self_fk": the database has a foreign key (legacy) to public.widgets and no definition declares it; left in place
 finding: acme/widgets: table "widgets" check "widgets_name_ok": the database has this check and no definition declares it; left in place
 
 == undeclared objects: reported and left in place (sqlite)
-finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since dropping a column is not built yet
+finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since Config.AllowDrop is not set
 finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
 finding: acme/widgets: table "widgets" index "widgets_by_legacy": the database has this index and no definition declares it; left in place
 finding: acme/widgets: table "widgets" foreign_key "on (legacy)": the database has a foreign key (legacy) to main.widgets and no definition declares it; left in place
 
 == undeclared objects: reported and left in place (mysql)
-finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since dropping a column is not built yet
+finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since Config.AllowDrop is not set
 finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
 finding: acme/widgets: table "widgets" index "widgets_by_legacy": the database has this index and no definition declares it; left in place
 finding: acme/widgets: table "widgets" foreign_key "widgets_self_fk": the database has a foreign key (legacy) to app.widgets and no definition declares it; left in place
 finding: acme/widgets: table "widgets" check "widgets_name_ok": the database has this check and no definition declares it; left in place
+
+== retired objects under AllowDrop: the drop phase's, so not reported; the undeclared ones are (postgres)
+finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
+
+== retired objects under AllowDrop: the drop phase's, so not reported; the undeclared ones are (sqlite)
+finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
+
+== retired objects under AllowDrop: the drop phase's, so not reported; the undeclared ones are (mysql)
+finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
 
 == an index the database has under another name: refused, RenameIndex suggested (postgres)
 finding: refused acme/widgets: table "widgets" index "widgets_by_name": the database has index "idx_widgets_name" with the same shape and no definition declares it; building "widgets_by_name" would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, "idx_widgets_name")

@@ -184,6 +184,7 @@ func refusalCases() []refusalCase {
 			cs[1].Tables[0] = d
 			return cs
 		}, owner: "acme/orders", object: `table "orders": a foreign key on [id] references table "catalogue", which acme/widgets retired`},
+		{name: "a column retired concurrently", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "legacy").Concurrently()) }), owner: "acme/widgets", object: `table "widgets" column "legacy": retires column "legacy" concurrently, which only an index's drop can be`},
 		{name: "retired column still declared", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "title")) }), owner: "acme/widgets", object: `table "widgets" column "title": retires column "title", which table "widgets" still declares`},
 		{name: "retired constraint on an undeclared table", rule: "retired", change: set(1, func(c *Contribution) {
 			c.Retired = append(c.Retired, RetireConstraint(ddl.TableConstraint{Table: widgetsT, Name: "widgets_ck"}))

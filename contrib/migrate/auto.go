@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +43,10 @@ import (
 //  5. Write the owner's state row last, when its definitions or its
 //     generation moved, so a run that stops part-way leaves the previous
 //     state recorded and the next run still sees every difference.
+//  6. Under Config.AllowDrop, once every owner is done, drop what the owners
+//     retired and the database still has, planned from one snapshot again
+//     and applied a change at a time (drop.go); an owner this release is
+//     older for drops nothing.
 //
 // An owner with old ledgers in Config.Legacy is planned with the rows they
 // would adopt counted as baseline already, and Auto adopts them, under the
@@ -108,6 +113,17 @@ type Config struct {
 	// widening (a longer varchar, varchar to text, a wider integer, a numeric
 	// of greater precision) needs no allowance, because no value can fail it.
 	AllowTypeChange bool
+	// AllowDrop lets a run drop the objects a contribution retired
+	// (Contribution.Retired) that the database still has: on Postgres,
+	// after every owner's other changes, constraints first, then indexes,
+	// columns and tables, a table only after the retired tables that
+	// reference it. Each drop is breaking, never cascades, and is refused,
+	// with every drop of the run, while an object it does not drop depends
+	// on what it drops: a view, an index, a check or a foreign key, each
+	// named. Without it a retired object the database still has is reported
+	// and left in place. An object no contribution retired is never dropped,
+	// whatever this says.
+	AllowDrop bool
 	// Newer is what the run does at an owner for which the database is newer
 	// than this release; the zero value is NewerRefuseBreaking. A value
 	// outside the three policies is refused before anything is read.
@@ -165,13 +181,15 @@ var errNoDatabase = errors.New("migrate: a run needs a database, and the *sql.DB
 // and applied one change at a time, each change in a transaction of its own
 // with its ledger row where the engine allows it, and the owner's state
 // recorded last; an owner with entries in Config.Legacy has their rows
-// adopted first. Two processes starting together take turns change by change,
+// adopted first. Under Config.AllowDrop the objects the owners retired are
+// dropped last. Two processes starting together take turns change by change,
 // and the second finds the work done. It returns what it applied and adopted,
 // what it left in place and reported, and every owner for which this release
 // is older than the database.
 //
 // It stops at the first owner it cannot bring to its definitions and returns
-// the error with what it applied before: ErrRefused for a refused plan,
+// the error with what it applied before: ErrRefused for a refused plan or a
+// refused drop,
 // ErrNewerDatabase or ErrUnknownMigration for a database a newer release
 // migrated (under Config.Newer), ErrChecksumMismatch or a Translate's error
 // for a legacy ledger that cannot be adopted, and the error of a change that
@@ -198,8 +216,8 @@ func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Resu
 
 // PlanDB is the plan Auto would apply, without applying it: for each owner in
 // foreign-key order, its pending hand-written migrations and then the changes
-// its definitions need, made from the ledger and the catalogue as they are
-// now. It takes no lock and changes nothing, so it runs beside a live
+// its definitions need, then, under Config.AllowDrop, the drops, made from the
+// ledger and the catalogue as they are now. It takes no lock and changes nothing, so it runs beside a live
 // application and on a database that has never been migrated. A pending
 // hand-written migration is listed, and the definitions are planned against
 // the database as it is before the migration runs, which Auto does not do:
@@ -214,13 +232,16 @@ func PlanDB(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Ch
 		return nil, err
 	}
 	defer s.close()
-	plans, err := s.plans(ctx)
+	plans, drops, err := s.plans(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := Changes{}
 	for _, p := range plans {
 		out = append(out, p.pending()...)
+	}
+	for _, c := range drops.changes {
+		out = append(out, c.export())
 	}
 	return out, nil
 }
@@ -257,12 +278,25 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 	defer s.close()
 	out := make([]OwnerStatus, 0, len(s.owners))
 	err = s.snapshot(ctx, func(q execQuerier) error {
+		var plans []ownerPlan
 		for _, o := range s.owners {
 			p, err := s.plan(ctx, q, o)
 			if err != nil {
 				return err
 			}
+			plans = append(plans, p)
 			out = append(out, p.status())
+		}
+		if slices.ContainsFunc(plans, func(p ownerPlan) bool { return p.stop != nil }) {
+			// Auto would stop before its drops.
+			return nil
+		}
+		drops, err := s.dropPlan(ctx, q, current(plans))
+		if err != nil {
+			return err
+		}
+		for i := range out {
+			drops.into(&out[i])
 		}
 		return nil
 	})
@@ -367,7 +401,7 @@ func (cfg Config) ledger() (Ledger, error) {
 }
 
 // apply is the run under the lock: the ledger brought to its shape, then each
-// owner planned and its plan applied a change at a time. A change the runner
+// owner planned and its plan applied a change at a time, then the drops. A change the runner
 // did not run because the ledger moved since the plan, and a hand-written
 // migration that ran, send the owner back to be planned again; an owner
 // whose plan has nothing left but its state row ends with that row, and one
@@ -376,6 +410,9 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 	if err := s.ledger.upgrade(ctx, s.conn); err != nil {
 		return err
 	}
+	// dropping is every owner this release is not older for, whose
+	// retirements the drop phase drops.
+	var dropping []owned
 	for _, o := range s.owners {
 		// adopted is whether this run adopted the owner's legacy rows: once
 		// per owner, so a row a legacy ledger gains after it is counted by
@@ -436,17 +473,18 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 			}
 			if len(p.migrations) == 0 {
 				s.keep(ctx, res, p)
+				dropping = append(dropping, o)
 				break
 			}
 		}
 	}
-	return nil
+	return s.applyDrops(ctx, res, dropping)
 }
 
 // dryRun is Auto under Config.DryRun: every owner planned, read-only, and
 // what would run reported.
 func (s *session) dryRun(ctx context.Context, res *Result) error {
-	plans, err := s.plans(ctx)
+	plans, drops, err := s.plans(ctx)
 	for _, p := range plans {
 		s.keep(ctx, res, p)
 		for _, a := range p.adopting {
@@ -456,15 +494,22 @@ func (s *session) dryRun(ctx context.Context, res *Result) error {
 			s.report.planned(ctx, c)
 		}
 	}
+	s.found(ctx, res, drops.findings)
+	for _, c := range drops.changes {
+		s.report.planned(ctx, c.export())
+	}
 	return err
 }
 
-// plans plans each owner in order, read-only and from one snapshot, and
-// stops at the first owner a run would stop at, returning the plans made so
-// far, that owner's included, with the error the run would stop with.
-func (s *session) plans(ctx context.Context) ([]ownerPlan, error) {
+// plans plans each owner in order, then the drop phase, read-only and from
+// one snapshot, and stops at the first owner a run would stop at, returning
+// the plans made so far, that owner's included, with the error the run would
+// stop with; the drops are planned only when no owner stops, and their
+// refusal is the error then.
+func (s *session) plans(ctx context.Context) ([]ownerPlan, dropPhase, error) {
 	var out []ownerPlan
-	err := s.snapshot(ctx, func(q execQuerier) error {
+	var drops dropPhase
+	err := s.snapshot(ctx, func(q execQuerier) (err error) {
 		for _, o := range s.owners {
 			p, err := s.plan(ctx, q, o)
 			if err != nil {
@@ -475,9 +520,12 @@ func (s *session) plans(ctx context.Context) ([]ownerPlan, error) {
 				return p.stop
 			}
 		}
-		return nil
+		if drops, err = s.dropPlan(ctx, q, current(out)); err != nil {
+			return err
+		}
+		return drops.stop
 	})
-	return out, err
+	return out, drops, err
 }
 
 // snapshot runs fn with what a plan reads from: on Postgres a REPEATABLE
@@ -522,14 +570,19 @@ func (s *session) snapshot(ctx context.Context, fn func(q execQuerier) error) (e
 // keep records what an owner's final plan found in res, and reports it: its
 // findings, and the owner when this release is older than the database.
 func (s *session) keep(ctx context.Context, res *Result, p ownerPlan) {
-	for _, f := range p.findings {
-		res.Findings = append(res.Findings, f)
-		s.report.finding(ctx, f)
-	}
+	s.found(ctx, res, p.findings)
 	if p.older {
 		b := p.behind()
 		res.Older = append(res.Older, b)
 		s.report.older(ctx, b)
+	}
+}
+
+// found records findings in res, and reports each.
+func (s *session) found(ctx context.Context, res *Result, findings []Finding) {
+	for _, f := range findings {
+		res.Findings = append(res.Findings, f)
+		s.report.finding(ctx, f)
 	}
 }
 
@@ -680,7 +733,7 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	changes = append(changes, stmts...)
 	p.changed = append(p.changed, changed...)
 	findings = append(findings, stmtFindings...)
-	findings = append(findings, s.withoutDirect(owner, changes)...)
+	findings = append(findings, s.withoutDirect(changes)...)
 	p.findings = append(p.findings, findings...)
 	var refused []Finding
 	for _, f := range findings {
@@ -702,19 +755,20 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	return p, nil
 }
 
-// withoutDirect refuses every planned change that runs alone, a CREATE INDEX
-// CONCURRENTLY, when the runner would refuse it for want of Config.Direct
-// (runner.needsDirect): refused in the plan, none of the owner's changes run,
-// where the runner alone would refuse it only after the changes before it.
-func (s *session) withoutDirect(owner string, changes []change) []Finding {
+// withoutDirect refuses every planned change that runs alone, a CREATE or
+// DROP INDEX CONCURRENTLY, when the runner would refuse it for want of
+// Config.Direct (runner.needsDirect): refused in the plan, none of the
+// owner's changes run (none of the drops, for a drop), where the runner alone
+// would refuse it only after the changes before it.
+func (s *session) withoutDirect(changes []change) []Finding {
 	if !s.runner.needsDirect() {
 		return nil
 	}
 	var out []Finding
 	for _, c := range changes {
 		if !c.script.Transactional() {
-			out = append(out, Finding{Owner: owner, Object: c.path, Refused: true, Err: ErrPoolerNeedsDirect, Message: c.changeKind.String() +
-				" runs outside a transaction (CONCURRENTLY), under a session lock a transaction pooler could leave held; set Config.Direct to a pool that reaches Postgres directly, or declare the index without Concurrently()"})
+			out = append(out, Finding{Owner: c.owner, Object: c.path, Refused: true, Err: ErrPoolerNeedsDirect, Message: c.changeKind.String() +
+				" runs outside a transaction (CONCURRENTLY), under a session lock a transaction pooler could leave held; set Config.Direct to a pool that reaches Postgres directly, or declare (or retire) the index without Concurrently()"})
 		}
 	}
 	return out

@@ -1,0 +1,519 @@
+package migrate
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/pg"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
+)
+
+// The drop phase is the end of a run under Config.AllowDrop (spec D3:
+// "retired drops last"): every object an owner retired (Contribution.Retired)
+// that the database still has is dropped, after every owner's other changes,
+// so a drop never runs before the change of another owner that stops using
+// what it drops. It is planned from one snapshot of the catalogue, over every
+// owner the run did not leave as a newer release made it, and is pure, as
+// the diff is:
+//
+//   - Order: constraints first, then indexes, then columns, then tables,
+//     each kind by table and name, and a table only after every retired table
+//     whose foreign key references it (reverse foreign-key order), so a drop
+//     finds nothing an earlier one of the phase removes still in its way.
+//   - Never CASCADE. A drop is refused while an object it does not drop
+//     itself depends on what it drops, read from pg_depend by the catalogue
+//     (catalog.Dependent), each named: for a table, a view on it or a foreign
+//     key from another table; for a column, a view, an index, a check or a
+//     foreign key using it, whose silent loss (an index on (a, b) when b is
+//     dropped) is what never cascading prevents; for a unique index or
+//     UNIQUE constraint, a foreign key referencing its columns, which needs
+//     it. A dependent an earlier drop of the phase removes, or that belongs to
+//     the table being dropped, does not refuse: retiring an index with the
+//     column it is on drops both.
+//   - Any refusal means no drop runs (refusedDrops), since a drop cannot be
+//     undone and a half-dropped set is harder to reason about than none.
+//   - A retired object the database does not have is nothing to do and no
+//     finding; one it has without AllowDrop is the diff's report, and the
+//     phase does not run.
+//
+// Each drop is a change of its own, breaking, recorded under the owner that
+// retired the object. A table's or column's drop says the table's estimated
+// rows (reltuples), for whoever reads the plan; it decides nothing. An index
+// is dropped by a plain DROP INDEX in the change's transaction, a brief lock
+// on the table under the change's lock_timeout, unless its retirement says
+// Concurrently, which makes it DROP INDEX CONCURRENTLY, run alone on
+// Config.Direct. Postgres only in phase 1: SQLite and MySQL refuse a drop with
+// ErrNotInPhase1.
+
+// dropTarget is one retired object a run may drop.
+type dropTarget struct {
+	owner      string
+	generation int64
+	kind       ChangeKind
+	// table is the table the object is on, or the retired table itself, as
+	// the retirement names it.
+	table sqlb.Table
+	// name is the object's name, the table's own for a table.
+	name string
+	// path is the retirement's path, as the encoding writes it.
+	path string
+	// concurrently is an index whose drop runs CONCURRENTLY.
+	concurrently bool
+}
+
+// dropKinds is the change that drops each kind of retired object, and
+// dropRank the order the kinds drop in.
+var (
+	dropKinds = map[objectKind]ChangeKind{
+		kindConstraint: ChangeDropConstraint, kindIndex: ChangeDropIndex, kindColumn: ChangeDropColumn, kindTable: ChangeDropTable,
+	}
+	dropRank = map[ChangeKind]int{ChangeDropConstraint: 0, ChangeDropIndex: 1, ChangeDropColumn: 2, ChangeDropTable: 3}
+)
+
+// retiredTargets is every retirement of owners as a drop target, once each:
+// an object retired twice is dropped CONCURRENTLY when either says so.
+func retiredTargets(owners []owned) []dropTarget {
+	var out []dropTarget
+	at := map[string]int{}
+	for _, o := range owners {
+		for _, r := range o.c.Retired {
+			t := dropTarget{
+				owner: o.c.Owner, generation: int64(o.c.Generation), kind: dropKinds[r.kind],
+				table: r.table, name: r.name, path: retirementPath(r), concurrently: r.concurrently,
+			}
+			if i, ok := at[t.path]; ok {
+				out[i].concurrently = out[i].concurrently || t.concurrently
+				continue
+			}
+			at[t.path] = len(out)
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// dropTables is the catalogue names of the tables the targets are on or are,
+// sorted and without repeats: all the drop phase reads.
+func dropTables(targets []dropTarget) []string {
+	names := make([]string, 0, len(targets))
+	for _, t := range targets {
+		names = append(names, t.key())
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// key is the catalogue name of the target's table.
+func (t dropTarget) key() string { return catalog.Key(t.table.Schema, t.table.Name) }
+
+// planDrops is the drop phase on dialect d: the changes that drop every
+// target the snapshot live holds, in the order they run, and a refusal for
+// each that may not be dropped. Any refusal means none of the changes may
+// run.
+func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([]change, []Finding) {
+	engine := render.DialectName(d)
+	present := make([]dropTarget, 0, len(targets))
+	for _, t := range targets {
+		if lt, ok := live.Tables[t.key()]; ok && t.presentIn(lt) {
+			present = append(present, t)
+		}
+	}
+	gone := dropped{tables: map[string]bool{}, objects: map[string]bool{}}
+	var changes []change
+	var findings []Finding
+	for _, t := range dropOrder(present, live) {
+		if f, ok := notMade(t.kind, engine, t.owner, t.path, "retired"); ok {
+			findings = append(findings, f)
+			continue
+		}
+		lt := live.Tables[t.key()]
+		var blocking []string
+		for _, dep := range t.dependents(lt) {
+			if !gone.covers(dep) {
+				blocking = append(blocking, dependentText(dep))
+			}
+		}
+		if len(blocking) > 0 {
+			findings = append(findings, Finding{Owner: t.owner, Object: t.path, Refused: true, Message: fmt.Sprintf(
+				"%s: %s depends on it, and a drop never cascades; retire that too, or remove it first", t.kind, strings.Join(blocking, ", "))})
+			continue
+		}
+		c, err := t.change(d, lt)
+		if err != nil {
+			findings = append(findings, Finding{Owner: t.owner, Object: t.path, Refused: true, Message: fmt.Sprintf("%s: the drop does not build: %v", t.kind, err)})
+			continue
+		}
+		changes = append(changes, c)
+		gone.add(t, lt)
+	}
+	return changes, findings
+}
+
+// presentIn reports whether the live table lt, the target's table, has the
+// target: the table itself, a column, an index of either list or an invalid
+// one, or a foreign key, check or unique index of the constraint's name.
+func (t dropTarget) presentIn(lt catalog.Table) bool {
+	named := func(n string) bool { return n == t.name }
+	switch t.kind {
+	case ChangeDropTable:
+		return true
+	case ChangeDropColumn:
+		return slices.ContainsFunc(lt.Columns, func(c catalog.Column) bool { return named(c.Name) })
+	case ChangeDropIndex:
+		return liveIndexNamed(lt, t.name)
+	}
+	_, unique := uniqueIndex(lt, t.name)
+	return unique ||
+		slices.ContainsFunc(lt.ForeignKeys, func(fk schema.ForeignKey) bool { return named(fk.Name) }) ||
+		slices.ContainsFunc(lt.Checks, func(c schema.Check) bool { return named(c.Name) })
+}
+
+// liveIndexNamed reports whether lt has an index named name, plain, engine
+// or invalid.
+func liveIndexNamed(lt catalog.Table, name string) bool {
+	return slices.ContainsFunc(lt.Indexes, func(ix schema.Index) bool { return ix.Name == name }) ||
+		slices.ContainsFunc(lt.EngineIndexes, func(ix schema.EngineIndexRef) bool { return ix.Name == name }) ||
+		slices.ContainsFunc(lt.InvalidIndexes, func(ix catalog.InvalidIndex) bool { return ix.Name == name })
+}
+
+// uniqueIndex is lt's unique plain index named name, a CREATE UNIQUE INDEX
+// or the index behind a UNIQUE constraint, and whether it has one.
+func uniqueIndex(lt catalog.Table, name string) (schema.Index, bool) {
+	i := slices.IndexFunc(lt.Indexes, func(ix schema.Index) bool { return ix.Unique && ix.Name == name })
+	if i < 0 {
+		return schema.Index{}, false
+	}
+	return lt.Indexes[i], true
+}
+
+// dropOrder is targets in the order they drop: by kind (dropRank), then by
+// table and name, with each table after every other target table whose
+// foreign key references it, so a child is dropped before its parent. A cycle
+// is broken at the first table by name, whose drop the dependents check then
+// refuses unless a retired constraint of the cycle went first.
+func dropOrder(targets []dropTarget, live catalog.Snapshot) []dropTarget {
+	out := slices.Clone(targets)
+	slices.SortFunc(out, func(a, b dropTarget) int {
+		return cmp.Or(cmp.Compare(dropRank[a.kind], dropRank[b.kind]), strings.Compare(a.key(), b.key()), strings.Compare(a.name, b.name))
+	})
+	first := slices.IndexFunc(out, func(t dropTarget) bool { return t.kind == ChangeDropTable })
+	if first < 0 {
+		return out
+	}
+	tables := out[first:]
+	ordered := make([]dropTarget, 0, len(tables))
+	for len(tables) > 0 {
+		next := 0
+		for i, t := range tables {
+			if !referencedByAnother(t, tables, live) {
+				next = i
+				break
+			}
+		}
+		ordered = append(ordered, tables[next])
+		tables = slices.Delete(slices.Clone(tables), next, next+1)
+	}
+	return append(out[:first:first], ordered...)
+}
+
+// referencedByAnother reports whether a live foreign key of another of the
+// tables references t, so t must wait for it.
+func referencedByAnother(t dropTarget, tables []dropTarget, live catalog.Snapshot) bool {
+	lt := live.Tables[t.key()]
+	self := catalog.Key(lt.Schema, lt.Name)
+	for _, other := range tables {
+		if other.key() == t.key() {
+			continue
+		}
+		for _, fk := range live.Tables[other.key()].ForeignKeys {
+			if fk.RefTable == self {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// dependents is what in lt's catalogue depends on the target, before the
+// drops of the phase are counted (dropped.covers): for a table, everything
+// that is not the table's own; for a column, everything using it; for a
+// unique index or UNIQUE constraint, the foreign keys that reference one of
+// its columns, from another table or the table itself. A plain index, a
+// foreign key and a check have nothing depending on them.
+func (t dropTarget) dependents(lt catalog.Table) []catalog.Dependent {
+	self := catalog.Key(lt.Schema, lt.Name)
+	var out []catalog.Dependent
+	for _, d := range lt.Dependents {
+		var depends bool
+		switch t.kind {
+		case ChangeDropTable:
+			depends = d.Table != self
+		case ChangeDropColumn:
+			depends = d.Column == t.name
+		default:
+			ix, unique := uniqueIndex(lt, t.name)
+			depends = unique && d.Kind == catalog.DependentForeignKey && slices.Contains(ix.Columns, d.Column) && !outgoing(lt, self, d)
+		}
+		if depends && !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// outgoing reports whether the foreign-key dependent d is one of lt's own
+// keys to another table, which depends on its own column without needing
+// any index of lt.
+func outgoing(lt catalog.Table, self string, d catalog.Dependent) bool {
+	if d.Table != self {
+		return false
+	}
+	return slices.ContainsFunc(lt.ForeignKeys, func(fk schema.ForeignKey) bool { return fk.Name == d.Name && fk.RefTable != self })
+}
+
+// dependentText names a dependent in a refusal: a view by its name, anything
+// else by its kind, name and table.
+func dependentText(d catalog.Dependent) string {
+	if d.Kind == catalog.DependentView {
+		return fmt.Sprintf("view %s", d.Table)
+	}
+	return fmt.Sprintf("%s %q on %s", d.Kind, d.Name, d.Table)
+}
+
+// dropped is what the drops planned so far remove: whole tables, and indexes
+// and constraints by table and name.
+type dropped struct {
+	tables, objects map[string]bool
+}
+
+// add counts target t, on or being the live table lt, as dropped.
+func (g dropped) add(t dropTarget, lt catalog.Table) {
+	self := catalog.Key(lt.Schema, lt.Name)
+	switch t.kind {
+	case ChangeDropTable:
+		g.tables[self] = true
+	case ChangeDropIndex, ChangeDropConstraint:
+		g.objects[self+" "+t.name] = true
+	}
+}
+
+// covers reports whether a drop planned earlier removes the dependent d.
+func (g dropped) covers(d catalog.Dependent) bool {
+	return g.tables[d.Table] || g.objects[d.Table+" "+d.Name]
+}
+
+// change is the change that drops the target from lt, on Postgres.
+func (t dropTarget) change(d render.Dialect, lt catalog.Table) (change, error) {
+	var script ddl.Script
+	var err error
+	detail := t.kind.String()
+	switch t.kind {
+	case ChangeDropTable:
+		script, err = pg.DropTable(t.table).Build()
+		detail += ", retired; " + rowsText(lt.EstimatedRows)
+	case ChangeDropColumn:
+		script, err = pg.AlterTable(t.table).Action(ddl.DropColumn(sqlb.Col[any](t.table, t.name))).Build()
+		detail += ", retired; the table holds " + rowsText(lt.EstimatedRows)
+	case ChangeDropIndex:
+		s := pg.DropIndex(pg.Index{Schema: t.table.Schema, Name: t.name})
+		if t.concurrently {
+			s = s.Concurrently()
+			detail += ", concurrently"
+		}
+		script, err = s.Build()
+		detail += ", retired"
+	case ChangeDropConstraint:
+		script, err = pg.AlterTable(t.table).Clause(pg.DropConstraint(pg.TableConstraint{Table: t.table, Name: t.name})).Build()
+		detail += ", retired " + constraintWord(lt, t.name)
+	default:
+		return change{}, fmt.Errorf("migrate: %s is not a drop", t.kind)
+	}
+	if err != nil {
+		return change{}, err
+	}
+	return change{
+		owner: t.owner, kind: RowChange, changeKind: t.kind, path: t.path, table: t.table.Qualified(d),
+		effect: EffectBreaking, generation: t.generation, detail: detail, script: script,
+	}, nil
+}
+
+// rowsText is a table's estimated row count for a drop's detail.
+func rowsText(estimate int64) string {
+	if estimate < 0 {
+		return "no row estimate, the table was never analysed"
+	}
+	return fmt.Sprintf("about %d rows, estimated", estimate)
+}
+
+// constraintWord is what kind of constraint lt holds under name, for a
+// drop's detail.
+func constraintWord(lt catalog.Table, name string) string {
+	switch {
+	case slices.ContainsFunc(lt.ForeignKeys, func(fk schema.ForeignKey) bool { return fk.Name == name }):
+		return "foreign key"
+	case slices.ContainsFunc(lt.Checks, func(c schema.Check) bool { return c.Name == name }):
+		return "check"
+	}
+	return "unique constraint"
+}
+
+// dropPhase is the drop phase as one snapshot planned it.
+type dropPhase struct {
+	// at is where the ledger stood when the phase was planned.
+	at fingerprint
+	// changes are the drops, in the order they run.
+	changes []change
+	// findings are the refusals; any means none of the changes run.
+	findings []Finding
+	// stop is the error the run stops with, refusedDrops, nil when the
+	// drops may run.
+	stop error
+}
+
+// current is the owners of plans this release is not older for: the ones
+// whose retirements the drop phase drops.
+func current(plans []ownerPlan) []owned {
+	var out []owned
+	for _, p := range plans {
+		if !p.older {
+			out = append(out, p.o)
+		}
+	}
+	return out
+}
+
+// toDrop is what the run may drop for owners: their retirements under
+// Config.AllowDrop, and nothing without it. It is the one place the
+// allowance is read, so without it the phase reads nothing and opens no
+// snapshot.
+func (s *session) toDrop(owners []owned) []dropTarget {
+	if !s.cfg.AllowDrop {
+		return nil
+	}
+	return retiredTargets(owners)
+}
+
+// dropPlan plans the drop phase for owners from what q sees: nothing unless
+// Config.AllowDrop is set and an owner retired something.
+func (s *session) dropPlan(ctx context.Context, q execQuerier, owners []owned) (dropPhase, error) {
+	targets := s.toDrop(owners)
+	if len(targets) == 0 {
+		return dropPhase{}, nil
+	}
+	rows, err := s.ledger.applied(ctx, q)
+	if err != nil {
+		return dropPhase{}, err
+	}
+	live, err := catalog.Read(ctx, q, s.cfg.Dialect, dropTables(targets))
+	if err != nil {
+		return dropPhase{}, fmt.Errorf("migrate: reading the catalogue for the drops: %w", err)
+	}
+	changes, findings := planDrops(s.cfg.Dialect, targets, live)
+	findings = append(findings, s.withoutDirect(changes)...)
+	p := dropPhase{at: fingerprintOf(rows), changes: changes, findings: findings}
+	if len(findings) > 0 {
+		p.stop = refusedDrops(findings)
+	}
+	return p, nil
+}
+
+// applyDrops is the drop phase of a run under the lock: planned, then applied
+// a change at a time, and planned again when the ledger moved since the plan,
+// as an owner's changes are. A refusal stops the run before any drop; a drop
+// that fails stops it with its error, every drop before it applied and
+// recorded.
+func (s *session) applyDrops(ctx context.Context, res *Result, owners []owned) error {
+	if len(s.toDrop(owners)) == 0 {
+		return nil
+	}
+planning:
+	for {
+		var p dropPhase
+		err := s.snapshot(ctx, func(q execQuerier) (err error) {
+			p, err = s.dropPlan(ctx, q, owners)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if p.stop != nil {
+			s.found(ctx, res, p.findings)
+			return p.stop
+		}
+		at := p.at
+		for _, c := range p.changes {
+			out, err := s.runner.apply(ctx, c, at)
+			if err != nil {
+				return err
+			}
+			if out == replan {
+				continue planning
+			}
+			at = at.after(c)
+			applied := c.export()
+			res.Applied = append(res.Applied, applied)
+			s.report.applied(ctx, applied)
+		}
+		return nil
+	}
+}
+
+// into adds what the drop phase holds for st's owner to st: its drops to
+// Pending, its refusals to Findings, and, when nothing else refused for the
+// owner, the drops' refusal as its Refusal.
+func (p dropPhase) into(st *OwnerStatus) {
+	var refused []Finding
+	for _, c := range p.changes {
+		if c.owner == st.Owner {
+			st.Pending = append(st.Pending, c.export())
+		}
+	}
+	for _, f := range p.findings {
+		if f.Owner == st.Owner {
+			st.Findings = append(st.Findings, f)
+			refused = append(refused, f)
+		}
+	}
+	if len(refused) > 0 && st.Refusal == nil {
+		st.Refusal = refusedDrops(refused)
+	}
+}
+
+// refusedDrops is ErrRefused for the drop phase, with every refusal it
+// holds, across owners: nothing was dropped, and every owner's other changes
+// before it are applied.
+type refusedDrops []Finding
+
+// Error lists each refusal on a line of its own, by owner and object.
+func (e refusedDrops) Error() string {
+	var b strings.Builder
+	b.WriteString("migrate: refused, nothing dropped:")
+	for _, f := range e {
+		b.WriteString("\n  ")
+		b.WriteString(f.Owner)
+		b.WriteString(": ")
+		b.WriteString(f.Object)
+		b.WriteString(": ")
+		b.WriteString(f.Message)
+	}
+	return b.String()
+}
+
+// Unwrap makes the error ErrRefused and every sentinel a refusal carries,
+// ErrNotInPhase1 and ErrPoolerNeedsDirect among them.
+func (e refusedDrops) Unwrap() []error {
+	out := []error{ErrRefused}
+	for _, f := range e {
+		if f.Err != nil {
+			out = append(out, f.Err)
+		}
+	}
+	return out
+}
