@@ -250,6 +250,9 @@ func (r runner) aloneConn(ctx context.Context) (*sql.Conn, func(), error) {
 	if !r.isPostgres() {
 		return r.conn, keep, nil
 	}
+	if r.needsDirect() {
+		return nil, nil, ErrPoolerNeedsDirect
+	}
 	if r.direct != nil {
 		conn, err := r.direct.Conn(ctx)
 		if err != nil {
@@ -257,10 +260,20 @@ func (r runner) aloneConn(ctx context.Context) (*sql.Conn, func(), error) {
 		}
 		return conn, func() { _ = conn.Close() }, nil
 	}
-	if _, ok := r.ledger.lock.(TxLocker); ok {
-		return nil, nil, ErrPoolerNeedsDirect
-	}
 	return r.conn, keep, nil
+}
+
+// needsDirect reports whether a Postgres change that runs alone is refused
+// for want of Config.Direct: there is none, and the ledger's lock is a
+// TxLocker, which no transaction covers outside one. The planner refuses such
+// a change before any of its owner's changes run, and aloneConn again as the
+// last guard, both from this one rule.
+func (r runner) needsDirect() bool {
+	if !r.isPostgres() || r.direct != nil {
+		return false
+	}
+	_, ok := r.ledger.lock.(TxLocker)
+	return ok
 }
 
 // fingerprint reads where the ledger stands.

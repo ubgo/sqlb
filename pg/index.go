@@ -346,6 +346,18 @@ func (x *CreateIndexReady) NullsNotDistinct() *CreateIndexReady {
 	return &CreateIndexReady{core: c}
 }
 
+// Named is the same index under the name ix gives: the same table, keys,
+// options and predicate, only the name changed, so a tool that changes an
+// index without leaving the table without one builds the new definition
+// beside the old under a temporary name, drops the old and renames the new
+// into place, all from the one declaration. CREATE INDEX writes the name
+// alone, the index going to its table's schema, so ix.Schema is not read.
+func (x *CreateIndexReady) Named(ix Index) *CreateIndexReady {
+	c := x.core.derive()
+	c.ix = ix
+	return &CreateIndexReady{core: c}
+}
+
 // Build renders the statement.
 func (x *CreateIndexReady) Build() (ddl.Script, error) {
 	c := x.core

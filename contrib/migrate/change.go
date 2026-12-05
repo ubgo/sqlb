@@ -114,6 +114,8 @@ var (
 	// transaction, CREATE INDEX CONCURRENTLY, with no Config.Direct and a
 	// transaction-level migration lock: the lock that covers it is a session
 	// lock, which a transaction pooler can leave held, so it needs a
-	// connection that reaches Postgres directly.
+	// connection that reaches Postgres directly. A planned change is refused
+	// in the plan, so none of its owner's changes run, and the refusal is
+	// also ErrRefused.
 	ErrPoolerNeedsDirect = errors.New("migrate: a change that cannot run in a transaction needs Config.Direct, a connection without a transaction pooler")
 )

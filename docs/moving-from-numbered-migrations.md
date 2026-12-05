@@ -201,6 +201,6 @@ Everything happens under the ledger's lock, in one transaction, after the ledger
 
 - **Renames.** A declaration whose index or constraint names differ from the database's is refused; declare the live names.
 - **Raw types are not compared.** A column declared with `ddl.RawType` (a `varchar(64)`, a `numeric(12,2)`) is not checked against the live type, so a declaration that spells it differently from the database passes. Columns with a portable type are compared strictly.
-- **Only additions are made.** After the switch `Auto` creates tables and adds columns; every other difference is refused with what to do. The [contrib/migrate README](../contrib/migrate/README.md#auto-mode) lists what it changes and what it refuses.
+- **Only additions and index changes are made.** After the switch `Auto` creates tables and adds columns, and on Postgres adds, rebuilds and replaces indexes; every other difference is refused with what to do. The [contrib/migrate README](../contrib/migrate/README.md#auto-mode) lists what it changes and what it refuses.
 
 The milestone this page describes is `TestAdoptLedger_TheConsumerCanSwitch` in `contrib/migrate/enginetest`, run on Postgres 17 and 18: the five migrations through `Ledger.Apply`, `Auto` refusing before adoption, adoption in place, one state row and nothing else, a second start writing nothing, and the older release's `Ledger` with `RefuseUnknown` still starting. `TestAdoptLedger_RenamedIndexesAreRefused` builds the same database with two index names changed and requires the refusal above.

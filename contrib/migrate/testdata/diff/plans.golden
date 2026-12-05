@@ -168,7 +168,8 @@ finding: refused acme/widgets: table "widgets" index "widgets_by_name": the data
 finding: acme/widgets: table "widgets" index "idx_widgets_name": the database has this index and no definition declares it; left in place
 
 == a missing index (postgres)
-finding: refused acme/widgets: table "widgets" index "widgets_by_name": add index (the database does not have it) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has
+change: add index table "widgets" index "widgets_by_name" [additive] "add index: the database does not have it" locks "widgets"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
 
 == a missing index (sqlite)
 finding: refused acme/widgets: table "widgets" index "widgets_by_name": add index (the database does not have it) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
@@ -177,7 +178,48 @@ finding: refused acme/widgets: table "widgets" index "widgets_by_name": add inde
 finding: refused acme/widgets: table "widgets" index "widgets_by_name": add index (the database does not have it) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
 
 == an invalid index (postgres)
-finding: refused acme/widgets: table "widgets" index "widgets_by_name": rebuild index (the database holds it invalid, left by a failed concurrent build) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has
+change: rebuild index table "widgets" index "widgets_by_name" [additive] "rebuild index: the database holds it invalid, left by a failed concurrent build" locks "widgets"
+    DROP INDEX CONCURRENTLY "widgets_by_name"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+
+== a missing unique partial index, built concurrently (postgres)
+change: add index table "widgets" index "widgets_sku" [breaking] "add index, unique, partial, concurrently: the database does not have it" locks "widgets" (data check)
+    CREATE UNIQUE INDEX CONCURRENTLY "widgets_sku" ON "widgets" ("sku") WHERE "color" IS NOT NULL
+
+== a missing index, its temporary name left by an interrupted replace (postgres)
+change: add index table "widgets" index "widgets_by_name" [additive] "add index, dropping \"widgets_by_name_sqlb_new\", left by an interrupted replace: the database does not have it" locks "widgets"
+    DROP INDEX "widgets_by_name_sqlb_new"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+
+== a recorded index whose columns changed: replaced (postgres)
+change: replace index table "widgets" index "widgets_by_sku" [additive] "replace index: columns: live (sku), declared (sku, color)" locks "widgets"
+    CREATE INDEX "widgets_by_sku_sqlb_new" ON "widgets" ("sku", "color")
+    DROP INDEX "widgets_by_sku"
+    ALTER INDEX "widgets_by_sku_sqlb_new" RENAME TO "widgets_by_sku"
+
+== a recorded concurrent index made unique, its interrupted replace left behind (postgres)
+change: replace index table "widgets" index "widgets_by_sku" [breaking] "replace index, unique, concurrently, dropping \"widgets_by_sku_sqlb_new\", left by an interrupted replace: unique: live false, declared true" locks "widgets" (data check)
+    DROP INDEX CONCURRENTLY "widgets_by_sku_sqlb_new"
+    CREATE UNIQUE INDEX CONCURRENTLY "widgets_by_sku_sqlb_new" ON "widgets" ("sku")
+    DROP INDEX CONCURRENTLY "widgets_by_sku"
+    ALTER INDEX "widgets_by_sku_sqlb_new" RENAME TO "widgets_by_sku"
+
+== engine indexes: one missing, one invalid (postgres)
+change: add index table "widgets" engine_index "widgets_lower_name" [additive] "add index, engine index: the database does not have it" locks "widgets"
+    CREATE INDEX "widgets_lower_name" ON "widgets" ((lower("name")))
+change: rebuild index table "widgets" engine_index "widgets_lower_sku" [additive] "rebuild index, engine index, concurrently: the database holds it invalid, left by a failed concurrent build" locks "widgets"
+    DROP INDEX CONCURRENTLY "widgets_lower_sku"
+    CREATE INDEX CONCURRENTLY "widgets_lower_sku" ON "widgets" ((lower("sku")))
+
+== a missing UNIQUE constraint: added as a constraint (postgres)
+change: add index table "widgets" index "widgets_sku_key" [breaking] "add index, unique: the database does not have it" locks "widgets" (data check)
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_sku_key" UNIQUE ("sku")
+
+== a recorded UNIQUE constraint whose columns changed: refused (postgres)
+finding: refused acme/widgets: table "widgets" index "widgets_sku_key": replace index (columns: live (sku), declared (sku, color)): it is declared as a UNIQUE constraint, which cannot be built under a temporary name beside the old one; declare it as the database has it, or under a new name, or change the database by hand
+
+== a missing index on a table that is not the engine's builder: refused (postgres)
+finding: refused acme/widgets: table "widgets" index "widgets_by_name": add index (the database does not have it): the table can be created but not altered: changing an index needs the engine's own CREATE TABLE builder (pg.CreateTable), which carries the index's statement, and this table is a migrate.definedTable
 
 == a renamed column whose old name the database has (postgres)
 finding: refused acme/widgets: table "widgets" column "color": rename column (the database has it as "colour") is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has

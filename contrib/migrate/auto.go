@@ -61,9 +61,10 @@ type Config struct {
 	// CREATE INDEX CONCURRENTLY, runs on one of its connections under the
 	// session form of the migration lock, which a transaction pooler could
 	// leave held on a server connection nobody owns. Without it such a change
-	// is refused with ErrPoolerNeedsDirect, unless the ledger's lock is a
-	// plain Locker held on the run's own connection (LockSession), which the
-	// caller already declared direct. An application that connects to
+	// is refused with ErrPoolerNeedsDirect, in the plan before any of its
+	// owner's changes run (a hand-written migration, before it runs), unless
+	// the ledger's lock is a plain Locker held on the run's own connection
+	// (LockSession), which the caller already declared direct. An application that connects to
 	// Postgres directly passes its own pool. Other engines do not read it.
 	Direct *sql.DB
 	// LockTimeout bounds how long each Postgres change waits for a lock on a
@@ -513,6 +514,7 @@ func (s *session) plan(ctx context.Context, o owned) (ownerPlan, error) {
 		p.findings = append(p.findings, p.leftAsNewer(changes, findings)...)
 		return p, nil
 	}
+	findings = append(findings, s.withoutDirect(owner, changes)...)
 	p.findings = append(p.findings, findings...)
 	var refused []Finding
 	for _, f := range findings {
@@ -532,6 +534,24 @@ func (s *session) plan(ctx context.Context, o owned) (ownerPlan, error) {
 		p.changes = append(p.changes, state)
 	}
 	return p, nil
+}
+
+// withoutDirect refuses every planned change that runs alone, a CREATE INDEX
+// CONCURRENTLY, when the runner would refuse it for want of Config.Direct
+// (runner.needsDirect): refused in the plan, none of the owner's changes run,
+// where the runner alone would refuse it only after the changes before it.
+func (s *session) withoutDirect(owner string, changes []change) []Finding {
+	if !s.runner.needsDirect() {
+		return nil
+	}
+	var out []Finding
+	for _, c := range changes {
+		if !c.script.Transactional() {
+			out = append(out, Finding{Owner: owner, Object: c.path, Refused: true, Err: ErrPoolerNeedsDirect, Message: c.changeKind.String() +
+				" runs outside a transaction (CONCURRENTLY), under a session lock a transaction pooler could leave held; set Config.Direct to a pool that reaches Postgres directly, or declare the index without Concurrently()"})
+		}
+	}
+	return out
 }
 
 // leftAsNewer is what an older release reports for an owner it changes
