@@ -76,7 +76,7 @@ func pgIndexFixture() indexFixture {
 
 // create runs the table's and every index's DDL, plus the old-style index,
 // and returns the description: CREATE TABLE's, with each index's own.
-func (f indexFixture) create(t *testing.T, ctx context.Context, db *sql.DB) schema.Table {
+func (f indexFixture) create(ctx context.Context, t *testing.T, db *sql.DB) schema.Table {
 	t.Helper()
 	exec := func(s ddl.Script, err error) {
 		t.Helper()
@@ -153,7 +153,7 @@ func requireFindings(t *testing.T, got []vet.Finding, want ...[3]string) {
 // follow, while the old-style declaration stays silent about its order.
 func indexDrift(t *testing.T, db *sql.DB, f indexFixture, extra func(ctx context.Context, desc schema.Table)) {
 	ctx := context.Background()
-	desc := f.create(t, ctx, db)
+	desc := f.create(ctx, t, db)
 	got, err := vet.CheckTables(ctx, db, f.dialect, []schema.Table{desc})
 	if err != nil {
 		t.Fatal(err)
