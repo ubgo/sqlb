@@ -75,7 +75,11 @@ func TestTask_CreateATableWithItsIndexesOnPostgres(t *testing.T) {
 			if err := rows.Scan(&name, &def); err != nil {
 				t.Fatal(err)
 			}
-			got[name] = def[strings.Index(def, "USING"):]
+			i := strings.Index(def, "USING")
+			if i < 0 {
+				t.Fatalf("index %s: definition %q has no USING", name, def)
+			}
+			got[name] = def[i:]
 		}
 		want := map[string]string{
 			"ti_widgets_serial":    "USING btree (serial)",
