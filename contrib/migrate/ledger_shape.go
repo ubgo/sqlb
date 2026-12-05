@@ -117,12 +117,5 @@ func extensionRowName(name string) string { return "extension/" + name }
 // release that ran before the migrator wrote such rows still starts on the
 // database after it did.
 func (r AppliedMigration) judged() bool {
-	switch r.Kind {
-	case RowMigration:
-		return true
-	case RowChange:
-		return r.Effect == EffectBreaking
-	default:
-		return false
-	}
+	return r.Kind == RowMigration || r.breaking()
 }

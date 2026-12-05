@@ -291,11 +291,17 @@ func (r runner) setLockTimeout(ctx context.Context, q execQuerier, local bool) e
 	return nil
 }
 
-// record writes c's ledger row at seq: named change/<seq>, checksummed over
-// its script, with its generation, effect, detail and the program writing it.
+// record writes c's ledger row at seq, with its kind, generation, effect,
+// detail and the program writing it. A change row is named change/<seq> and
+// checksummed over its script; a state row is named state/<seq>, checksummed
+// over its encoding, and holds the encoding in its state column.
 func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) error {
 	d := r.ledger.dialect
-	cols := []string{colOwner, colName, colChecksum, colAppliedAt, colSeq, colKind, colGeneration, colEffect, colDetail, colAppliedBy}
+	name, sum := changeRowName(seq), Checksum(c.script)
+	if c.kind == RowState {
+		name, sum = stateRowName(seq), checksumD1(c.state)
+	}
+	cols := []string{colOwner, colName, colChecksum, colAppliedAt, colSeq, colKind, colGeneration, colEffect, colDetail, colAppliedBy, colState}
 	quoted := make([]string, len(cols))
 	marks := make([]string, len(cols))
 	for i, col := range cols {
@@ -304,10 +310,10 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 	}
 	_, err := q.ExecContext(ctx,
 		"INSERT INTO "+r.ledger.table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
-		c.owner, changeRowName(seq), Checksum(c.script), r.ledger.now().UTC().Format(appliedAtLayout),
-		seq, string(RowChange), c.generation, nullable(string(c.effect)), c.rowDetail(), nullable(r.appliedBy))
+		c.owner, name, sum, r.ledger.now().UTC().Format(appliedAtLayout),
+		seq, string(c.kind), c.generation, nullable(string(c.effect)), c.rowDetail(), nullable(r.appliedBy), nullable(c.state))
 	if err != nil {
-		return fmt.Errorf("recording %s in the ledger: %w", changeRowName(seq), err)
+		return fmt.Errorf("recording %s in the ledger: %w", name, err)
 	}
 	return nil
 }

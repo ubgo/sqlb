@@ -183,7 +183,7 @@ func (l Ledger) record(m Migration, sum string, at time.Time) (ddl.Statement, er
 // checksum of the script that ran, and when. A row the migrator wrote also
 // says what kind of row it is and where it stands in the ledger's order; a row
 // Apply or Adopt wrote, or one read from a ledger an earlier release created,
-// is a RowMigration with a zero Seq, Generation and Effect.
+// is a RowMigration with a zero Seq, Generation and Effect and no Detail.
 type AppliedMigration struct {
 	Owner, Name, Checksum string
 	// AppliedAt is when Apply recorded the migration, in UTC, to the
@@ -203,6 +203,11 @@ type AppliedMigration struct {
 	// Effect is a change row's effect on code that does not know it; empty
 	// for every other row.
 	Effect Effect
+	// Detail is what the row's change did, in one line starting with the
+	// object's path, as the row that recorded it wrote it: what an older
+	// release refused by a breaking change names it by. Empty for a row
+	// written without one.
+	Detail string
 }
 
 // appliedAtLayout is how the ledger writes applied_at: text, in UTC, the
@@ -277,7 +282,7 @@ func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration,
 	}
 	var o, n, s, a string
 	var seq, gen *int64
-	var kind, effect *string
+	var kind, effect, detail *string
 	cols := []sqlb.Binding{
 		sqlb.Bind(sqlb.Col[string](l.table, colOwner), &o),
 		sqlb.Bind(sqlb.Col[string](l.table, colName), &n),
@@ -295,6 +300,9 @@ func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration,
 	}
 	if present[colEffect] {
 		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.table, colEffect), &effect))
+	}
+	if present[colDetail] {
+		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.table, colDetail), &detail))
 	}
 	q, err := sqlb.NewSelect(l.dialect).Columns(cols...).From(l.table).Build()
 	if err != nil {
@@ -318,6 +326,9 @@ func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration,
 		}
 		if effect != nil {
 			r.Effect = Effect(*effect)
+		}
+		if detail != nil {
+			r.Detail = *detail
 		}
 		out = append(out, r)
 		return nil

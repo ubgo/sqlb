@@ -24,6 +24,10 @@ type change struct {
 	// owner is the contribution the change belongs to, and the owner of its
 	// ledger row.
 	owner string
+	// kind is the kind of row the change records: RowChange for a change to
+	// the database, RowState for an owner's state written after its last
+	// change. Every change sets it.
+	kind RowKind
 	// path names the object the change is about, in the canonical
 	// encoding's form (table "widgets" column "note"). It names the change in
 	// an error and starts the row's detail.
@@ -45,6 +49,10 @@ type change struct {
 	// narrowing over values that do not fit. It runs where the statements do,
 	// so what it read is what they change.
 	check func(ctx context.Context, q sqlb.DBTX) error
+	// state is a RowState change's canonical encoding of the owner's
+	// definitions, written to the row's state column and checksummed for
+	// its checksum; empty for every other kind.
+	state string
 }
 
 // rowDetail is the change in one line for the ledger's detail column, which
