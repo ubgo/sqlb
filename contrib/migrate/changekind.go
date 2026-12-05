@@ -240,7 +240,7 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeDropDefault:        {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeSetNotNull:         {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeDropNotNull:        {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeAlterType:          {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
+	ChangeAlterType:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeAddForeignKey:      {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeAddCheck:           {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeReplaceCheck:       {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},

@@ -94,9 +94,11 @@ type CatalogueColumn struct {
 	// unquoted, which the reader quotes so every engine's is SQL. Compare by
 	// meaning with CompareTables, never by string: see catalog.CompareDefault.
 	Default *string
-	// ColumnType is MySQL's column_type, the type with its length and
-	// precision, varchar(255) where Type is varchar; empty on the other
-	// engines, whose Type already carries what CompareTables needs.
+	// ColumnType is the type with its length, precision and array marker,
+	// which CompareTables compares: Postgres's format_type, character
+	// varying(20) where Type is character varying, and MySQL's column_type,
+	// varchar(255) where Type is varchar; empty on SQLite, whose Type is the
+	// declaration and already carries it.
 	ColumnType string
 }
 

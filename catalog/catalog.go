@@ -186,9 +186,13 @@ const (
 
 // Column is one column as the catalogue describes it. Type is the engine's
 // own spelling, lower-cased, information_schema's data_type on Postgres and
-// MySQL and the declared type on SQLite. ColumnType is MySQL's column_type,
-// the type with its length and precision, varchar(255) where Type is varchar,
-// and empty on the other engines, whose Type already carries it. Nullable is
+// MySQL and the declared type on SQLite. ColumnType is the type with its
+// length, precision and array marker, where Type has none: Postgres's
+// format_type, "character varying(20)" or "integer[]" where Type is
+// "character varying" or "array", and MySQL's column_type, lower-cased,
+// "varchar(255)" where Type is "varchar"; empty on SQLite, whose Type is the
+// declaration and already carries it. Compare a declared type with
+// [CompareType], never as a string. Nullable is
 // whether the engine lets the column hold NULL, which on SQLite follows its
 // own primary-key rule (see [Read]) and on Postgres is false for every
 // identity column, as schema describes one. Default is the default as SQL

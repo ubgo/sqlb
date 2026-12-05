@@ -3,6 +3,7 @@ package enginetest
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/dialect/postgres"
 	"github.com/ubgo/sqlb/pg"
+	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
 )
 
@@ -52,12 +54,12 @@ func TestCatalog_PostgresReadsATableInItsOwnSchema(t *testing.T) {
 		}
 		unnamed := "'unnamed'::text"
 		text := func(name string, dflt *string) catalog.Column {
-			return catalog.Column{Name: name, Type: "text", Default: dflt, Collation: "pg_catalog.default", CollationVisible: true}
+			return catalog.Column{Name: name, Type: "text", ColumnType: "text", Default: dflt, Collation: "pg_catalog.default", CollationVisible: true}
 		}
 		want := catalog.Table{
 			Schema: "cat_shop", Name: "cat_widgets", EstimatedRows: -1,
 			Columns: []catalog.Column{
-				text("shop", nil), text("sku", nil), text("name", &unnamed), {Name: "price", Type: "bigint", Nullable: true},
+				text("shop", nil), text("sku", nil), text("name", &unnamed), {Name: "price", Type: "bigint", ColumnType: "bigint", Nullable: true},
 			},
 			PrimaryKey: []string{"shop", "sku"},
 			Indexes: []schema.Index{
@@ -499,4 +501,89 @@ func TestCatalog_PostgresReadsExtensions(t *testing.T) {
 			t.Errorf("plpgsql: %+v", got)
 		}
 	})
+}
+
+// typeSpellings is every spelling of a built-in type catalog's closed type
+// table holds, each with a modifier where the type takes one, as a column of
+// the table TestCatalog_PostgresReadsTypesWithTheirModifiers creates.
+// catalog's TestPgTypeNames_AreEachExecuted fails on a spelling of the table
+// missing here, so the table cannot grow a spelling the server never read.
+var typeSpellings = []string{
+	"smallint", "int2", "smallserial", "serial2",
+	"integer", "int", "int4", "serial", "serial4",
+	"bigint", "int8", "bigserial", "serial8",
+	"real", "float4", "double precision", "float8", "float", "float(10)", "float(30)",
+	"numeric", "numeric(10,2)", "numeric(5)", "decimal", "decimal(12, 3)",
+	"boolean", "bool", "text",
+	"character varying", "character varying(20)", "varchar", "varchar(40)",
+	"character", "character(3)", "char", "char(2)",
+	"bytea", "uuid", "json", "jsonb", "date",
+	"timestamp", "timestamp(3)", "timestamp without time zone", "timestamptz", "timestamptz(3)", "timestamp with time zone",
+	"time", "time(2)", "time without time zone", "timetz", "time with time zone",
+	"interval", "interval(3)", "bit", "bit(8)", "bit varying", "bit varying(4)", "varbit", "varbit(6)",
+	"inet", "cidr", "macaddr", "macaddr8", "money", "xml", "tsvector", "tsquery",
+	"int[]", "varchar(20)[]", "interval day to second", `"char"`,
+}
+
+// TestCatalog_PostgresReadsTypesWithTheirModifiers creates a column of every
+// spelling in typeSpellings and pins that catalog.Read reads its type as
+// format_type prints it, with the length, precision and array marker
+// data_type leaves out, and that catalog.CompareType calls the spelling the
+// column was created with the same type, and an integer declared over a
+// bigint a different one. It then makes each widening catalog.Widening knows
+// on a table holding a row and pins the cost it claims by the table's file
+// node: a rewrite moves it, a change in place does not.
+func TestCatalog_PostgresReadsTypesWithTheirModifiers(t *testing.T) {
+	ctx := context.Background()
+	inTx(t, func(tx *sql.Tx) {
+		cols := make([]string, len(typeSpellings))
+		for i, s := range typeSpellings {
+			cols[i] = fmt.Sprintf("c%d %s", i, s)
+		}
+		exec(t, tx, `CREATE TABLE cat_types (`+strings.Join(cols, ", ")+`)`)
+		snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_types"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		live := snap.Tables["cat_types"].Columns
+		if len(live) != len(typeSpellings) {
+			t.Fatalf("%d columns read, %d created", len(live), len(typeSpellings))
+		}
+		for i, s := range typeSpellings {
+			want := scalar(t, tx, fmt.Sprintf(`SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'cat_types'::regclass AND attname = 'c%d'`, i))
+			if live[i].ColumnType != want {
+				t.Errorf("%s: ColumnType %q, format_type %q", s, live[i].ColumnType, want)
+			}
+			if v := catalog.CompareType(render.DialectPostgres, schema.Column{Raw: s}, live[i]); v != catalog.TypeSame {
+				t.Errorf("%s read back as %q: CompareType = %v, want TypeSame", s, live[i].ColumnType, v)
+			}
+		}
+		bigint := live[slices.Index(typeSpellings, "bigint")]
+		if v := catalog.CompareType(render.DialectPostgres, schema.Column{Raw: "integer"}, bigint); v != catalog.TypeDiffers {
+			t.Errorf("integer declared over a live bigint: CompareType = %v, want TypeDiffers", v)
+		}
+	})
+	for _, w := range []struct{ from, to string }{
+		{"smallint", "integer"}, {"smallint", "bigint"}, {"integer", "bigint"},
+		{"varchar(20)", "varchar(40)"}, {"varchar(20)", "varchar"}, {"varchar(20)", "text"}, {"varchar", "text"},
+		{"numeric(10,2)", "numeric(12,2)"}, {"numeric(10,2)", "numeric"},
+	} {
+		inTx(t, func(tx *sql.Tx) {
+			exec(t, tx, `CREATE TABLE cat_widen (v `+w.from+`)`, `INSERT INTO cat_widen VALUES ('7')`)
+			snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_widen"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			verdict := catalog.Widening(render.DialectPostgres, schema.Column{Raw: w.to}, snap.Tables["cat_widen"].Columns[0])
+			before := scalar(t, tx, `SELECT pg_relation_filenode('cat_widen')`)
+			exec(t, tx, `ALTER TABLE cat_widen ALTER COLUMN v SET DATA TYPE `+w.to)
+			rewrote := scalar(t, tx, `SELECT pg_relation_filenode('cat_widen')`) != before
+			if want := map[bool]catalog.TypeWidening{true: catalog.WidensWithRewrite, false: catalog.WidensInPlace}[rewrote]; verdict != want {
+				t.Errorf("%s to %s: Widening = %v, the server rewrote: %v", w.from, w.to, verdict, rewrote)
+			}
+			if got := scalar(t, tx, `SELECT v::text FROM cat_widen`); !strings.HasPrefix(got, "7") {
+				t.Errorf("%s to %s: the row holds %q", w.from, w.to, got)
+			}
+		})
+	}
 }

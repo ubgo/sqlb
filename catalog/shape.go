@@ -22,10 +22,11 @@ type TypeVerdict int
 
 // The verdicts CompareType returns.
 const (
-	// TypeNotCompared: the declaration gives no portable type to compare,
-	// because it is a raw engine spelling, which phase 1 reads no length or
-	// precision to judge, or because the engine has no spelling table. A
-	// caller never treats it as a difference.
+	// TypeNotCompared: there is nothing to compare, a declaration with no
+	// type or an engine schema.EngineType has no table for, or a MySQL raw
+	// spelling that is not the one column_type prints, whose spellings this
+	// package has no table for. A caller never treats it as a difference,
+	// and one adopting a column says it was not compared.
 	TypeNotCompared TypeVerdict = iota
 	// TypeSame: the catalogue holds exactly the type the declaration's DDL
 	// writes.
@@ -34,48 +35,53 @@ const (
 	TypeDiffers
 )
 
-// CompareType compares a described column's portable type, declared.Type,
-// with the column a catalogue reports, on the engine named by engine (a
-// render.DialectName value). It is strict: the question is whether the column
-// is the type the DDL created, so a timestamp without time zone is not a
-// timestamptz, a real is not a double precision and a json is not a jsonb,
-// because each reads back differently. Postgres's type is read from
-// information_schema's data_type, MySQL's from column_type, where BOOLEAN is
-// tinyint(1), and SQLite's from the declared type; spellings compare without
-// case or spaces, so DECIMAL(38, 10) is decimal(38,10). A declaration with a
-// Raw spelling, or with no Type, is TypeNotCompared, as is an engine
-// schema.EngineType has no table for.
+// CompareType compares a described column's type, its portable type or its
+// Raw spelling, with the column a catalogue reports, on the engine named by
+// engine (a render.DialectName value). It is strict: the question is whether
+// the column is the type the DDL created, so a timestamp without time zone is
+// not a timestamptz, a real is not a double precision, a json is not a jsonb,
+// a varchar(20) is not a varchar(40) and an unconstrained numeric is not a
+// numeric(10, 2), because each reads back or holds values differently.
+//
+// Postgres compares the declared spelling with format_type's, both parsed
+// against one closed table of built-in types and their aliases, so int4 is
+// integer, varchar(20) is character varying(20) and numeric(10) is
+// numeric(10,0); a spelling the table does not hold, an enum or an
+// extension's type, is the same type only when it is spelled as format_type
+// prints it, compared without case or spaces. A raw spelling is compared
+// like a portable one: an integer declared over a live bigint differs.
+// SQLite keeps the declaration's own text, so a raw spelling is compared
+// with it, and a portable type with schema.EngineType's spelling. MySQL
+// compares a portable type with column_type, where BOOLEAN is tinyint(1), and
+// a raw spelling is the same when it is column_type's text and not compared
+// otherwise.
 func CompareType(engine string, declared schema.Column, live Column) TypeVerdict {
-	if declared.Raw != "" || declared.Type == "" {
+	if _, ok := schema.EngineType(engine, schema.TypeText); !ok {
 		return TypeNotCompared
 	}
-	spelling, ok := schema.EngineType(engine, declared.Type)
+	spelling, ok := declaredSpelling(engine, declared)
 	if !ok {
 		return TypeNotCompared
 	}
-	have := live.Type
+	same := false
 	switch engine {
 	case render.DialectPostgres:
-		have = pgStrictTypes[live.Type]
+		same = parsePgType(spelling).sameAs(parsePgType(liveSpelling(live)))
 	case render.DialectMySQL:
-		have = live.ColumnType
 		if strings.EqualFold(spelling, mysqlBoolean) {
 			spelling = mysqlBooleanColumnType
 		}
+		same = normaliseType(live.ColumnType) == normaliseType(spelling)
+		if !same && declared.Raw != "" {
+			return TypeNotCompared
+		}
+	default:
+		same = normaliseType(live.Type) == normaliseType(spelling)
 	}
-	if normaliseType(have) == normaliseType(spelling) {
+	if same {
 		return TypeSame
 	}
 	return TypeDiffers
-}
-
-// pgStrictTypes maps information_schema.columns.data_type onto the spelling
-// schema.EngineType writes, for exactly the types that table writes; any other
-// data_type maps to nothing and so differs from every portable type.
-var pgStrictTypes = map[string]string{
-	"text": "TEXT", "integer": "INTEGER", "bigint": "BIGINT", "boolean": "BOOLEAN",
-	"double precision": "DOUBLE PRECISION", "bytea": "BYTEA", "timestamp with time zone": "TIMESTAMPTZ",
-	"date": "DATE", "uuid": "UUID", "jsonb": "JSONB", "numeric": "NUMERIC",
 }
 
 // MySQL writes BOOLEAN as tinyint(1) and reports it that way in column_type.

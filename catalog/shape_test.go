@@ -10,10 +10,11 @@ import (
 )
 
 // TestCompareType_IsStrictAndSaysWhenItCannotJudge pins the type rule both
-// contrib/vet and contrib/migrate apply: a portable type is the exact spelling
-// its DDL writes, read from data_type on Postgres, column_type on MySQL and
-// the declared type on SQLite; a raw spelling, a declaration with no type and
-// an engine with no table are not judged rather than called equal.
+// contrib/vet and contrib/migrate apply: a declared type, portable or raw, is
+// the exact type its DDL writes, read from format_type on Postgres,
+// column_type on MySQL and the declared type on SQLite; a declaration with no
+// type, an engine with no table and a MySQL raw spelling column_type does not
+// print are not judged rather than called equal.
 func TestCompareType_IsStrictAndSaysWhenItCannotJudge(t *testing.T) {
 	for _, c := range []struct {
 		name     string
@@ -31,7 +32,13 @@ func TestCompareType_IsStrictAndSaysWhenItCannotJudge(t *testing.T) {
 		{"mysql int declared bigint", render.DialectMySQL, schema.Column{Type: schema.TypeBigInt}, catalog.Column{Type: "int", ColumnType: "int"}, catalog.TypeDiffers},
 		{"sqlite declared type", render.DialectSQLite, schema.Column{Type: schema.TypeText}, catalog.Column{Type: "text"}, catalog.TypeSame},
 		{"sqlite integer declared text", render.DialectSQLite, schema.Column{Type: schema.TypeText}, catalog.Column{Type: "integer"}, catalog.TypeDiffers},
-		{"raw is not judged", render.DialectPostgres, schema.Column{Raw: "varchar(20)"}, catalog.Column{Type: "integer"}, catalog.TypeNotCompared},
+		{"pg raw is judged", render.DialectPostgres, schema.Column{Raw: "varchar(20)"}, catalog.Column{Type: "integer", ColumnType: "integer"}, catalog.TypeDiffers},
+		{"pg numeric is not numeric(10,2)", render.DialectPostgres, schema.Column{Type: schema.TypeDecimal}, catalog.Column{Type: "numeric", ColumnType: "numeric(10,2)"}, catalog.TypeDiffers},
+		{"sqlite raw is its declared text", render.DialectSQLite, schema.Column{Raw: "VARCHAR(20)"}, catalog.Column{Type: "varchar(20)"}, catalog.TypeSame},
+		{"sqlite raw differs", render.DialectSQLite, schema.Column{Raw: "VARCHAR(20)"}, catalog.Column{Type: "varchar(40)"}, catalog.TypeDiffers},
+		{"mysql raw as column_type prints it", render.DialectMySQL, schema.Column{Raw: "VARCHAR(100)"}, catalog.Column{Type: "varchar", ColumnType: "varchar(100)"}, catalog.TypeSame},
+		{"mysql raw in another spelling is not judged", render.DialectMySQL, schema.Column{Raw: "INTEGER"}, catalog.Column{Type: "int", ColumnType: "int"}, catalog.TypeNotCompared},
+		{"raw on an engine without a table", "oracle", schema.Column{Raw: "varchar(20)"}, catalog.Column{Type: "integer"}, catalog.TypeNotCompared},
 		{"no type is not judged", render.DialectPostgres, schema.Column{}, catalog.Column{Type: "integer"}, catalog.TypeNotCompared},
 		{"engine without a table", "oracle", schema.Column{Type: schema.TypeText}, catalog.Column{Type: "integer"}, catalog.TypeNotCompared},
 	} {
