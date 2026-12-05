@@ -192,6 +192,22 @@ type diffCase struct {
 	build     func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState)
 }
 
+// planned is the owner's plan as session.plan makes it from live: its
+// renames, then the diff against the snapshot as it reads once they ran.
+func planned(t *testing.T, o owned, live catalog.Snapshot, canon canonical, prev recordedState, cfg Config) ([]change, []Finding) {
+	t.Helper()
+	h, err := newHints(descriptions(o.tables), o.c.Renames, o.c.Retired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := planRenames(o, live, h, referencesOf([]owned{o}), cfg)
+	changes, findings := diff(o, r.after, canon, prev, cfg)
+	return append(r.changes, changes...), append(r.findings, findings...)
+}
+
+// ptr is a pointer to v.
+func ptr[T any](v T) *T { return &v }
+
 // snapshot is a snapshot of the given tables in the fixture's default schema.
 func snapshot(f fixture, tables ...catalog.Table) catalog.Snapshot {
 	s := catalog.Snapshot{DefaultSchema: f.defaultSchema, Tables: map[string]catalog.Table{}}
@@ -486,8 +502,100 @@ var diffCases = []diffCase{
 		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wColor)}))
 		c.Renames = []Rename{RenameColumn(wColor, "colour")}
 		lt := liveOf(t, f, f.widgets(nil))
-		lt.Columns = append(lt.Columns, catalog.Column{Name: "colour", Type: "text", Nullable: true})
+		old := liveOf(t, f, c.Tables[0]).Columns[2]
+		old.Name = "colour"
+		lt.Columns = append(lt.Columns, old)
 		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "a column dropped and one of its type added, no hint: added, the hint suggested", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wColor)}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[2].Name = "colour"
+		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "a column dropped and one of another type added, no hint: added, nothing suggested", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wColor)}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[2].Name, lt.Columns[2].Type = "colour", "bigint"
+		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "a renamed table, its primary key and a foreign key to it", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil), f.orders())
+		c.Renames = []Rename{RenameTable(widgetsT, "old_widgets")}
+		w := liveOf(t, f, c.Tables[0])
+		w.Name, w.PrimaryKeyName = "old_widgets", "old_widgets_pkey"
+		o := liveOf(t, f, c.Tables[1])
+		o.ForeignKeys[0].RefTable = "public.old_widgets"
+		return c, snapshot(f, w, o), noCanon, recordedOf(t, f.d, widgetsOwner(f.widgets(nil), f.orders()))
+	}},
+	{name: "a renamed table whose primary key has a name of its own: the key keeps it", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil))
+		c.Renames = []Rename{RenameTable(widgetsT, "old_widgets")}
+		w := liveOf(t, f, c.Tables[0])
+		w.Name, w.PrimaryKeyName = "old_widgets", "widgets_key"
+		return c, snapshot(f, w), noCanon, recordedState{}
+	}},
+	{name: "a renamed table, column, index, foreign key and check, each from its hint", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		ix := pg.CreateIndex(pg.Index{Name: "widgets_by_sku"}, widgetsT).OnColumns(wSku)
+		w := checkedWidgets(qtyPositive()).(*ddl.CreateTableReady[pg.Dialect]).Index(ix)
+		c := widgetsOwner(w, f.orders())
+		c.Renames = []Rename{
+			RenameTable(widgetsT, "old_widgets"),
+			RenameColumn(wSku, "code"),
+			RenameIndex(ix, "widgets_by_code"),
+			RenameConstraint(ddl.TableConstraint{Table: widgetsT, Name: "widgets_qty_positive"}, "widgets_qty_check"),
+			RenameConstraint(ordersFK, "orders_widgets_fkey"),
+		}
+		lw := liveOf(t, f, w)
+		lw.Name, lw.PrimaryKeyName = "old_widgets", "old_widgets_pkey"
+		lw.Columns[2].Name = "code"
+		lw.Indexes[0].Name, lw.Indexes[0].Columns = "widgets_by_code", []string{"code"}
+		lw.Checks[0].Name = "widgets_qty_check"
+		lo := liveOf(t, f, c.Tables[1])
+		lo.ForeignKeys[0].Name, lo.ForeignKeys[0].RefTable = "orders_widgets_fkey", "public.old_widgets"
+		return c, snapshot(f, lw, lo), noCanon, recordedState{}
+	}},
+	{name: "a renamed column whose default changed in the same generation: set, not refused as adopted", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wColor).Default(ptr("red"))}))
+		c.Renames = []Rename{RenameColumn(wColor, "colour")}
+		before := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(sqlb.Col[*string](widgetsT, "colour"))}))
+		lt := liveOf(t, f, before.Tables[0])
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, before)
+	}},
+	{name: "a table under both its name and its old name: refused", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil))
+		c.Renames = []Rename{RenameTable(widgetsT, "old_widgets")}
+		w, old := liveOf(t, f, c.Tables[0]), liveOf(t, f, c.Tables[0])
+		old.Name = "old_widgets"
+		return c, snapshot(f, w, old), noCanon, recordedState{}
+	}},
+	{name: "a column under both its name and its old name: refused", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wColor)}))
+		c.Renames = []Rename{RenameColumn(wColor, "colour")}
+		lt := liveOf(t, f, c.Tables[0])
+		old := lt.Columns[2]
+		old.Name = "colour"
+		lt.Columns = append(lt.Columns, old)
+		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "an index, a check and a foreign key each under both names: refused", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		ix := pg.CreateIndex(pg.Index{Name: "widgets_by_sku"}, widgetsT).OnColumns(wSku)
+		w := checkedWidgets(qtyPositive()).(*ddl.CreateTableReady[pg.Dialect]).Index(ix)
+		c := widgetsOwner(w, f.orders())
+		c.Renames = []Rename{
+			RenameIndex(ix, "widgets_by_code"),
+			RenameConstraint(ddl.TableConstraint{Table: widgetsT, Name: "widgets_qty_positive"}, "widgets_qty_check"),
+			RenameConstraint(ordersFK, "orders_widgets_fkey"),
+		}
+		lw := liveOf(t, f, w)
+		ixOld, ckOld := lw.Indexes[0], lw.Checks[0]
+		ixOld.Name, ckOld.Name = "widgets_by_code", "widgets_qty_check"
+		lw.Indexes, lw.Checks = append(lw.Indexes, ixOld), append(lw.Checks, ckOld)
+		lo := liveOf(t, f, c.Tables[1])
+		fkOld := lo.ForeignKeys[0]
+		fkOld.Name = "orders_widgets_fkey"
+		lo.ForeignKeys = append(lo.ForeignKeys, fkOld)
+		return c, snapshot(f, lw, lo), noCanon, recordedOf(t, f.d, widgetsOwner(w, f.orders()))
 	}},
 	{name: "a primary key that differs: refused", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
 		c := widgetsOwner(f.widgets(nil))
@@ -809,7 +917,7 @@ func allPlans(t *testing.T) string {
 				continue
 			}
 			c, live, canon, prev := dc.build(t, f)
-			changes, findings := diff(ownedOf(t, c), live, canon, prev, Config{Dialect: f.d, AllowTypeChange: dc.allowTypeChange, AllowDrop: dc.allowDrop})
+			changes, findings := planned(t, ownedOf(t, c), live, canon, prev, Config{Dialect: f.d, AllowTypeChange: dc.allowTypeChange, AllowDrop: dc.allowDrop})
 			b.WriteString("== " + dc.name + " (" + f.engine + ")\n")
 			b.WriteString(planText(changes, findings))
 			b.WriteString("\n")

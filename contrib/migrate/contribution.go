@@ -80,10 +80,15 @@ type Contribution struct {
 	Statements []Statement
 	// Renames say which declared objects had another name. A plan never
 	// guesses a rename: without the hint a column missing from the
-	// definitions and a new one present are a drop and an add. Validation
-	// refuses a hint whose new name the owner does not declare or whose old
-	// name it still declares. The hints are part of the owner's state, so
-	// adding one is a change of definitions and needs a new Generation.
+	// definitions and a new one present are an undeclared column left in
+	// place and an add. With it, a run renames the live object, on Postgres,
+	// before any other change of the owner, each rename recorded as
+	// breaking; the database holding the object under both names is
+	// refused. Validation refuses a hint whose new name the owner does not
+	// declare or whose old name it still declares. The hints are part of the
+	// owner's state, so adding one is a change of definitions and needs a new
+	// Generation. A hint may stay once the rename ran: the old name is gone
+	// and the next run finds nothing to rename.
 	Renames []Rename
 	// Retired names objects the owner declared once and no longer declares,
 	// which a run drops only under Config.AllowDrop, at the end of the run;

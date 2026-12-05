@@ -326,13 +326,91 @@ finding: refused acme/widgets: table "widgets" index "widgets_sku_key": replace 
 finding: refused acme/widgets: table "widgets" index "widgets_by_name": add index (the database does not have it): the table can be created but not altered: changing an index needs the engine's own CREATE TABLE builder (pg.CreateTable), which carries the index's statement, and this table is a migrate.definedTable
 
 == a renamed column whose old name the database has (postgres)
-finding: refused acme/widgets: table "widgets" column "color": rename column (the database has it as "colour") is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has
+change: rename column table "widgets" column "color" [breaking] "rename column from \"colour\"; breaking: a release from before it still uses \"colour\"" locks "widgets"
+    ALTER TABLE "widgets" RENAME COLUMN "colour" TO "color"
 
 == a renamed column whose old name the database has (sqlite)
 finding: refused acme/widgets: table "widgets" column "color": rename column (the database has it as "colour") is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
 
 == a renamed column whose old name the database has (mysql)
 finding: refused acme/widgets: table "widgets" column "color": rename column (the database has it as "colour") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a column dropped and one of its type added, no hint: added, the hint suggested (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place; if it is the declared column "color" under its old name, say so with RenameColumn(<the column>, "colour"), or the column is added empty beside it
+
+== a column dropped and one of its type added, no hint: added, the hint suggested (sqlite)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place; if it is the declared column "color" under its old name, say so with RenameColumn(<the column>, "colour"), or the column is added empty beside it
+
+== a column dropped and one of its type added, no hint: added, the hint suggested (mysql)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks `widgets`
+    ALTER TABLE `widgets` ADD COLUMN `color` VARCHAR(255)
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place; if it is the declared column "color" under its old name, say so with RenameColumn(<the column>, "colour"), or the column is added empty beside it
+
+== a column dropped and one of another type added, no hint: added, nothing suggested (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place
+
+== a renamed table, its primary key and a foreign key to it (postgres)
+change: rename table table "widgets" [breaking] "rename table from \"old_widgets\", and its primary key from \"old_widgets_pkey\" to \"widgets_pkey\"; breaking: a release from before it still uses \"old_widgets\"" locks "old_widgets"
+    ALTER TABLE "old_widgets" RENAME TO "widgets"
+    ALTER TABLE "widgets" RENAME CONSTRAINT "old_widgets_pkey" TO "widgets_pkey"
+
+== a renamed table whose primary key has a name of its own: the key keeps it (postgres)
+change: rename table table "widgets" [breaking] "rename table from \"old_widgets\"; breaking: a release from before it still uses \"old_widgets\"" locks "old_widgets"
+    ALTER TABLE "old_widgets" RENAME TO "widgets"
+
+== a renamed table, column, index, foreign key and check, each from its hint (postgres)
+change: rename constraint table "orders" foreign_key "orders_widget_fk" [breaking] "rename constraint from \"orders_widgets_fkey\"; breaking: a release from before it still uses \"orders_widgets_fkey\"" locks "orders"
+    ALTER TABLE "orders" RENAME CONSTRAINT "orders_widgets_fkey" TO "orders_widget_fk"
+change: rename table table "widgets" [breaking] "rename table from \"old_widgets\", and its primary key from \"old_widgets_pkey\" to \"widgets_pkey\"; breaking: a release from before it still uses \"old_widgets\"" locks "old_widgets"
+    ALTER TABLE "old_widgets" RENAME TO "widgets"
+    ALTER TABLE "widgets" RENAME CONSTRAINT "old_widgets_pkey" TO "widgets_pkey"
+change: rename column table "widgets" column "sku" [breaking] "rename column from \"code\"; breaking: a release from before it still uses \"code\"" locks "widgets"
+    ALTER TABLE "widgets" RENAME COLUMN "code" TO "sku"
+change: rename index table "widgets" index "widgets_by_sku" [breaking] "rename index from \"widgets_by_code\"; breaking: a release from before it still uses \"widgets_by_code\"" locks "widgets"
+    ALTER INDEX "widgets_by_code" RENAME TO "widgets_by_sku"
+change: rename constraint table "widgets" check "widgets_qty_positive" [breaking] "rename constraint from \"widgets_qty_check\"; breaking: a release from before it still uses \"widgets_qty_check\"" locks "widgets"
+    ALTER TABLE "widgets" RENAME CONSTRAINT "widgets_qty_check" TO "widgets_qty_positive"
+
+== a renamed column whose default changed in the same generation: set, not refused as adopted (postgres)
+change: rename column table "widgets" column "color" [breaking] "rename column from \"colour\"; breaking: a release from before it still uses \"colour\"" locks "widgets"
+    ALTER TABLE "widgets" RENAME COLUMN "colour" TO "color"
+change: set default table "widgets" column "color" [additive] "set default; default: live none, declared 'red'" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "color" SET DEFAULT ('red')
+
+== a table under both its name and its old name: refused (postgres)
+finding: refused acme/widgets: table "widgets": the database has both table "widgets" and "old_widgets", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared table by hand, or remove the hint
+
+== a table under both its name and its old name: refused (sqlite)
+finding: refused acme/widgets: table "widgets": the database has both table "widgets" and "old_widgets", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared table by hand, or remove the hint
+
+== a table under both its name and its old name: refused (mysql)
+finding: refused acme/widgets: table "widgets": the database has both table "widgets" and "old_widgets", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared table by hand, or remove the hint
+
+== a column under both its name and its old name: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "color": the database has both column "color" and "colour", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared column by hand, or remove the hint
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place
+
+== a column under both its name and its old name: refused (sqlite)
+finding: refused acme/widgets: table "widgets" column "color": the database has both column "color" and "colour", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared column by hand, or remove the hint
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place
+
+== a column under both its name and its old name: refused (mysql)
+finding: refused acme/widgets: table "widgets" column "color": the database has both column "color" and "colour", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared column by hand, or remove the hint
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place
+
+== an index, a check and a foreign key each under both names: refused (postgres)
+finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": the database has both constraint "orders_widget_fk" and "orders_widgets_fkey", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared constraint by hand, or remove the hint
+finding: refused acme/widgets: table "widgets" index "widgets_by_sku": the database has both index "widgets_by_sku" and "widgets_by_code", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared index by hand, or remove the hint
+finding: refused acme/widgets: table "widgets" check "widgets_qty_positive": the database has both constraint "widgets_qty_positive" and "widgets_qty_check", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared constraint by hand, or remove the hint
+finding: acme/widgets: table "orders" foreign_key "orders_widgets_fkey": the database has a foreign key (widget_id) to public.widgets and no definition declares it; left in place
+finding: acme/widgets: table "widgets" index "widgets_by_code": the database has this index and no definition declares it; left in place
+finding: acme/widgets: table "widgets" check "widgets_qty_check": the database has this check and no definition declares it; left in place
 
 == a primary key that differs: refused (postgres)
 finding: refused acme/widgets: table "widgets": the primary key is (id, name) in the database and (id) declared; migrate never changes a primary key

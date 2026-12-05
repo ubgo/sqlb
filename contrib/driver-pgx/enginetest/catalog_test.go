@@ -61,7 +61,8 @@ func TestCatalog_PostgresReadsATableInItsOwnSchema(t *testing.T) {
 			Columns: []catalog.Column{
 				text("shop", nil), text("sku", nil), text("name", &unnamed), {Name: "price", Type: "bigint", ColumnType: "bigint", Nullable: true},
 			},
-			PrimaryKey: []string{"shop", "sku"},
+			PrimaryKey:     []string{"shop", "sku"},
+			PrimaryKeyName: "cat_widgets_pkey",
 			Indexes: []schema.Index{
 				{
 					Name: "cat_widgets_named", Columns: []string{"name", "price"},

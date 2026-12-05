@@ -1,0 +1,427 @@
+package migrate
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/pg"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
+)
+
+// A rename is never guessed. Without a hint, a column the database has and
+// the definitions do not, beside one they declare and the database lacks, is
+// an undeclared column left in place and a column added (the report suggests
+// the hint when the two have the same type); with RenameTable, RenameColumn,
+// RenameIndex or RenameConstraint the live object is renamed instead.
+//
+// Renames are a step of their own between reading the catalogue and the
+// diff, as canonicalise is: planRenames finds, from the snapshot alone, every
+// object of the owner the database holds under a name a hint says it had,
+// and returns the changes that rename them and the snapshot as it will read
+// once they ran. The engine's questions and the diff are asked of that
+// snapshot, so a renamed column is compared as the declared column, and an
+// index on it as an index on the declared name; a plan lists the renames and
+// then what the definitions need beside them. Auto runs an owner's renames
+// first and alone, each a change with its ledger row, and then plans the
+// owner again from the catalogue they made: the engine reprints a check or a
+// predicate that names a renamed column with its new name only once it is
+// renamed, which the snapshot planRenames returns cannot know.
+//
+// Each rename is breaking: a release from before it still uses the old name,
+// so it refuses to start on the database by default (NewerRefuseBreaking).
+// The database holding an object under both its declared name and one it
+// had is refused, naming both, since either may hold the data. A table
+// keeps its indexes' and constraints' names when it is renamed (measured on
+// Postgres 17 and 18); its primary key is renamed with it when it has the
+// name Postgres derives from the table, <table>_pkey, because a fresh
+// database's CREATE TABLE names it after the declared table. Every other
+// index or constraint named after the old table needs its own hint; without
+// one the plan refuses to build a second copy of an index the renamed table
+// already has (decision A12).
+
+// renamePlan is one owner's renames, planned from the catalogue as it was
+// read.
+type renamePlan struct {
+	// changes rename the owner's objects, in the order they run: each table
+	// by schema and name, its own rename first, then its columns, indexes,
+	// engine indexes, foreign keys and checks, each kind by declared name.
+	changes []change
+	// findings are the refusals: an object the database holds under two of
+	// its names, or a rename the engine does not make.
+	findings []Finding
+	// after is the catalogue's snapshot as it reads once the renames ran,
+	// including those the engine refused, so the diff never meets an old
+	// name; and with every foreign key to a table or column any owner's
+	// hints rename naming the new one.
+	after catalog.Snapshot
+}
+
+// planRenames plans o's renames against live, the catalogue's snapshot of
+// the owner's tables and of every old name a hint gives them (liveNames),
+// with h the owner's resolved hints and refs every owner's table and column
+// renames. It is pure, like the diff.
+func planRenames(o owned, live catalog.Snapshot, h hints, refs references, cfg Config) renamePlan {
+	p := &planner{engine: render.DialectName(cfg.Dialect), cfg: cfg, o: o, h: h, live: live}
+	p.reads = catalogReads[p.engine]
+	after := live
+	after.Tables = maps.Clone(live.Tables)
+	tables := slices.Clone(o.tables)
+	slices.SortFunc(tables, func(a, b ownedTable) int {
+		return cmp.Or(strings.Compare(a.desc.Schema, b.desc.Schema), strings.Compare(a.desc.Name, b.desc.Name))
+	})
+	for _, t := range tables {
+		p.renameTable(t, after.Tables)
+	}
+	for key, lt := range after.Tables {
+		after.Tables[key] = refs.rewrite(lt, live.DefaultSchema)
+	}
+	return renamePlan{changes: p.changes, findings: p.findings, after: after}
+}
+
+// renameTable plans the renames of declared table t and its objects, and
+// writes the table as it will read into after, under its declared name. A
+// table the database has under neither name is created by the diff and has
+// nothing to rename.
+func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
+	tp := tablePath(t.desc)
+	key := catalog.Key(t.desc.Schema, t.desc.Name)
+	_, have := p.live.Tables[key]
+	from, found := p.oldName(tp, "table", t.desc.Name, func(n string) bool {
+		_, ok := p.live.Tables[catalog.Key(t.desc.Schema, n)]
+		return ok
+	})
+	if !have && !found {
+		return
+	}
+	tr := tableRef(t.desc)
+	lt := cloneTable(p.live.Tables[key])
+	if found {
+		oldKey := catalog.Key(t.desc.Schema, from)
+		lt = cloneTable(p.live.Tables[oldKey])
+		delete(after, oldKey)
+		old := sqlb.Table{Schema: t.desc.Schema, Name: from}
+		newKey := derivedKeyName(t.desc.Name)
+		withKey := p.engine == render.DialectPostgres && lt.PrimaryKeyName == derivedKeyName(from) && lt.PrimaryKeyName != newKey
+		detail := fmt.Sprintf("from %q", from)
+		if withKey {
+			detail += fmt.Sprintf(", and its primary key from %q to %q", lt.PrimaryKeyName, newKey)
+		}
+		liveKey := lt.PrimaryKeyName
+		p.renameChange(ChangeRenameTable, tp, old, from, detail, func() (ddl.Script, error) {
+			s, err := pg.AlterTable(old).Clause(pg.RenameTo(tr)).Build()
+			if err != nil || !withKey {
+				return s, err
+			}
+			k, err := pg.AlterTable(tr).Clause(pg.RenameConstraint(pg.TableConstraint{Table: tr, Name: liveKey}, pg.TableConstraint{Table: tr, Name: newKey})).Build()
+			return append(s, k...), err
+		})
+		lt.Name = t.desc.Name
+		if withKey {
+			lt.PrimaryKeyName = newKey
+		}
+	}
+	// Each kind's names are read from lt as the renames before it left it.
+	for _, c := range sortedNames(columnNames(&t.desc)) {
+		cp := tp + " column " + quote(c)
+		if from, ok := p.oldName(cp, "column", c, func(n string) bool {
+			return slices.ContainsFunc(lt.Columns, func(lc catalog.Column) bool { return lc.Name == n })
+		}); ok {
+			p.renameChange(ChangeRenameColumn, cp, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
+				return pg.AlterTable(tr).Action(ddl.RenameColumn(sqlb.Col[any](tr, from), sqlb.Col[any](tr, c))).Build()
+			})
+			renameColumnIn(&lt, from, c)
+		}
+	}
+	hasIndex := func(n string) bool {
+		return slices.ContainsFunc(lt.Indexes, func(ix schema.Index) bool { return ix.Name == n }) ||
+			slices.ContainsFunc(lt.EngineIndexes, func(ix schema.EngineIndexRef) bool { return ix.Name == n })
+	}
+	for _, kind := range []struct {
+		word  string
+		names []string
+	}{{"index", indexNames(&t.desc)}, {"engine_index", engineIndexNames(&t.desc)}} {
+		for _, ix := range sortedNames(kind.names) {
+			ip := tp + " " + kind.word + " " + quote(ix)
+			if from, ok := p.oldName(ip, "index", ix, hasIndex); ok {
+				p.renameChange(ChangeRenameIndex, ip, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
+					return pg.RenameIndex(pg.Index{Schema: t.desc.Schema, Name: from}, pg.Index{Name: ix}).Build()
+				})
+				renameIndexIn(&lt, from, ix)
+			}
+		}
+	}
+	hasConstraint := func(n string) bool {
+		return slices.ContainsFunc(lt.ForeignKeys, func(fk schema.ForeignKey) bool { return fk.Name == n }) ||
+			slices.ContainsFunc(lt.Checks, func(c schema.Check) bool { return c.Name == n })
+	}
+	for _, c := range p.constraintPaths(t) {
+		if from, ok := p.oldName(c.path, "constraint", c.name, hasConstraint); ok {
+			p.renameChange(ChangeRenameConstraint, c.path, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
+				return pg.AlterTable(tr).Clause(pg.RenameConstraint(pg.TableConstraint{Table: tr, Name: from}, pg.TableConstraint{Table: tr, Name: c.name})).Build()
+			})
+			renameConstraintIn(&lt, from, c.name)
+		}
+	}
+	after[key] = lt
+}
+
+// namedPath is a declared object's name and path.
+type namedPath struct{ name, path string }
+
+// constraintPaths is the declared foreign keys and checks of t whose names
+// the engine's catalogue reads, sorted by path: SQLite reports no constraint
+// names, and a catalogue that reads no checks no check names.
+func (p *planner) constraintPaths(t ownedTable) []namedPath {
+	tp := tablePath(t.desc)
+	var out []namedPath
+	if p.engine != render.DialectSQLite {
+		for _, fk := range t.desc.ForeignKeys {
+			out = append(out, namedPath{fk.Name, tp + " foreign_key " + quote(fk.Name)})
+		}
+	}
+	if p.reads.checks {
+		for _, c := range t.desc.Checks {
+			out = append(out, namedPath{c.Name, tp + " check " + quote(c.Name)})
+		}
+	}
+	slices.SortFunc(out, func(a, b namedPath) int { return strings.Compare(a.path, b.path) })
+	return out
+}
+
+// oldName is the name the rename hint at path says the object declared as
+// name had, when the database has the object under that name and not under
+// name: the name to rename it from. The database having it under both, or
+// under two of its old names, is refused, naming them: renaming one onto the
+// other is not possible, and either may hold the data.
+func (p *planner) oldName(path, word, name string, has func(string) bool) (string, bool) {
+	var olds []string
+	for _, old := range p.h.renamedFrom[path] {
+		if has(old) {
+			olds = append(olds, old)
+		}
+	}
+	switch {
+	case len(olds) == 0:
+		return "", false
+	case has(name):
+		p.refuse(path, fmt.Sprintf("the database has both %s %q and %q, the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared %s by hand, or remove the hint", word, name, olds[0], word), nil)
+		return "", false
+	case len(olds) > 1:
+		p.refuse(path, fmt.Sprintf("the database has %s %q under %d of the names a rename hint says it had (%s); rename the one that holds the data by hand, or remove the others", word, name, len(olds), quoteEach(olds)), nil)
+		return "", false
+	}
+	return olds[0], true
+}
+
+// renameChange plans the rename of kind k of the object at path from its old
+// name, rendered by build, on table locks, the relation it takes its lock on:
+// a breaking change, or a refusal on an engine that does not make it.
+func (p *planner) renameChange(k ChangeKind, path string, locks sqlb.Table, from, detail string, build func() (ddl.Script, error)) {
+	if changeEngines[k].on(p.engine) != supportRuns {
+		p.notPlanned(k, path, fmt.Sprintf("the database has it as %q", from))
+		return
+	}
+	script, err := build()
+	if err != nil {
+		p.refuse(path, fmt.Sprintf("the %s does not build: %v", k, err), nil)
+		return
+	}
+	p.changes = append(p.changes, change{
+		owner: p.o.c.Owner, kind: RowChange, changeKind: k, path: path, table: locks.Qualified(p.cfg.Dialect),
+		effect: EffectBreaking, generation: int64(p.o.c.Generation), script: script,
+		detail: fmt.Sprintf("%s %s; breaking: a release from before it still uses %q", k, detail, from),
+	})
+}
+
+// derivedKeyName is the name Postgres gives the primary key of table when
+// its definition names none: the table's name, cut to fit the 63 bytes an
+// identifier keeps with "_pkey" after it, at a character boundary, as
+// Postgres cuts it.
+func derivedKeyName(table string) string {
+	const suffix, limit = "_pkey", 63
+	for len(table)+len(suffix) > limit {
+		_, size := utf8.DecodeLastRuneInString(table)
+		table = table[:len(table)-size]
+	}
+	return table + suffix
+}
+
+// sortedNames is names sorted, a copy.
+func sortedNames(names []string) []string {
+	out := slices.Clone(names)
+	slices.Sort(out)
+	return out
+}
+
+// cloneTable is a copy of lt whose slices renaming may write to without
+// changing lt.
+func cloneTable(lt catalog.Table) catalog.Table {
+	lt.Columns = slices.Clone(lt.Columns)
+	lt.PrimaryKey = slices.Clone(lt.PrimaryKey)
+	lt.Indexes = slices.Clone(lt.Indexes)
+	for i := range lt.Indexes {
+		lt.Indexes[i].Columns = slices.Clone(lt.Indexes[i].Columns)
+	}
+	lt.EngineIndexes = slices.Clone(lt.EngineIndexes)
+	lt.InvalidIndexes = slices.Clone(lt.InvalidIndexes)
+	lt.ForeignKeys = slices.Clone(lt.ForeignKeys)
+	for i := range lt.ForeignKeys {
+		lt.ForeignKeys[i].Columns = slices.Clone(lt.ForeignKeys[i].Columns)
+		lt.ForeignKeys[i].RefColumns = slices.Clone(lt.ForeignKeys[i].RefColumns)
+	}
+	lt.Checks = slices.Clone(lt.Checks)
+	lt.NotValid = slices.Clone(lt.NotValid)
+	return lt
+}
+
+// renamed is the names with from replaced by to, in place.
+func renamed(names []string, from, to string) {
+	for i, n := range names {
+		if n == from {
+			names[i] = to
+		}
+	}
+}
+
+// renameColumnIn renames column from to to in lt, a clone, wherever the
+// catalogue names it: the column itself, the primary key, and the columns of
+// its indexes and foreign keys.
+func renameColumnIn(lt *catalog.Table, from, to string) {
+	for i := range lt.Columns {
+		if lt.Columns[i].Name == from {
+			lt.Columns[i].Name = to
+		}
+	}
+	renamed(lt.PrimaryKey, from, to)
+	for i := range lt.Indexes {
+		renamed(lt.Indexes[i].Columns, from, to)
+	}
+	for i := range lt.ForeignKeys {
+		renamed(lt.ForeignKeys[i].Columns, from, to)
+	}
+}
+
+// renameIndexIn renames index from to to in lt, a clone, in whichever list
+// holds it.
+func renameIndexIn(lt *catalog.Table, from, to string) {
+	for i := range lt.Indexes {
+		if lt.Indexes[i].Name == from {
+			lt.Indexes[i].Name = to
+		}
+	}
+	for i := range lt.EngineIndexes {
+		if lt.EngineIndexes[i].Name == from {
+			lt.EngineIndexes[i].Name = to
+		}
+	}
+	for i := range lt.InvalidIndexes {
+		if lt.InvalidIndexes[i].Name == from {
+			lt.InvalidIndexes[i].Name = to
+		}
+	}
+}
+
+// renameConstraintIn renames constraint from to to in lt, a clone: a
+// foreign key or a check, and its NotValid entry.
+func renameConstraintIn(lt *catalog.Table, from, to string) {
+	for i := range lt.ForeignKeys {
+		if lt.ForeignKeys[i].Name == from {
+			lt.ForeignKeys[i].Name = to
+		}
+	}
+	for i := range lt.Checks {
+		if lt.Checks[i].Name == from {
+			lt.Checks[i].Name = to
+		}
+	}
+	renamed(lt.NotValid, from, to)
+}
+
+// references is every table and column rename the hints of a run's owners
+// make, by the names a foreign key's reference reads in the catalogue: a
+// foreign key on one owner's table to a table another owner renames still
+// reads the old name until that owner's renames ran, which in a plan made
+// from one snapshot (PlanDB, Check, Inspect) is never, and would read as a
+// foreign key whose reference changed.
+type references struct {
+	// tables is each renamed table's new name, by its old name as
+	// catalog.Key writes it: bare in the default schema.
+	tables map[string]string
+	// columns is each renamed column's new name by its old one, by its
+	// table's declared name as catalog.Key writes it.
+	columns map[string]map[string]string
+}
+
+// referencesOf is the table and column renames the hints of owners make.
+// Validation resolved every hint, so each names a declared object.
+func referencesOf(owners []owned) references {
+	r := references{tables: map[string]string{}, columns: map[string]map[string]string{}}
+	for _, o := range owners {
+		for _, h := range o.c.Renames {
+			switch h.kind {
+			case kindTable:
+				r.tables[catalog.Key(h.table.Schema, h.from)] = h.to
+			case kindColumn:
+				key := catalog.Key(h.table.Schema, h.table.Name)
+				if r.columns[key] == nil {
+					r.columns[key] = map[string]string{}
+				}
+				r.columns[key][h.from] = h.to
+			}
+		}
+	}
+	return r
+}
+
+// rewrite is lt with every foreign key to a renamed table or column naming
+// the new one. A reference reads "schema.table" whatever the declaration
+// wrote, so a table of defaultSchema is also looked up bare.
+func (r references) rewrite(lt catalog.Table, defaultSchema string) catalog.Table {
+	if len(r.tables) == 0 && len(r.columns) == 0 {
+		return lt
+	}
+	fks := slices.Clone(lt.ForeignKeys)
+	for i, fk := range fks {
+		sch, name, ok := strings.Cut(fk.RefTable, ".")
+		if !ok {
+			continue
+		}
+		keys := []string{fk.RefTable}
+		if sch == defaultSchema {
+			keys = append(keys, name)
+		}
+		for _, k := range keys {
+			if to, ok := r.tables[k]; ok {
+				name = to
+				fks[i].RefTable = sch + "." + to
+				break
+			}
+		}
+		keys = []string{sch + "." + name}
+		if sch == defaultSchema {
+			keys = append(keys, name)
+		}
+		for _, k := range keys {
+			if cols, ok := r.columns[k]; ok {
+				ref := slices.Clone(fk.RefColumns)
+				for j, c := range ref {
+					if to, ok := cols[c]; ok {
+						ref[j] = to
+					}
+				}
+				fks[i].RefColumns = ref
+				break
+			}
+		}
+	}
+	lt.ForeignKeys = fks
+	return lt
+}

@@ -104,7 +104,11 @@ type Extension struct {
 // for a decision: Postgres's reltuples, MySQL's table_rows, and -1 where
 // there is no estimate, on SQLite and for a Postgres table never vacuumed or
 // analysed. Columns are in the table's own order. PrimaryKey is the key's
-// columns in key order, nil for a table without one.
+// columns in key order, nil for a table without one. PrimaryKeyName is the
+// key's own name where it differs from table to table, Postgres's constraint
+// name (widgets_pkey), which a table rename keeps and a migrator renames with
+// the table; it is empty on MySQL, whose key is always PRIMARY, on SQLite,
+// which names none, and for a table without a key.
 //
 // Indexes are every index on plain columns except the primary key's, each
 // with its key orders, NULLS placement where the engine records one
@@ -133,6 +137,7 @@ type Table struct {
 	EstimatedRows  int64
 	Columns        []Column
 	PrimaryKey     []string
+	PrimaryKeyName string
 	Indexes        []schema.Index
 	EngineIndexes  []schema.EngineIndexRef
 	InvalidIndexes []InvalidIndex

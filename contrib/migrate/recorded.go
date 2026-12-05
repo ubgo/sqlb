@@ -40,6 +40,41 @@ func (r recordedState) declares(path string) bool { return r.declared[path] }
 // in the contribution's dialect, so they are compared exactly.
 func (r recordedState) defaultOf(path string) string { return r.defaults[path] }
 
+// renamed is r read through the rename hints of h: every path recorded
+// under a name a table or an object had is the path it has now, a table's
+// objects moving with it, and a column's recorded default with its column.
+// A state written before a rename ran declares the object under its old
+// name; without this, the renamed object would read as declared for the
+// first time, and any change made in the same generation as the rename
+// would be refused as adopting it. Validation refuses an owner that still
+// declares an old name, so no recorded path is moved onto one the owner
+// declares under its own name.
+func (r recordedState) renamed(h hints) recordedState {
+	if len(h.tablesFrom) == 0 && len(h.objectsFrom) == 0 {
+		return r
+	}
+	move := func(path string) string {
+		for _, renames := range []map[string][]string{h.tablesFrom, h.objectsFrom} {
+			for now, olds := range renames {
+				for _, old := range olds {
+					if path == old || strings.HasPrefix(path, old+" ") {
+						path = now + path[len(old):]
+					}
+				}
+			}
+		}
+		return path
+	}
+	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults))}
+	for p := range r.declared {
+		out.declared[move(p)] = true
+	}
+	for p, d := range r.defaults {
+		out.defaults[move(p)] = d
+	}
+	return out
+}
+
 // errBadState reports a state row whose text is not a canonical encoding this
 // release can read: written by a later format, or damaged.
 var errBadState = errors.New("migrate: the recorded state is not a version 1 canonical encoding")
