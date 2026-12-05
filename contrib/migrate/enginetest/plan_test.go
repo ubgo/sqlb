@@ -39,12 +39,12 @@ func planWidgets(extra ...ddl.ColumnSpec) migrate.Contribution {
 // take the server's word that the two are the same and report nothing. Of
 // the defaults, a literal and now() are stored once and random() is computed
 // for every row, so only the random() column is flagged as a rewrite.
-// Afterwards the table still has its two columns, the probe table is gone
-// and the connection is out of any transaction.
+// Afterwards the table still has its two columns, no ledger was created, the
+// probe table is gone and the connection is out of any transaction.
 func TestPlan_PostgresAsksTheEngine(t *testing.T) {
 	db := openEnv(t, "pgx", "SQLB_PG_DSN")
 	ctx := context.Background()
-	drop := func() { _, _ = db.Exec("DROP TABLE IF EXISTS pl_widgets") }
+	drop := func() { _, _ = db.Exec("DROP TABLE IF EXISTS pl_widgets, pl_ledger") }
 	drop()
 	t.Cleanup(drop)
 	first := planWidgets()
@@ -67,32 +67,38 @@ func TestPlan_PostgresAsksTheEngine(t *testing.T) {
 		ddl.Column(sqlb.Col[time.Time](tbl, "made_at")).DefaultExpr(pg.Now()),
 		ddl.Column(sqlb.Col[float64](tbl, "weight")).DefaultExpr(pg.Random()),
 	)
-	conn := pinned(t, db)
-	changes, findings, err := migrate.PlanTest(ctx, conn, migrate.Config{Dialect: pg.Dialect{}}, next, nil)
+	// One connection, so the reads afterwards run on the one PlanDB used.
+	db.SetMaxOpenConns(1)
+	cfg := migrate.Config{Dialect: pg.Dialect{}, Ledger: migrate.LedgerConfig{Table: "pl_ledger"}}
+	st, err := migrate.Inspect(ctx, db, cfg, next)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(findings) != 0 {
-		t.Errorf("findings, want none (the reprinted predicate is the same):\n%s", strings.Join(findings, "\n"))
+	if len(st[0].Findings) != 0 {
+		t.Errorf("findings, want none (the reprinted predicate is the same): %v", st[0].Findings)
+	}
+	changes, err := migrate.PlanDB(ctx, db, cfg, next)
+	if err != nil {
+		t.Fatal(err)
 	}
 	want := map[string]bool{`"sku"`: false, `"made_at"`: false, `"weight"`: true}
 	if len(changes) != len(want) {
-		t.Fatalf("%d changes, want %d:\n%s", len(changes), len(want), strings.Join(changes, "\n"))
+		t.Fatalf("%d changes, want %d:\n%s", len(changes), len(want), changes.Text())
 	}
 	for _, c := range changes {
-		head, _, _ := strings.Cut(c, "\n")
 		for col, rewrites := range want {
-			if !strings.Contains(head, "column "+col) {
+			if !strings.HasSuffix(c.Object, "column "+col) {
 				continue
 			}
-			if got := strings.Contains(head, "rewrites the table"); got != rewrites {
-				t.Errorf("%s: flagged as a rewrite %v, want %v", head, got, rewrites)
+			if c.Rewrites != rewrites || strings.Contains(c.Detail, "rewrites the table") != rewrites {
+				t.Errorf("%s: %s, flagged as a rewrite %v, want %v", c.Object, c.Detail, c.Rewrites, rewrites)
 			}
 		}
-		if !strings.HasPrefix(head, "add column ") {
-			t.Errorf("not an add column: %s", head)
+		if c.Kind != migrate.ChangeAddColumn {
+			t.Errorf("not an add column: %s %s", c.Object, c.Detail)
 		}
 	}
+	conn := pinned(t, db)
 
 	var columns int
 	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'pl_widgets'").Scan(&columns); err != nil {
@@ -100,6 +106,10 @@ func TestPlan_PostgresAsksTheEngine(t *testing.T) {
 	}
 	if columns != 2 {
 		t.Errorf("pl_widgets has %d columns after planning, want 2", columns)
+	}
+	var ledger *string
+	if err := conn.QueryRowContext(ctx, "SELECT to_regclass('pl_ledger')::text").Scan(&ledger); err != nil || ledger != nil {
+		t.Errorf("planning created the ledger %v (%v)", ledger, err)
 	}
 	var probe *string
 	if err := conn.QueryRowContext(ctx, "SELECT to_regclass('pg_temp.sqlb_migrate_probe')::text").Scan(&probe); err != nil {

@@ -2,13 +2,11 @@ package migrate
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
-	"github.com/ubgo/sqlb/render"
 )
 
 // A change is one step the migrator takes to bring an owner's tables to their
@@ -25,9 +23,9 @@ type change struct {
 	// owner is the contribution the change belongs to, and the owner of its
 	// ledger row.
 	owner string
-	// kind is the kind of row the change records: RowChange for a change to
-	// the database, RowState for an owner's state written after its last
-	// change. Every change sets it.
+	// kind is the kind of row the change records: RowChange for a change the
+	// planner made, RowMigration for a hand-written migration, RowState for
+	// an owner's state written after its last change. Every change sets it.
 	kind RowKind
 	// changeKind is what a RowChange does to the database, the planner's
 	// kind; zero for a row the planner did not plan, a state row.
@@ -61,6 +59,10 @@ type change struct {
 	// definitions, written to the row's state column and checksummed for
 	// its checksum; empty for every other kind.
 	state string
+	// migration is a RowMigration change's name, the hand-written
+	// migration's, which names its row as Ledger.Apply names it; empty for
+	// every other kind.
+	migration string
 }
 
 // rowDetail is the change in one line for the ledger's detail column, which
@@ -93,38 +95,6 @@ const (
 	// owner is planned again.
 	replan
 )
-
-// Config is the database a run is for, how it reaches it and how long a
-// change may wait for a table's lock. Its zero value is the default apart
-// from Dialect, which a run needs: no direct connection and a lock_timeout of
-// DefaultLockTimeout.
-//
-// It holds the fields validation and the change runner read; the planner and
-// the run that call them complete it.
-type Config struct {
-	// Dialect is the database's dialect, Postgres, SQLite or MySQL.
-	// Validation refuses a table written for another, because its defaults
-	// and predicates are text in its own dialect and would be compared and
-	// recorded under the wrong engine, and refuses a run with any other
-	// engine, which has no ledger.
-	Dialect render.Dialect
-	// Direct is a pool that reaches Postgres without a transaction pooler.
-	// A Postgres change with a statement that cannot run in a transaction,
-	// CREATE INDEX CONCURRENTLY, runs on one of its connections under the
-	// session form of the migration lock, which a transaction pooler could
-	// leave held on a server connection nobody owns. Without it such a change
-	// is refused with ErrPoolerNeedsDirect, unless the ledger's lock is a
-	// plain Locker held on the run's own connection (LockSession), which the
-	// caller already declared direct. An application that connects to
-	// Postgres directly passes its own pool. Other engines do not read it.
-	Direct *sql.DB
-	// LockTimeout bounds how long each Postgres change waits for a lock on a
-	// table it changes, set as lock_timeout after the migration lock is taken
-	// and only for that change; zero or negative is DefaultLockTimeout. A
-	// change that waits longer fails fast with ErrLockTimeout, rather than
-	// queueing every other query on the table behind its own wait.
-	LockTimeout time.Duration
-}
 
 // DefaultLockTimeout is a change's lock_timeout when Config.LockTimeout is
 // zero: long enough for a lock held by an ordinary short transaction, short

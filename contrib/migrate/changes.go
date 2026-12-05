@@ -1,0 +1,157 @@
+package migrate
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/ubgo/sqlb/ddl"
+)
+
+// What a run returns: the changes it applied or would apply, what it left in
+// place, and, per owner, how the database stands against this release.
+
+// Change is one change a run applies to bring an owner's tables to their
+// definitions, or one hand-written migration it runs: what Auto applied and
+// PlanDB would apply, in the order they run.
+type Change struct {
+	// Owner is the contribution the change belongs to.
+	Owner string
+	// Kind is what the change does to the database; zero for a hand-written
+	// migration, whose Object is migration "<name>".
+	Kind ChangeKind
+	// Object is the path of the object the change is about, in the
+	// canonical encoding's form: table "widgets" column "note".
+	Object string
+	// Effect is what the change does to code that does not know it; empty
+	// for a hand-written migration, whose effect the run cannot know.
+	Effect Effect
+	// Generation is the owner's generation the change is applied under.
+	Generation int
+	// Detail says what the change does in one line, starting with its kind:
+	// "add column, nullable"; empty for a hand-written migration.
+	Detail string
+	// Rewrites is true when the engine rewrites the whole table to make the
+	// change, holding its strongest lock throughout; Detail says why.
+	Rewrites bool
+	// Script is the change's statements, with the flags the runner honours.
+	Script ddl.Script
+}
+
+// export is the change as a caller sees it.
+func (c change) export() Change {
+	return Change{
+		Owner: c.owner, Kind: c.changeKind, Object: c.path, Effect: c.effect, Generation: int(c.generation),
+		Detail: c.detail, Rewrites: c.rewrites, Script: slices.Clone(c.script),
+	}
+}
+
+// Changes is a run's changes in the order they run, owner by owner in
+// foreign-key order and each owner's hand-written migrations first: what
+// PlanDB returns and Result.Applied holds.
+type Changes []Change
+
+// SQL is every statement of every change, in order: the plan as SQL for the
+// database's dialect, for a person to read or a DBA to run. A statement's
+// flags and SkipIf guard are not in the text; each Change's Script holds
+// them.
+func (cs Changes) SQL() []string {
+	var out []string
+	for _, c := range cs {
+		for _, st := range c.Script {
+			out = append(out, st.SQL)
+		}
+	}
+	return out
+}
+
+// Text is the changes as a person reads them: each owner with its
+// generation, then each change's object and detail with its statements
+// indented beneath it, or "nothing to apply" for none.
+//
+//	acme/widgets generation 2
+//	  table "widgets" column "color": add column, nullable
+//	    ALTER TABLE "widgets" ADD COLUMN "color" text NULL
+func (cs Changes) Text() string {
+	if len(cs) == 0 {
+		return "nothing to apply\n"
+	}
+	var b strings.Builder
+	for i, c := range cs {
+		if i == 0 || c.Owner != cs[i-1].Owner {
+			fmt.Fprintf(&b, "%s generation %d\n", c.Owner, c.Generation)
+		}
+		b.WriteString("  ")
+		b.WriteString(c.Object)
+		if c.Detail != "" {
+			b.WriteString(": ")
+			b.WriteString(c.Detail)
+		}
+		b.WriteString("\n")
+		for _, st := range c.Script {
+			b.WriteString("    ")
+			b.WriteString(strings.ReplaceAll(st.SQL, "\n", "\n    "))
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+// Result is what Auto did: the changes it applied, what it left in place and
+// reported, and the owners for which this release is older than the
+// database. Auto returns it with its error too, holding what was applied
+// before the run stopped.
+type Result struct {
+	// Applied is every change applied, in order; empty under DryRun.
+	Applied Changes
+	// Findings is everything the run left in place and reported: objects no
+	// definition declares, retired objects, hand-written migrations whose
+	// script changed after they ran, and what differs at an owner this
+	// release is older for. A refusal is here too when the run stopped on
+	// it.
+	Findings []Finding
+	// Older is every owner for which this release is older than the
+	// database, which the run changed nothing for and started beside under
+	// Config.Newer.
+	Older []OwnerBehind
+}
+
+// OwnerStatus is how one owner stands, as Inspect reads it without changing
+// anything: the generations, the ledger's rows, what Auto would apply, and
+// whether Auto would start. It is what a version gate decides on, one owner
+// at a time, from one read of the ledger.
+type OwnerStatus struct {
+	// Owner is the contribution's owner.
+	Owner string
+	// Generation is this release's generation of the owner.
+	Generation int
+	// Recorded is the highest generation the ledger records for the owner,
+	// zero when no row records one.
+	Recorded int64
+	// Newer is true when the database is newer than this release for the
+	// owner: a higher generation recorded, or a hand-written migration this
+	// release does not list. Auto changes nothing for such an owner.
+	Newer bool
+	// Breaking is every breaking change recorded under a generation above
+	// Generation, oldest first.
+	Breaking []AppliedMigration
+	// Unknown is every hand-written migration the ledger records for the
+	// owner that the contribution does not list, oldest first.
+	Unknown []AppliedMigration
+	// Applied is every ledger row of the owner, oldest first.
+	Applied []AppliedMigration
+	// Changed names every hand-written migration recorded with another
+	// checksum than its script has now; Auto reports it and leaves it as it
+	// ran.
+	Changed []string
+	// Pending is what Auto would apply for the owner, its hand-written
+	// migrations first; empty when Newer. When Refusal is set Auto applies
+	// none of it.
+	Pending Changes
+	// Findings is what the plan found besides its changes, refusals
+	// included.
+	Findings []Finding
+	// Refusal is the error Auto would stop with at this owner: ErrRefused,
+	// ErrNewerDatabase or ErrUnknownMigration; nil when Auto would run.
+	Refusal error
+}

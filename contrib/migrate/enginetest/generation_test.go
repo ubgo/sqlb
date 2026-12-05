@@ -2,128 +2,100 @@ package enginetest
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/contrib/migrate"
-	"github.com/ubgo/sqlb/ddl"
-	"github.com/ubgo/sqlb/render"
 )
 
-// Generations on real databases: the state row an owner reaches is written
-// after its last change, at the next seq, with its generation, its encoding
-// and the encoding's d1 checksum; and the rows each engine reads back, hand
-// written as a newer release would leave them, are judged as the rule says.
+// Generations on real databases, two releases on one database as a rolling
+// deploy or a rollback has them: the newer release adds a column, and the
+// older one starts beside it without moving the schema back.
 
-// gnWidgets is the owner's table as its definition declares it at
-// generation 2: widgets with the note column the setup's change adds.
-func gnWidgets(d render.Dialect, gen int) migrate.Contribution {
-	t := sqlb.Table{Name: "gn_widgets"}
-	create := ddl.NewCreateTable(d, t).Column(ddl.Column(sqlb.Col[*int64](t, "id")), ddl.Column(sqlb.Col[*string](t, "note")))
-	return migrate.Contribution{Owner: "acme/widgets", Generation: gen, Tables: []migrate.Table{create}}
-}
-
-// TestGenerations_StateRowIsWrittenLastAndJudged applies an owner's change
-// and then its state, reads the state row back with SQL of its own, then
-// records what a newer release would, an additive change and then a
-// breaking one, and judges the owner at each generation under each policy
-// from the rows the engine returns.
-func TestGenerations_StateRowIsWrittenLastAndJudged(t *testing.T) {
-	eachRunnerEngine(t, func(t *testing.T, d render.Dialect, db *sql.DB) {
+// TestAuto_AnOlderReleaseChangesNothing runs generation 2 of widgets, which
+// adds color, and reads its state row back with SQL of its own. Then
+// generation 1, the release before, starts: it changes nothing, writes no
+// row, is reported as older with the column it does not declare, and under
+// NewerRefuse it refuses. A newer release's breaking change, written by hand
+// as its row would be, then makes the older release refuse by default,
+// naming the change, and start under NewerAllow with the change reported.
+func TestAuto_AnOlderReleaseChangesNothing(t *testing.T) {
+	eachAutoEngine(t, "gn", func(t *testing.T, e autoEngine, db *sql.DB) {
 		ctx := context.Background()
-		s := newRunnerSetup(t, d, db, "gn", nil)
-		conn, err := db.Conn(ctx)
+		cfg := autoConfig(e, "gn")
+		if _, err := migrate.Auto(ctx, db, cfg, widgetsAt(e, "gn", 1)); err != nil {
+			t.Fatal(err)
+		}
+		newer := widgetsAt(e, "gn", 2, colorColumn("gn"))
+		if res, err := migrate.Auto(ctx, db, cfg, newer); err != nil || len(res.Applied) != 1 {
+			t.Fatalf("generation 2: applied\n%s%v", res.Applied.Text(), err)
+		}
+		name, gen, sum, state := stateRow(t, e, db, "gn", "acme/widgets")
+		want, err := newer.StateChecksum(e.d)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = conn.Close() }()
-		c := gnWidgets(d, 2)
+		if name != "state/4" || gen != 2 || sum != want || !strings.HasPrefix(state, fmt.Sprintf("sqlb-def 1\nengine %q\n", e.name)) || !strings.Contains(state, `column "color"`) {
+			t.Fatalf("the state row is %s generation %d checksum %s, want state/4 generation 2 %s holding color:\n%s", name, gen, sum, want, state)
+		}
+		rows := ledgerRows(t, e, db, "gn")
 
-		// The owner's change, then its state after it.
-		if ok, err := s.ledger.ApplyTestChange(ctx, conn, migrate.Config{}, s.addColumn("note", 0, 1)); !ok || err != nil {
-			t.Fatalf("the change: applied %v, %v", ok, err)
+		older := widgetsAt(e, "gn", 1)
+		res, err := migrate.Auto(ctx, db, cfg, older)
+		if err != nil || len(res.Applied) != 0 {
+			t.Fatalf("generation 1 after generation 2: applied\n%s%v", res.Applied.Text(), err)
 		}
-		if ok, err := s.ledger.ApplyTestState(ctx, conn, migrate.Config{}, c, 0, 1); ok || err != nil {
-			t.Fatalf("a state planned before the change: applied %v, %v; want a replan", ok, err)
+		if len(res.Older) != 1 || res.Older[0].Owner != "acme/widgets" || res.Older[0].Generation != 1 || res.Older[0].Recorded != 2 || len(res.Older[0].Breaking) != 0 {
+			t.Fatalf("older: %+v", res.Older)
 		}
-		if ok, err := s.ledger.ApplyTestState(ctx, conn, migrate.Config{}, c, 1, 2); !ok || err != nil {
-			t.Fatalf("the state: applied %v, %v", ok, err)
+		if len(res.Findings) != 1 || res.Findings[0].Object != `table "gn_widgets" column "color"` || res.Findings[0].Refused ||
+			!strings.Contains(res.Findings[0].Message, "this release has generation 1 and the database 2") {
+			t.Fatalf("findings: %v", res.Findings)
 		}
-		if seq, count := s.at(t); seq != 2 || count != 3 {
-			t.Fatalf("the ledger stands at (%d, %d), want (2, 3)", seq, count)
+		if got := ledgerRows(t, e, db, "gn"); !slices.Equal(got, rows) {
+			t.Fatalf("the older release wrote rows:\n  %s", strings.Join(got, "\n  "))
 		}
-
-		var name, kind, sum, state, detail string
-		var seq, gen int64
-		var effect sql.NullString
-		q := "SELECT name, seq, kind, generation, checksum, state, effect, detail FROM " + s.ledgerTable() + " WHERE kind = 'state'"
-		if err := db.QueryRow(q).Scan(&name, &seq, &kind, &gen, &sum, &state, &effect, &detail); err != nil {
-			t.Fatal(err)
+		if columnShape(t, e, db, "gn_widgets", "color") != "nullable none" {
+			t.Fatal("the older release changed the column")
 		}
-		want, err := c.StateChecksum(d)
-		if err != nil {
-			t.Fatal(err)
+		if err := migrate.Check(ctx, db, cfg, older); err != nil {
+			t.Errorf("Check of the older release: %v", err)
 		}
-		digest := sha256.Sum256([]byte(state))
-		if name != "state/2" || seq != 2 || gen != 2 || sum != want || sum != "d1:"+hex.EncodeToString(digest[:]) || effect.Valid || detail != "state: 1 tables" {
-			t.Fatalf("the state row is %s %d %s gen %d %s effect %v detail %q; want state/2 2 state gen 2 %s, no effect", name, seq, kind, gen, sum, effect, detail, want)
-		}
-		head := fmt.Sprintf("sqlb-def 1\nengine %q\ntable \"gn_widgets\" column \"id\"", render.DialectName(d))
-		if !strings.HasPrefix(state, head) || !strings.Contains(state, `column "note"`) {
-			t.Fatalf("the state column holds\n%s\nwant the encoding of gn_widgets on %s", state, render.DialectName(d))
+		refuse := cfg
+		refuse.Newer = migrate.NewerRefuse
+		if _, err := migrate.Auto(ctx, db, refuse, older); !errors.Is(err, migrate.ErrNewerDatabase) {
+			t.Fatalf("generation 1 under NewerRefuse: %v", err)
 		}
 
-		judge := func(gen int, p migrate.NewerPolicy) (migrate.OwnerBehind, bool, error) {
-			t.Helper()
-			return s.ledger.JudgeTestOwner(ctx, conn, gnWidgets(d, gen), p)
-		}
-		for _, g := range []int{2, 3} {
-			if b, older, err := judge(g, migrate.NewerRefuse); older || err != nil || b.Owner != "" {
-				t.Fatalf("generation %d against 2: older %v, %+v, %v", g, older, b, err)
-			}
-		}
-		// Only additive rows after generation 1: the default starts behind,
-		// NewerRefuse does not.
-		if b, older, err := judge(1, migrate.NewerRefuseBreaking); !older || err != nil || b.Recorded != 2 || len(b.Breaking) != 0 {
-			t.Fatalf("generation 1 after an additive change: older %v, %+v, %v", older, b, err)
-		}
-		if _, older, err := judge(1, migrate.NewerRefuse); !older || !errors.Is(err, migrate.ErrNewerDatabase) {
-			t.Fatalf("generation 1 under NewerRefuse: older %v, %v", older, err)
-		}
-
-		// A newer release renames a column at generation 3 and stops before
-		// its state row: its change's row alone records the generation.
+		// A newer release renamed a column at generation 3 and stopped
+		// before its state row: its change's row alone records it.
 		rename := `table "gn_widgets" column "note": rename to title`
-		cols := []string{"owner", "name", "checksum", "applied_at", "seq", "kind", "generation", "effect", "detail"}
-		quoted := make([]string, len(cols))
-		for i, col := range cols {
-			quoted[i] = d.QuoteIdent(col)
-		}
-		insert := fmt.Sprintf("INSERT INTO %s (%s) VALUES ('acme/widgets', 'change/3', 'x', '2026-12-04T00:00:00Z', 3, 'change', 3, 'breaking', '%s')",
-			s.ledgerTable(), strings.Join(quoted, ", "), strings.ReplaceAll(rename, "'", "''"))
+		q := func(c string) string { return e.d.QuoteIdent(c) }
+		insert := fmt.Sprintf("INSERT INTO %s (%s, %s, %s, %s, %s, %s, %s, %s, %s) VALUES ('acme/widgets', 'change/5', 'x', '2026-12-05T09:00:00Z', 5, 'change', 3, 'breaking', '%s')",
+			q("gn_ledger"), q("owner"), q("name"), q("checksum"), q("applied_at"), q("seq"), q("kind"), q("generation"), q("effect"), q("detail"), rename)
 		if _, err := db.Exec(insert); err != nil {
 			t.Fatal(err)
 		}
-		applied, err := s.ledger.AppliedDB(ctx, db)
-		if err != nil || len(applied) != 4 || applied[3].Detail != rename || applied[1].Detail != `table "gn_widgets" column "note": add column` || applied[0].Detail != "" {
-			t.Fatalf("the ledger's own reader: %+v, %v", applied, err)
+		_, err = migrate.Auto(ctx, db, cfg, newer)
+		if !errors.Is(err, migrate.ErrNewerDatabase) || !strings.Contains(err.Error(), "change/5 "+rename+" (breaking)") || !strings.Contains(err.Error(), "the database has generation 3") {
+			t.Fatalf("generation 2 after a breaking change: %v", err)
 		}
-		if _, older, err := judge(3, migrate.NewerRefuseBreaking); older || err != nil {
-			t.Fatalf("generation 3, the database's: older %v, %v", older, err)
+		st, err := migrate.Inspect(ctx, db, cfg, newer)
+		if err != nil || !st[0].Newer || st[0].Recorded != 3 || len(st[0].Breaking) != 1 || !errors.Is(st[0].Refusal, migrate.ErrNewerDatabase) {
+			t.Fatalf("Inspect after a breaking change: %+v, %v", st, err)
 		}
-		_, older, err := judge(2, migrate.NewerRefuseBreaking)
-		if !older || !errors.Is(err, migrate.ErrNewerDatabase) || !strings.Contains(err.Error(), "change/3 "+rename+" (breaking)") || !strings.Contains(err.Error(), "the database has generation 3") {
-			t.Fatalf("generation 2 after a breaking change: older %v, %v", older, err)
+		allow := cfg
+		allow.Newer = migrate.NewerAllow
+		res, err = migrate.Auto(ctx, db, allow, newer)
+		if err != nil || len(res.Applied) != 0 || len(res.Older) != 1 || len(res.Older[0].Breaking) != 1 || res.Older[0].Breaking[0].Detail != rename {
+			t.Fatalf("generation 2 under NewerAllow: %+v, %v", res, err)
 		}
-		b, older, err := judge(2, migrate.NewerAllow)
-		if !older || err != nil || b.Generation != 2 || b.Recorded != 3 || len(b.Breaking) != 1 || b.Breaking[0].Detail != rename || b.Breaking[0].Seq != 3 {
-			t.Fatalf("generation 2 under NewerAllow: older %v, %+v, %v", older, b, err)
+		if got := ledgerRows(t, e, db, "gn"); len(got) != len(rows)+1 {
+			t.Fatalf("an older release under NewerAllow wrote rows:\n  %s", strings.Join(got, "\n  "))
 		}
 	})
 }

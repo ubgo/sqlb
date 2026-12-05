@@ -9,55 +9,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/contrib/migrate"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/render"
 )
 
-// The change runner's Postgres-only behaviour: a concurrent index build with
-// a second runner waiting, lock_timeout set for each change only, and a
-// change that times out naming the session that held its table.
-
-// runResult is a runner's report, sent back from the goroutine it ran on.
-type runResult struct {
-	ok  bool
-	err error
-}
-
-// startRunner runs c on conn in a goroutine and returns where its result
-// will arrive.
-func startRunner(s runnerSetup, conn *sql.Conn, cfg migrate.Config, c migrate.TestChange) chan runResult {
-	done := make(chan runResult, 1)
-	go func() {
-		ok, err := s.ledger.ApplyTestChange(context.Background(), conn, cfg, c)
-		done <- runResult{ok, err}
-	}()
-	return done
-}
-
-// notYet fails the test if the runner whose result arrives on done has
-// already returned.
-func notYet(t *testing.T, what string, done chan runResult) func() {
-	return func() {
-		select {
-		case r := <-done:
-			t.Fatalf("%s returned too early: %v, %v", what, r.ok, r.err)
-		default:
-		}
-	}
-}
-
-// collect waits for a runner's result.
-func collect(t *testing.T, what string, done chan runResult) runResult {
-	t.Helper()
-	select {
-	case r := <-done:
-		return r
-	case <-time.After(30 * time.Second):
-		t.Fatalf("%s did not finish", what)
-		return runResult{}
-	}
-}
+// Auto's Postgres-only behaviour, through the change runner: a concurrent
+// index build with a second run waiting, lock_timeout set for each change
+// only, and a change that times out naming the session that held its table.
+// A CREATE INDEX CONCURRENTLY reaches the runner here as a hand-written
+// migration, which runs alone like every change that cannot run in a
+// transaction.
 
 // pinned is a connection of db, closed when the test ends.
 func pinned(t *testing.T, db *sql.DB) *sql.Conn {
@@ -70,78 +32,84 @@ func pinned(t *testing.T, db *sql.DB) *sql.Conn {
 	return conn
 }
 
-// TestChangeRunner_PostgresConcurrentIndexWithASecondRunnerWaiting runs a
-// CREATE INDEX CONCURRENTLY change while a second runner waits for the lock,
-// under both lock kinds. The build waits, near its end, for every
-// transaction whose snapshot is older than its own; a waiter that held one
-// while it waited would deadlock with it (40P01) and leave the index invalid.
-// The order is held, not raced: a row lock stops the build in its first
-// phase, the second runner is started and seen trying for the lock, and only
-// then is the build let through. The second runner then finds the ledger
-// moved and applies nothing.
-func TestChangeRunner_PostgresConcurrentIndexWithASecondRunnerWaiting(t *testing.T) {
+// startAuto runs Auto in a goroutine and returns where its result arrives.
+func startAuto(db *sql.DB, cfg migrate.Config, cs ...migrate.Contribution) chan autoResult {
+	done := make(chan autoResult, 1)
+	go func() {
+		res, err := migrate.Auto(context.Background(), db, cfg, cs...)
+		done <- autoResult{res, err}
+	}()
+	return done
+}
+
+// concurrentIndex is a hand-written migration of acme/widgets building an
+// index on prefix's widgets concurrently.
+func concurrentIndex(prefix string) migrate.Migration {
+	return migrate.Migration{Name: "0001_by_id", Script: ddl.Script{{SQL: "CREATE INDEX CONCURRENTLY " + prefix + "_widgets_id ON " + prefix + "_widgets (id)"}}}
+}
+
+// TestAuto_PostgresConcurrentIndexWithASecondRunWaiting runs a CREATE INDEX
+// CONCURRENTLY while a second run waits for the lock, under both lock kinds.
+// The build waits, near its end, for every transaction whose snapshot is
+// older than its own; a waiter that held one while it waited would deadlock
+// with it (40P01) and leave the index invalid. The order is held, not raced:
+// a row lock stops the build in its first phase, the second run is started
+// and seen trying for the lock, and only then is the build let through. The
+// second run then finds the migration recorded and applies nothing.
+func TestAuto_PostgresConcurrentIndexWithASecondRunWaiting(t *testing.T) {
+	e := autoEngines()[render.DialectPostgres]
 	for _, kind := range []migrate.LockKind{migrate.LockTransaction, migrate.LockSession} {
 		t.Run(kind.String(), func(t *testing.T) {
-			ctx := context.Background()
-			d := sqlb.PostgresDialect{}
-			db := openEnv(t, "pgx", "SQLB_PG_DSN")
-			prefix := "rc_" + kind.String()
-			lock, err := migrate.NewLock(d, migrate.LockConfig{Kind: kind, Name: prefix + "_lock"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			s := newRunnerSetup(t, d, db, prefix, lock)
-			if _, err := db.Exec("INSERT INTO " + s.widgets() + " SELECT g FROM generate_series(1, 1000) g"); err != nil {
-				t.Fatal(err)
-			}
-			index := prefix + "_widgets_id"
-			build := migrate.TestChange{
-				Owner: "acme/widgets", Path: fmt.Sprintf("table %q index %q", prefix+"_widgets", index), Table: s.widgets(),
-				Detail: "create index concurrently", Effect: migrate.EffectAdditive, Generation: 2,
-				Script:     ddl.Script{{SQL: "CREATE INDEX CONCURRENTLY " + index + " ON " + s.widgets() + " (id)"}},
-				PlannedSeq: 0, PlannedCount: 1,
-			}
+			prefix := "ac" + kind.String()[:1]
+			db := freshAutoDB(t, e, prefix)
+			cfg := autoConfig(e, prefix)
+			cfg.Ledger.Lock.Kind = kind
 			// The transaction lock's session form needs a direct connection;
 			// the session lock is held on the run's own, which its caller
 			// chose because that connection is direct.
-			var cfg migrate.Config
 			if kind == migrate.LockTransaction {
 				cfg.Direct = db
 			}
+			if _, err := migrate.Auto(context.Background(), db, cfg, widgetsAt(e, prefix, 1)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO " + prefix + "_widgets SELECT g, 'w' || g FROM generate_series(1, 1000) g"); err != nil {
+				t.Fatal(err)
+			}
+			c := widgetsAt(e, prefix, 1)
+			c.Migrations = []migrate.Migration{concurrentIndex(prefix)}
 
-			hold, err := db.BeginTx(ctx, nil)
+			hold, err := db.BeginTx(context.Background(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = hold.Rollback() }()
-			if _, err := hold.Exec("INSERT INTO " + s.widgets() + " VALUES (0)"); err != nil {
+			if _, err := hold.Exec("INSERT INTO " + prefix + "_widgets VALUES (0, 'held')"); err != nil {
 				t.Fatal(err)
 			}
+			doneA := startAuto(db, cfg, c)
+			waitForActivity(t, db, "the build", "wait_event_type = 'Lock' AND query ILIKE 'CREATE INDEX CONCURRENTLY%'", notYetAuto(t, doneA))
 
-			doneA := startRunner(s, pinned(t, db), cfg, build)
-			waitForActivity(t, db, "the build", "wait_event_type = 'Lock' AND query ILIKE 'CREATE INDEX CONCURRENTLY%'", notYet(t, "the build", doneA))
-
-			b := pinned(t, db)
-			pidB := sessionID(t, d, b)
-			doneB := startRunner(s, b, migrate.Config{}, s.addColumn("note", 0, 1))
-			seenWaiting(t, d, db, pidB, notYet(t, "the second runner", doneB))
+			since := serverClock(t, e, db)
+			doneB := startAuto(db, cfg, c)
+			seenTrying(t, e, db, since, notYetAuto(t, doneB))
 
 			if err := hold.Commit(); err != nil {
 				t.Fatal(err)
 			}
-			a, second := collect(t, "the build", doneA), collect(t, "the second runner", doneB)
-			if !a.ok || a.err != nil {
-				t.Errorf("the build: applied %v, %v", a.ok, a.err)
+			a, b := collectAuto(t, doneA), collectAuto(t, doneB)
+			if a.err != nil || len(a.res.Applied) != 1 || a.res.Applied[0].Object != `migration "0001_by_id"` {
+				t.Errorf("the build: applied\n%s%v", a.res.Applied.Text(), a.err)
 			}
-			if second.ok || second.err != nil {
-				t.Errorf("the second runner: applied %v, %v; want a replan, no error", second.ok, second.err)
+			if b.err != nil || len(b.res.Applied) != 0 {
+				t.Errorf("the second run: applied\n%s%v; want nothing, no error", b.res.Applied.Text(), b.err)
 			}
 			var valid bool
-			if err := db.QueryRow("SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass", index).Scan(&valid); err != nil || !valid {
+			if err := db.QueryRow("SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass", prefix+"_widgets_id").Scan(&valid); err != nil || !valid {
 				t.Errorf("the index is valid = %v (%v)", valid, err)
 			}
-			if seq, count := s.at(t); seq != 1 || count != 2 {
-				t.Errorf("the ledger stands at (%d, %d), want (1, 2)", seq, count)
+			if got := ledgerRows(t, e, db, prefix); len(got) != 3 || !strings.HasPrefix(got[2], "acme/widgets 0001_by_id migration 1") {
+				t.Errorf("the ledger holds\n  %s\nwant the migration recorded once after the table and its state", strings.Join(got, "\n  "))
 			}
 			var held int
 			if err := db.QueryRow("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'").Scan(&held); err != nil || held != 0 {
@@ -152,7 +120,7 @@ func TestChangeRunner_PostgresConcurrentIndexWithASecondRunnerWaiting(t *testing
 }
 
 // waitForActivity returns once some backend in pg_stat_activity matches
-// cond; early fails the test when what returned first.
+// cond; early fails the test when what it waits for returned first.
 func waitForActivity(t *testing.T, db *sql.DB, what, cond string, early func()) {
 	t.Helper()
 	giveUp := time.Now().Add(15 * time.Second)
@@ -172,19 +140,26 @@ func waitForActivity(t *testing.T, db *sql.DB, what, cond string, early func()) 
 	}
 }
 
-// TestChangeRunner_PostgresLockTimeoutNamesTheBlocker holds widgets in
-// ACCESS EXCLUSIVE mode from a session of the test's own and runs a change on
-// it, in a transaction and alone: each gives up after its lock_timeout, not
-// the default five seconds, with ErrLockTimeout naming the holding session,
-// and writes no row.
-func TestChangeRunner_PostgresLockTimeoutNamesTheBlocker(t *testing.T) {
+// TestAuto_PostgresLockTimeoutNamesTheBlocker holds widgets in ACCESS
+// EXCLUSIVE mode from a session of the test's own and runs a change on it,
+// in a transaction (a column added) and alone (an index built concurrently):
+// each gives up after its lock_timeout, not the default five seconds, with
+// ErrLockTimeout naming the holding session, and writes no row.
+func TestAuto_PostgresLockTimeoutNamesTheBlocker(t *testing.T) {
+	e := autoEngines()[render.DialectPostgres]
+	db := freshAutoDB(t, e, "at")
 	ctx := context.Background()
-	d := sqlb.PostgresDialect{}
-	db := openEnv(t, "pgx", "SQLB_PG_DSN")
-	s := newRunnerSetup(t, d, db, "rt", nil)
+	cfg := autoConfig(e, "at")
+	if _, err := migrate.Auto(ctx, db, cfg, widgetsAt(e, "at", 1)); err != nil {
+		t.Fatal(err)
+	}
+	rows := ledgerRows(t, e, db, "at")
 
 	blocker := pinned(t, db)
-	pid := sessionID(t, d, blocker)
+	var pid int64
+	if err := blocker.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := blocker.ExecContext(ctx, "SET application_name = 'widgets-admin'"); err != nil {
 		t.Fatal(err)
 	}
@@ -193,108 +168,113 @@ func TestChangeRunner_PostgresLockTimeoutNamesTheBlocker(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec("LOCK TABLE " + s.widgets() + " IN ACCESS EXCLUSIVE MODE"); err != nil {
+	if _, err := tx.Exec(`LOCK TABLE "at_widgets" IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
-	want := fmt.Sprintf(`%s is held by pid %d (AccessExclusiveLock, application "widgets-admin", idle in transaction)`, s.widgets(), pid)
 
-	cfg := migrate.Config{Direct: db, LockTimeout: 200 * time.Millisecond}
-	alone := s.addColumn("ignored", 0, 1)
-	alone.Script = ddl.Script{{SQL: "CREATE INDEX CONCURRENTLY rt_widgets_id ON " + s.widgets() + " (id)"}}
-	for name, c := range map[string]migrate.TestChange{"in a transaction": s.addColumn("note", 0, 1), "alone": alone} {
+	cfg.Direct, cfg.LockTimeout = db, 200*time.Millisecond
+	alone := widgetsAt(e, "at", 1)
+	alone.Migrations = []migrate.Migration{concurrentIndex("at")}
+	for name, c := range map[string]struct {
+		c     migrate.Contribution
+		table string
+	}{
+		"in a transaction": {widgetsAt(e, "at", 2, colorColumn("at")), `"at_widgets"`},
+		// A hand-written migration names no table, so who held one is not
+		// looked up; the timeout is still the change's own.
+		"alone": {alone, ""},
+	} {
 		t.Run(name, func(t *testing.T) {
 			// A change with no lock_timeout would wait for the blocker for
 			// ever; the deadline turns that into a failure.
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			start := time.Now()
-			ok, err := s.apply(ctx, t, cfg, c)
+			_, err := migrate.Auto(ctx, db, cfg, c.c)
 			took := time.Since(start)
-			if ok || !errors.Is(err, migrate.ErrLockTimeout) {
-				t.Fatalf("applied %v, %v; want ErrLockTimeout", ok, err)
+			if !errors.Is(err, migrate.ErrLockTimeout) {
+				t.Fatalf("%v; want ErrLockTimeout", err)
+			}
+			want := "the change names no table to look up who held it"
+			if c.table != "" {
+				want = fmt.Sprintf(`%s is held by pid %d (AccessExclusiveLock, application "widgets-admin", idle in transaction)`, c.table, pid)
 			}
 			if !strings.Contains(err.Error(), want) {
-				t.Errorf("the error does not name the blocker:\n  %v\nwant it to contain\n  %s", err, want)
-			}
-			if testing.Verbose() {
-				t.Log(err)
+				t.Errorf("the error does not say who held the table:\n  %v\nwant it to contain\n  %s", err, want)
 			}
 			if took > 3*time.Second {
 				t.Errorf("gave up after %s, not after the 200ms lock_timeout", took)
 			}
-			if seq, count := s.at(t); seq != 0 || count != 1 {
-				t.Errorf("a timed-out change wrote a row: the ledger stands at (%d, %d)", seq, count)
+			if got := ledgerRows(t, e, db, "at"); len(got) != len(rows) {
+				t.Errorf("a timed-out change wrote a row:\n  %s", strings.Join(got, "\n  "))
 			}
 		})
 	}
 }
 
-// TestChangeRunner_PostgresLockTimeoutIsTheChangesOnly holds the migration
-// lock for longer than lock_timeout and requires the waiting runner to get it
-// and apply its change: lock_timeout is set after the lock is taken, so it
-// bounds the change's own waits and never the wait for the migration lock.
-// Then it reads lock_timeout back on the connections a change ran on: a
+// TestAuto_PostgresLockTimeoutIsTheChangesOnly holds the migration lock for
+// longer than lock_timeout and requires the waiting run to get it and apply
+// its change: lock_timeout is set after the lock is taken, so it bounds the
+// change's own waits and never the wait for the migration lock. Then it reads
+// lock_timeout back on the connections changes ran on, a pool of one each: a
 // change in a transaction sets it for that transaction only, and a change
 // that ran alone resets it, so no setting is left on a connection going back
 // to its pool.
-func TestChangeRunner_PostgresLockTimeoutIsTheChangesOnly(t *testing.T) {
+func TestAuto_PostgresLockTimeoutIsTheChangesOnly(t *testing.T) {
+	e := autoEngines()[render.DialectPostgres]
+	db := freshAutoDB(t, e, "ao")
+	db.SetMaxOpenConns(2)
 	ctx := context.Background()
-	d := sqlb.PostgresDialect{}
-	db := openEnv(t, "pgx", "SQLB_PG_DSN")
-	s := newRunnerSetup(t, d, db, "ro", nil)
 	timeout := 100 * time.Millisecond
-
-	holder, err := db.BeginTx(ctx, nil)
-	if err != nil {
+	cfg := autoConfig(e, "ao")
+	cfg.LockTimeout = timeout
+	if _, err := migrate.Auto(ctx, db, cfg, widgetsAt(e, "ao", 1)); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = holder.Rollback() }()
-	var got bool
-	if err := holder.QueryRow("SELECT pg_try_advisory_xact_lock($1)", migrate.AdvisoryKey(s.lock)).Scan(&got); err != nil || !got {
-		t.Fatalf("the holder could not take the lock: %v, %v", got, err)
-	}
-	waiter := pinned(t, db)
-	pid := sessionID(t, d, waiter)
-	done := startRunner(s, waiter, migrate.Config{LockTimeout: timeout}, s.addColumn("note", 0, 1))
-	seenWaiting(t, d, db, pid, notYet(t, "the runner", done))
+
+	holder := pinned(t, db)
+	release := holdMigrationLock(t, e, holder, "ao_ledger")
+	since := serverClock(t, e, db)
+	run := openEnv(t, "pgx", "SQLB_PG_DSN")
+	run.SetMaxOpenConns(1)
+	done := startAuto(run, cfg, widgetsAt(e, "ao", 2, colorColumn("ao")))
+	seenTrying(t, e, db, since, notYetAuto(t, done))
 	held := time.Now()
 	for time.Since(held) < 5*timeout {
-		notYet(t, "the runner", done)()
+		notYetAuto(t, done)()
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := holder.Commit(); err != nil {
+	if err := release(); err != nil {
 		t.Fatal(err)
 	}
-	if r := collect(t, "the runner", done); !r.ok || r.err != nil {
-		t.Fatalf("the runner that waited past lock_timeout for the migration lock: applied %v, %v", r.ok, r.err)
+	if r := collectAuto(t, done); r.err != nil || len(r.res.Applied) != 1 {
+		t.Fatalf("the run that waited past lock_timeout for the migration lock: applied\n%s%v", r.res.Applied.Text(), r.err)
 	}
-
-	setting := func(conn *sql.Conn) string {
+	setting := func(db *sql.DB) string {
 		t.Helper()
 		var v string
-		if err := conn.QueryRowContext(ctx, "SHOW lock_timeout").Scan(&v); err != nil {
+		if err := db.QueryRow("SHOW lock_timeout").Scan(&v); err != nil {
 			t.Fatal(err)
 		}
 		return v
 	}
-	before := setting(waiter)
-	if ok, err := s.ledger.ApplyTestChange(ctx, waiter, migrate.Config{LockTimeout: timeout}, s.addColumn("label", 1, 2)); !ok || err != nil {
-		t.Fatalf("a change in a transaction: %v, %v", ok, err)
+	var before string
+	if err := holder.QueryRowContext(ctx, "SHOW lock_timeout").Scan(&before); err != nil {
+		t.Fatal(err)
 	}
-	if after := setting(waiter); after != before {
+	if after := setting(run); after != before {
 		t.Errorf("a change in a transaction left lock_timeout %q on its connection, was %q", after, before)
 	}
-	// One connection in the direct pool, so the change runs on the
-	// connection read here.
+
 	direct := openEnv(t, "pgx", "SQLB_PG_DSN")
 	direct.SetMaxOpenConns(1)
-	alone := s.addColumn("ignored", 2, 3)
-	alone.Script = ddl.Script{{SQL: "CREATE INDEX CONCURRENTLY ro_widgets_id ON " + s.widgets() + " (id)"}}
-	if ok, err := s.apply(ctx, t, migrate.Config{Direct: direct, LockTimeout: timeout}, alone); !ok || err != nil {
-		t.Fatalf("a change alone: %v, %v", ok, err)
+	cfg.Direct = direct
+	c := widgetsAt(e, "ao", 2, colorColumn("ao"))
+	c.Migrations = []migrate.Migration{concurrentIndex("ao")}
+	if r, err := migrate.Auto(ctx, run, cfg, c); err != nil || len(r.Applied) != 1 {
+		t.Fatalf("a change alone: applied\n%s%v", r.Applied.Text(), err)
 	}
-	dconn := pinned(t, direct)
-	if after := setting(dconn); after != before {
+	if after := setting(direct); after != before {
 		t.Errorf("a change alone left lock_timeout %q on its connection, was %q", after, before)
 	}
 }

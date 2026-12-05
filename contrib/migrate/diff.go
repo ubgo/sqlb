@@ -43,8 +43,9 @@ import (
 // Finding is one thing a plan found that is not a change: an object left in
 // place and reported, or a refusal that stops the owner's plan. Owner and
 // Object say where, Object being the path of the object in the canonical
-// encoding's form (table "widgets" column "sku"), empty for the owner as a
-// whole. Message says what was found and, for a refusal, what to do.
+// encoding's form (table "widgets" column "sku"), migration "<name>" for a
+// hand-written migration, and empty for the owner as a whole. Message says
+// what was found and, for a refusal, what to do.
 type Finding struct {
 	// Owner is the contribution the finding is about.
 	Owner string

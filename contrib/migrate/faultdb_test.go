@@ -1,4 +1,4 @@
-package migrate_test
+package migrate
 
 import (
 	"context"
@@ -72,7 +72,7 @@ func (c fakeConnector) Connect(context.Context) (driver.Conn, error) {
 	if c.db.connectErr != nil {
 		return nil, c.db.connectErr
 	}
-	return &fakeConn{db: c.db}, nil
+	return &faultConn{db: c.db}, nil
 }
 
 func (c fakeConnector) Driver() driver.Driver { return fakeDriver{} }
@@ -81,17 +81,17 @@ type fakeDriver struct{}
 
 func (fakeDriver) Open(string) (driver.Conn, error) { return nil, errors.New("faultdb: use OpenDB") }
 
-type fakeConn struct{ db *faultDB }
+type faultConn struct{ db *faultDB }
 
-func (c *fakeConn) Prepare(string) (driver.Stmt, error) {
+func (c *faultConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("faultdb: no Prepare")
 }
-func (c *fakeConn) Close() error { return nil }
-func (c *fakeConn) Begin() (driver.Tx, error) {
+func (c *faultConn) Close() error { return nil }
+func (c *faultConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
-func (c *fakeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+func (c *faultConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	if c.db.beginErr != nil {
 		return nil, c.db.beginErr
 	}
@@ -102,7 +102,7 @@ func (c *fakeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error)
 	return fakeTx{db: c.db}, nil
 }
 
-func (c *fakeConn) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *faultConn) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
 	for match, err := range c.db.exec {
 		if strings.Contains(q, match) {
 			if err != nil {
@@ -115,7 +115,7 @@ func (c *fakeConn) ExecContext(_ context.Context, q string, _ []driver.NamedValu
 	return nil, fmt.Errorf("%w: %s", errUnexpected, q)
 }
 
-func (c *fakeConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c *faultConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
 	for match, fq := range c.db.query {
 		if strings.Contains(q, match) {
 			if fq.err != nil {

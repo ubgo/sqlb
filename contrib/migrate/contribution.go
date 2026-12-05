@@ -51,11 +51,11 @@ type Contribution struct {
 	// reach them would fail later, further from the cause.
 	Engines []Engine
 	// Requires names the database extensions the owner's tables need,
-	// "vector" or "pg_trgm". The application declares each extension once,
-	// with its schema and version, and the run checks every required name
-	// against that declaration, so two libraries can never ask for one
+	// "vector" or "pg_trgm". The application will declare each extension
+	// once, with its schema and version, and the run check every required
+	// name against that declaration, so two libraries can never ask for one
 	// extension in two schemas and a library never installs one itself.
-	// Neither validation nor the canonical encoding reads it.
+	// Neither validation, the canonical encoding nor Auto reads it yet.
 	Requires []string
 	// Migrations are the owner's hand-written migrations, run before its
 	// definitions, in their order, and recorded in the same ledger as

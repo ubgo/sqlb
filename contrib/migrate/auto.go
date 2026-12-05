@@ -1,0 +1,649 @@
+package migrate
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/render"
+)
+
+// Auto mode is one call an application makes before it serves: every
+// library's contribution, compared with the live database and brought to its
+// definitions, owner by owner, one change at a time, each change recorded in
+// the ledger with the transaction that made it. The run, top to bottom (spec
+// 8.2):
+//
+//  1. Validate every contribution, before any connection is used.
+//  2. Bring the ledger table to its current shape (not under DryRun).
+//  3. For each owner, in foreign-key order, plan from what the ledger and the
+//     catalogue say now: judge the release's generation against the
+//     ledger's (an older release reports what differs and changes nothing),
+//     then list the hand-written migrations still to run, then read the
+//     owner's tables from the catalogue, ask the engine what text cannot
+//     judge, and diff.
+//  4. Apply the plan's changes one at a time through the change runner. The
+//     runner reads the ledger again under the lock before each change and
+//     runs nothing when another process recorded a row since the plan was
+//     made; the owner is then planned again, and finds less or nothing to
+//     do. After hand-written migrations ran the owner is planned again too,
+//     so the definitions are compared with what the migrations made.
+//  5. Write the owner's state row last, when its definitions or its
+//     generation moved, so a run that stops part-way leaves the previous
+//     state recorded and the next run still sees every difference.
+//
+// PlanDB, Check and Inspect make the same plan and run nothing: no lock, no
+// ledger upgrade, no row.
+
+// Config is how a run reaches the database and what it may do there. Its
+// zero value is the default apart from Dialect, which a run needs: the
+// ledger sqlb_migrations under a lock of the same name, no direct connection,
+// a lock_timeout of DefaultLockTimeout, NewerRefuseBreaking, changes applied,
+// nothing reported and time.Now as the clock. Auto, PlanDB, Check and Inspect
+// take the same Config, so a plan is made exactly as the run would make it.
+type Config struct {
+	// Dialect is the database's dialect, Postgres, SQLite or MySQL.
+	// Validation refuses a table written for another, because its defaults
+	// and predicates are text in its own dialect and would be compared and
+	// recorded under the wrong engine, and refuses a run with any other
+	// engine, which has no ledger.
+	Dialect render.Dialect
+	// Ledger is the ledger table and its lock; the zero value is
+	// DefaultLedgerTable under the engine's default lock named after it.
+	Ledger LedgerConfig
+	// Direct is a pool that reaches Postgres without a transaction pooler.
+	// A Postgres change with a statement that cannot run in a transaction,
+	// CREATE INDEX CONCURRENTLY, runs on one of its connections under the
+	// session form of the migration lock, which a transaction pooler could
+	// leave held on a server connection nobody owns. Without it such a change
+	// is refused with ErrPoolerNeedsDirect, unless the ledger's lock is a
+	// plain Locker held on the run's own connection (LockSession), which the
+	// caller already declared direct. An application that connects to
+	// Postgres directly passes its own pool. Other engines do not read it.
+	Direct *sql.DB
+	// LockTimeout bounds how long each Postgres change waits for a lock on a
+	// table it changes, set as lock_timeout after the migration lock is taken
+	// and only for that change; zero or negative is DefaultLockTimeout. A
+	// change that waits longer fails fast with ErrLockTimeout, rather than
+	// queueing every other query on the table behind its own wait.
+	LockTimeout time.Duration
+	// Newer is what the run does at an owner for which the database is newer
+	// than this release; the zero value is NewerRefuseBreaking. A value
+	// outside the three policies is refused before anything is read.
+	Newer NewerPolicy
+	// DryRun makes Auto plan and report without changing anything: it takes
+	// no lock and does not create or upgrade the ledger table, so it runs on
+	// a database that has never been migrated and on a read-only role.
+	// Result.Applied stays empty; Report says what would run.
+	DryRun bool
+	// Report receives one line per change applied (or, under DryRun, per
+	// change that would be), per finding, per owner this release is older
+	// for, and one when the run ends. Nil reports nothing. PlanDB, Check and
+	// Inspect return what they found and report nothing.
+	Report *slog.Logger
+	// Clock is the time a ledger row records as applied_at; nil is
+	// time.Now. A test passes a fixed clock to compare rows byte for byte.
+	Clock func() time.Time
+}
+
+// LedgerConfig is the ledger table a run records into and the lock that
+// serialises runs on it. An application has one, set once in Config; a
+// library never chooses a ledger of its own, it only returns its
+// contribution. The lock's name defaults to the table's, so two runs on one
+// ledger exclude each other and runs on different ledgers do not; an
+// application moving from its own Ledger sets Lock.Name to the key that
+// Ledger was locked by, so the release that still runs Ledger.Apply and the
+// one that runs Auto exclude each other during the switch.
+type LedgerConfig struct {
+	// Table is the ledger table's name; empty is DefaultLedgerTable.
+	Table string
+	// Lock is the ledger's lock, as NewLock builds it; a zero Name is the
+	// table's name, and a zero Kind is LockTransaction.
+	Lock LockConfig
+}
+
+// ErrRefused is a plan a run will not apply: a difference no change may make
+// safely (a NOT NULL column with no default, an object adopted with another
+// shape), or one this release or this engine does not make. The error names
+// the owner and every refusal with what to do; nothing of that owner's plan
+// ran, and every owner before it is applied and recorded. A refusal of a
+// change the engine does not make in phase 1 is also ErrNotInPhase1.
+var ErrRefused = errors.New("migrate: the plan was refused")
+
+// ErrPending is Check finding a database that is behind this release's
+// definitions: the plan is not empty. The error lists the changes, as
+// Changes.Text prints them.
+var ErrPending = errors.New("migrate: the database is behind this release's definitions")
+
+// errNoDatabase is a run given a nil *sql.DB.
+var errNoDatabase = errors.New("migrate: a run needs a database, and the *sql.DB is nil")
+
+// Auto brings the database to every contribution's definitions: the ledger
+// table brought to its shape, then each owner, in foreign-key order, planned
+// and applied one change at a time, each change in a transaction of its own
+// with its ledger row where the engine allows it, and the owner's state
+// recorded last. Two processes starting together take turns change by change,
+// and the second finds the work done. It returns what it applied, what it
+// left in place and reported, and every owner for which this release is older
+// than the database.
+//
+// It stops at the first owner it cannot bring to its definitions and returns
+// the error with what it applied before: ErrRefused for a refused plan,
+// ErrNewerDatabase or ErrUnknownMigration for a database a newer release
+// migrated (under Config.Newer), and the error of a change that failed, whose
+// transaction rolled back. Every change before the failure is applied and
+// recorded, and a later run continues from there; nothing is retried.
+//
+// Under Config.DryRun it changes nothing and applies nothing, and reports
+// what it would.
+func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Result, error) {
+	s, err := open(ctx, db, cfg, cs)
+	if err != nil {
+		return Result{}, err
+	}
+	defer s.close()
+	var res Result
+	if cfg.DryRun {
+		err = s.dryRun(ctx, &res)
+	} else {
+		err = s.runner.hold(ctx, func() error { return s.apply(ctx, &res) })
+	}
+	s.report.done(ctx, res, err)
+	return res, err
+}
+
+// PlanDB is the plan Auto would apply, without applying it: for each owner in
+// foreign-key order, its pending hand-written migrations and then the changes
+// its definitions need, made from the ledger and the catalogue as they are
+// now. It takes no lock and changes nothing, so it runs beside a live
+// application and on a database that has never been migrated. A pending
+// hand-written migration is listed, and the definitions are planned against
+// the database as it is before the migration runs, which Auto does not do:
+// Auto plans them again after the migration, so its plan may be shorter.
+// It returns the error Auto would stop with: ErrRefused, ErrNewerDatabase or
+// ErrUnknownMigration naming the owner. An owner this release is older than
+// the database for has nothing in the plan.
+func PlanDB(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Changes, error) {
+	s, err := open(ctx, db, cfg, cs)
+	if err != nil {
+		return nil, err
+	}
+	defer s.close()
+	plans, err := s.plans(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := Changes{}
+	for _, p := range plans {
+		out = append(out, p.pending()...)
+	}
+	return out, nil
+}
+
+// Check is the read-only gate for a server that does not migrate: an
+// application whose release job runs Auto starts its servers with Check,
+// which fails with ErrPending, listing the changes, when the database is
+// behind this release's definitions, and with PlanDB's error when Auto would
+// refuse. A database a newer release migrated additively passes, as Auto
+// would start on it. A state row Auto would write and no change beside it is
+// not pending: the schema is already what this release needs.
+func Check(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) error {
+	changes, err := PlanDB(ctx, db, cfg, cs...)
+	if err != nil {
+		return err
+	}
+	if len(changes) > 0 {
+		return fmt.Errorf("%w: %d changes to apply:\n%s", ErrPending, len(changes), changes.Text())
+	}
+	return nil
+}
+
+// Inspect is how each owner stands, read-only: one OwnerStatus per
+// contribution, in foreign-key order, with its generations, its ledger rows,
+// what Auto would apply and every finding. Unlike PlanDB it does not stop at
+// an owner Auto would refuse; the status says why in Refusal, and the owners
+// after it are inspected too. It fails only when the database cannot be read
+// or a contribution is invalid.
+func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([]OwnerStatus, error) {
+	s, err := open(ctx, db, cfg, cs)
+	if err != nil {
+		return nil, err
+	}
+	defer s.close()
+	out := make([]OwnerStatus, 0, len(s.owners))
+	for _, o := range s.owners {
+		p, err := s.plan(ctx, o)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p.status())
+	}
+	return out, nil
+}
+
+// session is one call's state: the validated owners in the order they are
+// planned, the ledger, the connection every read and change runs on, and the
+// runner that applies changes on it.
+type session struct {
+	cfg    Config
+	ledger Ledger
+	owners []owned
+	conn   *sql.Conn
+	runner runner
+	report reporter
+}
+
+// open validates cs for cfg, orders the owners by their foreign keys, builds
+// the ledger Config names and pins one connection from db. Nothing has been
+// read from the database when it returns an error.
+func open(ctx context.Context, db *sql.DB, cfg Config, cs []Contribution) (*session, error) {
+	if db == nil {
+		return nil, errNoDatabase
+	}
+	if !cfg.Newer.valid() {
+		return nil, fmt.Errorf("%w: %d", errUnknownNewerPolicy, cfg.Newer)
+	}
+	owners, err := validateContributions(cfg, cs)
+	if err != nil {
+		return nil, err
+	}
+	for _, o := range owners {
+		if err := validate(o.migrations()); err != nil {
+			return nil, err
+		}
+	}
+	if owners, err = ownerOrder(owners); err != nil {
+		return nil, err
+	}
+	l, err := cfg.ledger()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := l.pinConn(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("migrate: a connection for the run: %w", err)
+	}
+	return &session{cfg: cfg, ledger: l, owners: owners, conn: conn, runner: newRunner(l, conn, cfg), report: reporter{cfg.Report}}, nil
+}
+
+// close gives the run's connection back to its pool.
+func (s *session) close() { _ = s.conn.Close() }
+
+// ledger is the Ledger cfg.Ledger names, under its lock, recording time
+// from cfg.Clock.
+func (cfg Config) ledger() (Ledger, error) {
+	table := cfg.Ledger.Table
+	if table == "" {
+		table = DefaultLedgerTable
+	}
+	lc := cfg.Ledger.Lock
+	if lc.Name == "" {
+		lc.Name = table
+	}
+	lock, err := NewLock(cfg.Dialect, lc)
+	if err != nil {
+		return Ledger{}, err
+	}
+	l, err := NewLedger(cfg.Dialect, table, lock)
+	if err != nil {
+		return Ledger{}, err
+	}
+	if cfg.Clock != nil {
+		l = l.WithClock(cfg.Clock)
+	}
+	return l, nil
+}
+
+// apply is the run under the lock: the ledger brought to its shape, then each
+// owner planned and its plan applied a change at a time. A change the runner
+// did not run because the ledger moved since the plan, and a hand-written
+// migration that ran, send the owner back to be planned again; an owner
+// whose plan has nothing left but its state row ends with that row, and one
+// with nothing at all writes nothing.
+func (s *session) apply(ctx context.Context, res *Result) error {
+	if err := s.ledger.upgrade(ctx, s.conn); err != nil {
+		return err
+	}
+	for _, o := range s.owners {
+	planning:
+		for {
+			p, err := s.plan(ctx, o)
+			if err != nil {
+				return err
+			}
+			if p.stop != nil || p.older {
+				s.keep(ctx, res, p)
+				if p.stop != nil {
+					return p.stop
+				}
+				break
+			}
+			// Hand-written migrations run first and alone: the definitions
+			// are planned only once the catalogue shows what they made.
+			steps := p.changes
+			if len(p.migrations) > 0 {
+				steps = p.migrations
+			}
+			at := p.at
+			for _, c := range steps {
+				out, err := s.runner.apply(ctx, c, at)
+				if err != nil {
+					return err
+				}
+				if out == replan {
+					continue planning
+				}
+				at = at.after()
+				if c.kind != RowState {
+					applied := c.export()
+					res.Applied = append(res.Applied, applied)
+					s.report.applied(ctx, applied)
+				}
+			}
+			if len(p.migrations) == 0 {
+				s.keep(ctx, res, p)
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// dryRun is Auto under Config.DryRun: every owner planned, read-only, and
+// what would run reported.
+func (s *session) dryRun(ctx context.Context, res *Result) error {
+	plans, err := s.plans(ctx)
+	for _, p := range plans {
+		s.keep(ctx, res, p)
+		for _, c := range p.pending() {
+			s.report.planned(ctx, c)
+		}
+	}
+	return err
+}
+
+// plans plans each owner in order, read-only, and stops at the first owner a
+// run would stop at, returning the plans made so far, that owner's included,
+// with the error the run would stop with.
+func (s *session) plans(ctx context.Context) ([]ownerPlan, error) {
+	var out []ownerPlan
+	for _, o := range s.owners {
+		p, err := s.plan(ctx, o)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, p)
+		if p.stop != nil {
+			return out, p.stop
+		}
+	}
+	return out, nil
+}
+
+// keep records what an owner's final plan found in res, and reports it: its
+// findings, and the owner when this release is older than the database.
+func (s *session) keep(ctx context.Context, res *Result, p ownerPlan) {
+	for _, f := range p.findings {
+		res.Findings = append(res.Findings, f)
+		s.report.finding(ctx, f)
+	}
+	if p.older {
+		b := p.behind()
+		res.Older = append(res.Older, b)
+		s.report.older(ctx, b)
+	}
+}
+
+// ownerPlan is one owner planned against the ledger and the catalogue as one
+// read found them.
+type ownerPlan struct {
+	o owned
+	// at is where the ledger stood when the plan read it: the runner applies
+	// the plan's first change only if it still stands there.
+	at fingerprint
+	// rows is the owner's ledger rows, oldest first.
+	rows []AppliedMigration
+	// judged is the release's generation judged against the ledger's.
+	judged judgement
+	// unknown is every hand-written migration the ledger records for the
+	// owner that the contribution does not list.
+	unknown []AppliedMigration
+	// older is true when this release changes nothing for the owner: the
+	// database holds a higher generation or a migration it does not list.
+	older bool
+	// stop is the error a run stops with at this owner, nil when the plan
+	// may run.
+	stop error
+	// migrations are the hand-written migrations the ledger does not record,
+	// in the contribution's order.
+	migrations []change
+	// changes are the diff's changes, then the owner's state row when its
+	// definitions or its generation moved since the last one.
+	changes []change
+	// changed names every hand-written migration recorded with another
+	// checksum than its script has now.
+	changed []string
+	// findings are the plan's findings, every one a report when the owner is
+	// older.
+	findings []Finding
+}
+
+// plan plans owner o from the ledger and the catalogue as they are now.
+func (s *session) plan(ctx context.Context, o owned) (ownerPlan, error) {
+	owner, d := o.c.Owner, s.cfg.Dialect
+	rows, err := s.ledger.Applied(ctx, s.conn)
+	if err != nil {
+		return ownerPlan{}, err
+	}
+	p := ownerPlan{o: o, at: fingerprintOf(rows)}
+	listed := map[string]bool{}
+	for _, m := range o.c.Migrations {
+		listed[m.Name] = true
+	}
+	recorded := map[string]string{}
+	for _, r := range rows {
+		if r.Owner != owner {
+			continue
+		}
+		p.rows = append(p.rows, r)
+		if r.Kind == RowMigration {
+			recorded[r.Name] = r.Checksum
+			if !listed[r.Name] {
+				p.unknown = append(p.unknown, r)
+			}
+		}
+	}
+	p.judged, p.stop = judgeOwner(owner, rows, o.c.Generation, s.cfg.Newer)
+	p.older = p.judged.verdict == ownerOlder || len(p.unknown) > 0
+	if len(p.unknown) > 0 && p.stop == nil && s.cfg.Newer != NewerAllow {
+		p.stop = fmt.Errorf("%w: %s: the ledger records %s, which Contribution.Migrations does not list, so a newer release migrated the database; nothing changed for the owner", ErrUnknownMigration, owner, strings.Join(rowNames(p.unknown), ", "))
+	}
+	if !p.older {
+		for _, m := range o.migrations() {
+			sum := Checksum(m.Script)
+			prev, ok := recorded[m.Name]
+			switch {
+			case !ok:
+				p.migrations = append(p.migrations, migrationChange(o, m))
+			case prev != sum:
+				p.changed = append(p.changed, m.Name)
+				p.findings = append(p.findings, Finding{Owner: owner, Object: migrationPath(m.Name), Message: fmt.Sprintf(
+					"ran with checksum %s and its script now has %s; left as it ran, not run again (a sqlb release that renders it differently is the likely cause; an edited migration needs a new one)", prev, sum)})
+			}
+		}
+	}
+
+	text, gen, hasState, err := s.ledger.lastState(ctx, s.conn, owner)
+	if err != nil {
+		return ownerPlan{}, err
+	}
+	prev, err := parseState(text)
+	if err != nil {
+		return ownerPlan{}, fmt.Errorf("migrate: %s: %w", owner, err)
+	}
+	h, err := newHints(descriptions(o.tables), o.c.Renames, o.c.Retired)
+	if err != nil {
+		return ownerPlan{}, fmt.Errorf("%w (owner %s)", err, owner)
+	}
+	live, err := catalog.Read(ctx, s.conn, d, liveNames(o, h))
+	if err != nil {
+		return ownerPlan{}, fmt.Errorf("migrate: %s: reading the catalogue: %w", owner, err)
+	}
+	canon, err := canonicalise(ctx, s.conn, d, o, live)
+	if err != nil {
+		return ownerPlan{}, err
+	}
+	changes, findings := diff(o, live, canon, prev, s.cfg)
+	if p.older {
+		p.findings = append(p.findings, p.leftAsNewer(changes, findings)...)
+		return p, nil
+	}
+	p.findings = append(p.findings, findings...)
+	var refused []Finding
+	for _, f := range findings {
+		if f.Refused {
+			refused = append(refused, f)
+		}
+	}
+	if len(refused) > 0 && p.stop == nil {
+		p.stop = refusedPlan{owner: owner, findings: refused}
+	}
+	p.changes = changes
+	state, err := stateChange(d, o.c)
+	if err != nil {
+		return ownerPlan{}, err
+	}
+	if !hasState || state.state != text || gen != state.generation {
+		p.changes = append(p.changes, state)
+	}
+	return p, nil
+}
+
+// leftAsNewer is what an older release reports for an owner it changes
+// nothing for: every change its plan holds and every finding, as a report
+// that names both generations, so the difference the newer release made is
+// seen and nothing is undone.
+func (p ownerPlan) leftAsNewer(changes []change, findings []Finding) []Finding {
+	why := fmt.Sprintf("this release has generation %d and the database %d, so it is left as the newer release made it", p.o.c.Generation, p.judged.recorded)
+	if len(p.unknown) > 0 {
+		why = "the database records hand-written migrations this release does not list, so it is left as the newer release made it"
+	}
+	out := make([]Finding, 0, len(changes)+len(findings))
+	for _, c := range changes {
+		out = append(out, Finding{Owner: c.owner, Object: c.path, Message: why + "; this release would make: " + c.detail})
+	}
+	for _, f := range findings {
+		out = append(out, Finding{Owner: f.Owner, Object: f.Object, Message: why + "; " + f.Message})
+	}
+	return out
+}
+
+// behind is the owner as Result.Older reports it.
+func (p ownerPlan) behind() OwnerBehind {
+	return OwnerBehind{Owner: p.o.c.Owner, Generation: p.o.c.Generation, Recorded: p.judged.recorded, Breaking: p.judged.breaking, Unknown: p.unknown}
+}
+
+// pending is what Auto would apply for the owner, the hand-written
+// migrations first, without the state row.
+func (p ownerPlan) pending() Changes {
+	out := Changes{}
+	for _, cs := range [][]change{p.migrations, p.changes} {
+		for _, c := range cs {
+			if c.kind != RowState {
+				out = append(out, c.export())
+			}
+		}
+	}
+	return out
+}
+
+// status is the owner as Inspect reports it.
+func (p ownerPlan) status() OwnerStatus {
+	return OwnerStatus{
+		Owner: p.o.c.Owner, Generation: p.o.c.Generation, Recorded: p.judged.recorded,
+		Newer: p.older, Breaking: p.judged.breaking, Unknown: p.unknown,
+		Applied: p.rows, Changed: p.changed, Pending: p.pending(), Findings: p.findings, Refusal: p.stop,
+	}
+}
+
+// migrations is the owner's hand-written migrations, each under the owner:
+// an empty Migration.Owner means the contribution's, which validation
+// checked.
+func (o owned) migrations() []Migration {
+	out := make([]Migration, 0, len(o.c.Migrations))
+	for _, m := range o.c.Migrations {
+		m.Owner = o.c.Owner
+		out = append(out, m)
+	}
+	return out
+}
+
+// migrationChange is the change that runs hand-written migration m of o and
+// records its row as Ledger.Apply would, with the ledger's seq and the
+// owner's generation besides.
+func migrationChange(o owned, m Migration) change {
+	return change{
+		owner: o.c.Owner, kind: RowMigration, path: migrationPath(m.Name),
+		generation: int64(o.c.Generation), script: m.Script, migration: m.Name,
+	}
+}
+
+// migrationPath is how a hand-written migration is named in a finding, an
+// error and a change: migration "0002_backfill".
+func migrationPath(name string) string { return "migration " + quote(name) }
+
+// fingerprintOf is where the ledger stands after rows, the ledger's every
+// row: the highest seq, zero when none has one, and how many there are; what
+// the runner reads again under the lock.
+func fingerprintOf(rows []AppliedMigration) fingerprint {
+	var f fingerprint
+	for _, r := range rows {
+		f.seq = max(f.seq, r.Seq)
+	}
+	f.count = int64(len(rows))
+	return f
+}
+
+// after is where the ledger stands once one more change is recorded on top
+// of f: the runner writes it at the next seq.
+func (f fingerprint) after() fingerprint {
+	return fingerprint{seq: f.seq + 1, count: f.count + 1}
+}
+
+// refusedPlan is ErrRefused for one owner, with every refusal its plan holds.
+type refusedPlan struct {
+	owner    string
+	findings []Finding
+}
+
+// Error names the owner and lists each refusal on a line of its own.
+func (e refusedPlan) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "migrate: refused, nothing changed for %s:", e.owner)
+	for _, f := range e.findings {
+		b.WriteString("\n  ")
+		if f.Object != "" {
+			b.WriteString(f.Object)
+			b.WriteString(": ")
+		}
+		b.WriteString(f.Message)
+	}
+	return b.String()
+}
+
+// Unwrap makes the error ErrRefused and every sentinel a refusal carries,
+// ErrNotInPhase1 among them.
+func (e refusedPlan) Unwrap() []error {
+	out := []error{ErrRefused}
+	for _, f := range e.findings {
+		if f.Err != nil {
+			out = append(out, f.Err)
+		}
+	}
+	return out
+}

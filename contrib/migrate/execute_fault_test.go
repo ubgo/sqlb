@@ -1,4 +1,4 @@
-package migrate_test
+package migrate
 
 import (
 	"context"
@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ubgo/sqlb/contrib/migrate"
 	"github.com/ubgo/sqlb/ddl"
 )
 
@@ -50,11 +49,11 @@ func TestExecute_FailsOnEveryDatabaseError(t *testing.T) {
 			&faultDB{exec: ok, query: map[string]fakeQuery{"CHECK": {closeErr: errBoom}}}, ddl.Script{check}, errBoom,
 			"BEGIN | CHECK | ROLLBACK"},
 		"a check finds a row": {
-			&faultDB{exec: ok, query: map[string]fakeQuery{"CHECK": {rows: 1}}}, ddl.Script{tx, check, tx2}, migrate.ErrCheckFailed,
+			&faultDB{exec: ok, query: map[string]fakeQuery{"CHECK": {rows: 1}}}, ddl.Script{tx, check, tx2}, ErrCheckFailed,
 			"BEGIN | CREATE A | CHECK | ROLLBACK"},
 	}
 	for name, c := range cases {
-		err := migrate.ExecuteDB(ctx, c.db.open(), c.script)
+		err := ExecuteDB(ctx, c.db.open(), c.script)
 		if errors.Is(err, errUnexpected) || !errors.Is(err, c.want) {
 			t.Errorf("%s: got %v, want %v", name, err, c.want)
 			continue
@@ -64,7 +63,7 @@ func TestExecute_FailsOnEveryDatabaseError(t *testing.T) {
 		}
 	}
 	control := &faultDB{exec: ok, query: map[string]fakeQuery{"CHECK": {}}}
-	if err := migrate.ExecuteDB(ctx, control.open(), ddl.Script{tx, alone, check, tx2}); err != nil {
+	if err := ExecuteDB(ctx, control.open(), ddl.Script{tx, alone, check, tx2}); err != nil {
 		t.Fatalf("the control failed, so the cases above test nothing: %v", err)
 	}
 	if got := strings.Join(control.log, " | "); got != "BEGIN | CREATE A | COMMIT | VACUUM | BEGIN | CHECK | CREATE B | COMMIT" {
