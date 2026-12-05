@@ -32,7 +32,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGES = {
     "render": "render", "expr": "expr", "stmt": "stmt", "exec": "exec",
     "bind": "bind", "scan": "scan", "schema": "schema", "sqlb": ".",
-    "ddl": "ddl",
+    "ddl": "ddl", "catalog": "catalog",
     "postgres": "dialect/postgres",
     # "sqlite" is ambiguous and both readings are legitimate: dialect/sqlite
     # and sqlite/ are both imported under that name, so a page writing
