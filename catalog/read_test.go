@@ -192,7 +192,8 @@ func TestRead_Postgres(t *testing.T) {
 			{Name: "total", Type: "bigint", Generated: schema.Generated{Expr: "(price * 2)", Stored: true}},
 			{Name: "half", Type: "bigint", Nullable: true, Generated: schema.Generated{Expr: "(price / 2)"}},
 		},
-		PrimaryKey: []string{"id"},
+		PrimaryKey:     []string{"id"},
+		PrimaryKeyName: "orders_pkey",
 		Indexes: []schema.Index{{
 			Name: "orders_recent", Columns: []string{"status", "id"},
 			Orders: []schema.KeyOrder{{Direction: schema.Ascending, Nulls: schema.NullsLast}, {Direction: schema.Descending, Nulls: schema.NullsFirst}},

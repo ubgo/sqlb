@@ -40,9 +40,11 @@ import (
 //     runs nothing when another process recorded a row since the plan was
 //     made; the owner is then planned again, and finds less or nothing to
 //     do. After hand-written migrations ran the owner is planned again too,
-//     so the definitions are compared with what the migrations made. The
-//     statements and steps run after the definitions' changes, in the order
-//     written, each a change of its own.
+//     so the definitions are compared with what the migrations made, and
+//     after its renames ran, so they are compared with the catalogue as
+//     the engine prints it once renamed (plan_rename.go). The statements
+//     and steps run after the definitions' changes, in the order written,
+//     each a change of its own.
 //  6. Write the owner's state row last, when its definitions or its
 //     generation moved, so a run that stops part-way leaves the previous
 //     state recorded and the next run still sees every difference.
@@ -257,6 +259,10 @@ func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Resu
 // hand-written migration is listed, and the definitions are planned against
 // the database as it is before the migration runs, which Auto does not do:
 // Auto plans them again after the migration, so its plan may be shorter.
+// An owner's renames are listed first, and its other changes are planned
+// against the catalogue as it will read once they ran; Auto runs the renames
+// and plans the owner again, so a check or predicate that names a renamed
+// column is compared there as the engine reprints it.
 // It returns the error Auto would stop with: ErrRefused (an extension refused
 // among them), ErrNewerDatabase,
 // ErrUnknownMigration or the error adopting its legacy ledgers would stop
@@ -356,12 +362,14 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 }
 
 // session is one call's state: the validated owners in the order they are
-// planned, the ledger, the connection every read and change runs on, and the
-// runner that applies changes on it.
+// planned, every table and column rename their hints make, the ledger, the
+// connection every read and change runs on, and the runner that applies
+// changes on it.
 type session struct {
 	cfg    Config
 	ledger Ledger
 	owners []owned
+	refs   references
 	conn   *sql.Conn
 	runner runner
 	report reporter
@@ -403,7 +411,7 @@ func open(ctx context.Context, db *sql.DB, cfg Config, cs []Contribution) (*sess
 	if err != nil {
 		return nil, fmt.Errorf("migrate: a connection for the run: %w", err)
 	}
-	return &session{cfg: cfg, ledger: l, owners: owners, conn: conn, runner: newRunner(l, conn, cfg), report: reporter{cfg.Report}}, nil
+	return &session{cfg: cfg, ledger: l, owners: owners, refs: referencesOf(owners), conn: conn, runner: newRunner(l, conn, cfg), report: reporter{cfg.Report}}, nil
 }
 
 // validLegacy refuses an entry of Config.Legacy AdoptLedger would refuse,
@@ -505,11 +513,15 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 				}
 				continue
 			}
-			// Hand-written migrations run first and alone: the definitions
-			// are planned only once the catalogue shows what they made.
+			// Hand-written migrations run first and alone, then the
+			// owner's renames: the definitions are planned again once the
+			// catalogue shows what they made.
 			steps := p.changes
-			if len(p.migrations) > 0 {
+			switch {
+			case len(p.migrations) > 0:
 				steps = p.migrations
+			case len(p.renames) > 0:
+				steps = p.renames
 			}
 			at := p.at
 			for _, c := range steps {
@@ -527,7 +539,7 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 					s.report.applied(ctx, applied)
 				}
 			}
-			if len(p.migrations) == 0 {
+			if len(p.migrations) == 0 && len(p.renames) == 0 {
 				s.keep(ctx, res, p)
 				dropping = append(dropping, o)
 				break
@@ -687,6 +699,10 @@ type ownerPlan struct {
 	// migrations are the hand-written migrations the ledger does not record,
 	// in the contribution's order.
 	migrations []change
+	// renames are the owner's renames (planRenames), which run after its
+	// migrations and before changes, which were planned as the catalogue
+	// will read once they ran.
+	renames []change
 	// changes are the diff's changes, then the owner's statements and steps
 	// that must run, in the order written, then the owner's state row when
 	// its definitions or its generation moved since the last one.
@@ -792,15 +808,18 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("migrate: %s: reading the catalogue: %w", owner, err)
 	}
-	canon, err := canonicalise(ctx, q, d, o, live)
+	renames := planRenames(o, live, h, s.refs, s.cfg)
+	canon, err := canonicalise(ctx, q, d, o, renames.after)
 	if err != nil {
 		return ownerPlan{}, err
 	}
-	changes, findings := diff(o, live, canon, prev, s.cfg)
+	changes, findings := diff(o, renames.after, canon, prev, s.cfg)
+	findings = append(renames.findings, findings...)
 	if p.older {
-		p.findings = append(p.findings, p.leftAsNewer(changes, findings)...)
+		p.findings = append(p.findings, p.leftAsNewer(append(renames.changes, changes...), findings)...)
 		return p, nil
 	}
+	p.renames = renames.changes
 	// The owner's statements and steps run after its tables, in the order
 	// written, so a backfill finds the columns it fills.
 	stmts, changed, stmtFindings := statementChanges(o, p.rows, recorded, p.migrations)
@@ -884,10 +903,10 @@ func (p ownerPlan) behind() OwnerBehind {
 }
 
 // pending is what Auto would apply for the owner, the hand-written
-// migrations first, without the state row.
+// migrations first, then the renames, without the state row.
 func (p ownerPlan) pending() Changes {
 	out := Changes{}
-	for _, cs := range [][]change{p.migrations, p.changes} {
+	for _, cs := range [][]change{p.migrations, p.renames, p.changes} {
 		for _, c := range cs {
 			if c.kind != RowState {
 				out = append(out, c.export())

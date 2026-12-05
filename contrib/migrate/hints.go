@@ -22,6 +22,12 @@ type hints struct {
 	// renamedFrom is the old names of each renamed object, by the object's
 	// path, sorted and without repeats.
 	renamedFrom map[string][]string
+	// tablesFrom and objectsFrom are the paths each renamed table, and each
+	// renamed object of a table, had under its old names, by its path now;
+	// an object's old path is under its table's path now. They are what a
+	// recorded state written before a rename is read through
+	// (recordedState.renamed).
+	tablesFrom, objectsFrom map[string][]string
 	// retired is the retired names of one kind on one table, by the table's
 	// path, a space and the kind's word, sorted and without repeats.
 	retired map[string][]string
@@ -48,13 +54,21 @@ func refName(t sqlb.Table) string { return ddl.RefTableName(t.Schema, t.Name) }
 // errBadHint on the first that does not resolve.
 func newHints(tables []schema.Table, renames []Rename, retired []Retirement) (hints, error) {
 	byName := ownerTables(tables)
-	h := hints{renamedFrom: map[string][]string{}, retired: map[string][]string{}}
+	h := hints{renamedFrom: map[string][]string{}, retired: map[string][]string{}, tablesFrom: map[string][]string{}, objectsFrom: map[string][]string{}}
 	for _, r := range renames {
 		path, problem := resolveRename(byName, r)
 		if problem != "" {
 			return hints{}, fmt.Errorf("%w: %s", errBadHint, problem)
 		}
 		h.renamedFrom[path] = append(h.renamedFrom[path], r.from)
+		// The path ends in the declared name, quoted; the old path is the
+		// same with the old name.
+		old := strings.TrimSuffix(path, quote(r.to)) + quote(r.from)
+		if r.kind == kindTable {
+			h.tablesFrom[path] = append(h.tablesFrom[path], old)
+		} else {
+			h.objectsFrom[path] = append(h.objectsFrom[path], old)
+		}
 	}
 	for _, r := range retired {
 		key, problem := resolveRetirement(byName, r)

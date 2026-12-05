@@ -57,6 +57,7 @@ var (
 	noValidity     = none("only Postgres has an index left invalid by a failed build or a NOT VALID constraint")
 	noExtensions   = none("only Postgres has extensions")
 	noComments     = none("SQLite keeps no comments")
+	noKeyName      = none("only Postgres names a primary key per table; MySQL's is always PRIMARY and SQLite names none")
 	sqlitePhase2   = none("phase 2: SQLite keeps it only in the CREATE TABLE text in sqlite_master, which would have to be parsed")
 	mysqlDepPhase2 = none("phase 2: phase 1 refuses every drop on MySQL, the one change that needs a table's dependents")
 )
@@ -75,6 +76,7 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Table.EstimatedRows":     {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": by(ltNamed)},
 	"Table.Columns":           {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.PrimaryKey":        {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Table.PrimaryKeyName":    {"postgres": by(pgOwnSchema), "mysql": noKeyName, "sqlite": noKeyName},
 	"Table.Indexes":           {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.EngineIndexes":     {"postgres": by(pgDescribed), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.InvalidIndexes":    {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},

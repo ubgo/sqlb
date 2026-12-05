@@ -21,9 +21,11 @@ import (
 // database.
 //
 // Objects are matched by name (spec 7.3): a table, a column, an index, a
-// check and a foreign key by their declared name or a name a rename hint says
-// they had, an engine index by its name and validity, a primary key by its
-// columns. Two engines report no name for a constraint, so SQLite's foreign
+// check and a foreign key by their declared name, an engine index by its name
+// and validity, a primary key by its columns. The snapshot the diff reads is
+// the one planRenames returns, the catalogue as it reads once the owner's
+// renames ran, so an object a rename hint names is met under its declared
+// name, and the state the owner last recorded is read through the same hints. Two engines report no name for a constraint, so SQLite's foreign
 // keys are matched by columns and referenced table and its unique constraints
 // by columns, and the objects an engine makes on its own, MySQL's index for a
 // foreign key and Postgres 18's NOT NULL constraints, are never compared.
@@ -35,7 +37,8 @@ import (
 //     rebuilding and replacing an index (plan_index.go), changing a type
 //     (plan_type.go), a default or a nullability (plan_default_null.go),
 //     setting a comment (plan_pg.go), and adding and validating a foreign
-//     key or check (plan_constraint.go).
+//     key or check (plan_constraint.go). Renames are planned before the
+//     diff, by planRenames (plan_rename.go).
 //   - A refusal stops the owner's plan: a NOT NULL column with no default,
 //     an object declared for the first time whose live shape differs, an
 //     index that would duplicate an undeclared one, a change of identity,
@@ -144,15 +147,12 @@ func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, c
 		return nil, p.findings
 	}
 	p.h = h
+	p.prev = prev.renamed(h)
 	var create, existing []ownedTable
 	for _, t := range o.tables {
-		_, ok := live.Tables[catalog.Key(t.desc.Schema, t.desc.Name)]
-		switch {
-		case ok:
+		if _, ok := live.Tables[catalog.Key(t.desc.Schema, t.desc.Name)]; ok {
 			existing = append(existing, t)
-		case p.renamedFromLive(t.desc):
-			p.notPlanned(ChangeRenameTable, tablePath(t.desc), "the database has the table under its old name")
-		default:
+		} else {
 			create = append(create, t)
 		}
 	}
@@ -190,17 +190,6 @@ func liveNames(o owned, h hints) []string {
 	}
 	slices.Sort(names)
 	return slices.Compact(names)
-}
-
-// renamedFromLive reports whether the database has t under a name a rename
-// hint says it had.
-func (p *planner) renamedFromLive(t schema.Table) bool {
-	for _, old := range p.h.renamedFrom[tablePath(t)] {
-		if _, ok := p.live.Tables[catalog.Key(t.Schema, old)]; ok {
-			return true
-		}
-	}
-	return false
 }
 
 // refuse records a refusal at the object path.
@@ -325,20 +314,19 @@ func (p *planner) compareColumns(t ownedTable, lt catalog.Table) {
 		liveCols[c.Name] = c
 	}
 	matched := map[string]bool{}
+	// added is every declared column the table lacks, which an undeclared
+	// live column of its type may be under an old name.
+	var added []schema.Column
 	for _, c := range t.desc.Columns {
 		cp := tp + " column " + quote(c.Name)
 		lc, ok := liveCols[c.Name]
 		if !ok {
-			if old, found := p.liveOldName(cp, liveCols); found {
-				matched[old] = true
-				p.notPlanned(ChangeRenameColumn, cp, fmt.Sprintf("the database has it as %q", old))
-				continue
-			}
 			if !p.reads.columnFacts && c.Generated != (schema.Generated{}) {
 				// SQLite does not list a generated column, so its
 				// absence says nothing.
 				continue
 			}
+			added = append(added, c)
 			p.addColumn(t, c, cp)
 			continue
 		}
@@ -355,19 +343,25 @@ func (p *planner) compareColumns(t ownedTable, lt catalog.Table) {
 			p.retiredLeft(cp)
 			continue
 		}
-		p.report(cp, "the database has this column and no definition declares it; left in place")
+		p.report(cp, "the database has this column and no definition declares it; left in place"+p.renameSuggestion(c, added))
 	}
 }
 
-// liveOldName is the first name a rename hint at path says the object had
-// that is in present, and whether there is one.
-func (p *planner) liveOldName(path string, present map[string]catalog.Column) (string, bool) {
-	for _, old := range p.h.renamedFrom[path] {
-		if _, ok := present[old]; ok {
-			return old, true
+// renameSuggestion is what a report on the undeclared live column lc adds
+// when a declared column the table lacks has its type: the two may be one
+// column renamed, which a plan never guesses (spec 12.2), so it says how to
+// tell it so. Empty when no added column has the type.
+func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) string {
+	var names []string
+	for _, c := range added {
+		if catalog.CompareType(p.engine, c, lc) == catalog.TypeSame {
+			names = append(names, quote(c.Name))
 		}
 	}
-	return "", false
+	if len(names) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; if it is the declared column %s under its old name, say so with RenameColumn(<the column>, %q), or the column is added empty beside it", strings.Join(names, " or "), lc.Name)
 }
 
 // compareColumn compares one declared column of t with the live one of its
@@ -552,11 +546,6 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 			if auto, ok := autoIndexFor(ix); ok {
 				name = auto
 			} else {
-				if old, ok := p.oldIndexName(ip, exists); ok {
-					matched[old] = true
-					p.notPlanned(ChangeRenameIndex, ip, fmt.Sprintf("the database has it as %q", old))
-					continue
-				}
 				missing = append(missing, indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: "the database does not have it", leftover: leftover(ix.Name)})
 				continue
 			}
@@ -581,11 +570,6 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	for _, ix := range sortedEngineIndexes(t.desc.EngineIndexes) {
 		ip := tp + " engine_index " + quote(ix.Name)
 		if !exists(ix.Name) {
-			if old, ok := p.oldIndexName(ip, exists); ok {
-				matched[old] = true
-				p.notPlanned(ChangeRenameIndex, ip, fmt.Sprintf("the database has it as %q", old))
-				continue
-			}
 			p.planIndex(indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, path: ip, why: "the database does not have it", leftover: leftover(ix.Name)})
 			continue
 		}
@@ -613,17 +597,6 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.report(ip, "the database has this index and no definition declares it; left in place")
 	}
-}
-
-// oldIndexName is the first name a rename hint at path says the index had
-// that the database has.
-func (p *planner) oldIndexName(path string, exists func(string) bool) (string, bool) {
-	for _, old := range p.h.renamedFrom[path] {
-		if exists(old) {
-			return old, true
-		}
-	}
-	return "", false
 }
 
 // isSQLiteAutoIndex reports whether a SQLite index is one the engine made for
@@ -772,13 +745,6 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 	for _, fk := range fks {
 		fp := tp + " foreign_key " + quote(fk.Name)
 		i := find(fk, fk.Name)
-		if i < 0 && p.engine != render.DialectSQLite {
-			if old, ok := p.oldConstraintName(fp, func(n string) bool { return find(fk, n) >= 0 }); ok {
-				used[find(fk, old)] = true
-				p.notPlanned(ChangeRenameConstraint, fp, fmt.Sprintf("the database has it as %q", old))
-				continue
-			}
-		}
 		if i < 0 {
 			p.planConstraint(constraintChange{kind: ChangeAddForeignKey, t: ot, name: fk.Name, path: fp, why: "the database does not have it", fk: &fk})
 			continue
@@ -813,17 +779,6 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 		}
 		p.report(fp, fmt.Sprintf("the database has a foreign key %s to %s and no definition declares it; left in place", cols(g.Columns), g.RefTable))
 	}
-}
-
-// oldConstraintName is the first name a rename hint at path says the
-// constraint had that the database has.
-func (p *planner) oldConstraintName(path string, exists func(string) bool) (string, bool) {
-	for _, old := range p.h.renamedFrom[path] {
-		if exists(old) {
-			return old, true
-		}
-	}
-	return "", false
 }
 
 // foreignKeyDifference says how a declared foreign key differs from the live
@@ -869,11 +824,6 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 		cp := tp + " check " + quote(c.Name)
 		lc, ok := liveByName[c.Name]
 		if !ok {
-			if old, ok := p.oldConstraintName(cp, func(n string) bool { _, ok := liveByName[n]; return ok }); ok {
-				matched[old] = true
-				p.notPlanned(ChangeRenameConstraint, cp, fmt.Sprintf("the database has it as %q", old))
-				continue
-			}
 			p.planConstraint(constraintChange{kind: ChangeAddCheck, t: ot, name: c.Name, path: cp, why: "the database does not have it", check: &c})
 			continue
 		}

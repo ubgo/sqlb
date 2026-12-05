@@ -67,12 +67,7 @@ func TestChangeKinds_MapToThemselves(t *testing.T) {
 // brings the case. Each PR of the change-kind group (14 to 20) takes its kinds
 // off this list as it adds their engine cases, each applying its change
 // through Auto; the phase 1 docs PR requires it empty.
-var kindsToCome = map[ChangeKind]string{
-	ChangeRenameTable:      "PR 18",
-	ChangeRenameColumn:     "PR 18",
-	ChangeRenameIndex:      "PR 18",
-	ChangeRenameConstraint: "PR 18",
-}
+var kindsToCome = map[ChangeKind]string{}
 
 // engineCaseDir holds the engine cases, a module of its own beside this one.
 const engineCaseDir = "enginetest"

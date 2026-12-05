@@ -398,6 +398,7 @@ func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []a
 			return nil
 		case primary:
 			t.PrimaryKey = splitCols(cols)
+			t.PrimaryKeyName = name
 			return nil
 		}
 		orders, err := pgOrders(opts)
