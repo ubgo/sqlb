@@ -361,3 +361,80 @@ func TestRawRecipes_PostgresAlterFormsThatStayPartial(t *testing.T) {
 		}
 	})
 }
+
+// The widgets table as an application declares it, and the one column it had
+// when it was first created. acTable is the definition contrib/migrate's
+// planner reads its added columns from.
+var (
+	acT       = sqlb.Table{Name: "ac_widgets", Alias: "w"}
+	acID      = sqlb.Col[int64](acT, "id")
+	acSeq     = sqlb.Col[int64](acT, "seq")
+	acSlug    = sqlb.Col[*string](acT, "slug")
+	acPrice   = sqlb.Col[int64](acT, "price")
+	acDoubled = sqlb.Col[int64](acT, "doubled")
+)
+
+func acTable() *pg.CreateTableReady {
+	return pg.CreateTable(acT).
+		Column(ddl.Column(acID), ddl.Column(acSeq), ddl.Column(acSlug), ddl.Column(acPrice).Default(5), ddl.Column(acDoubled)).
+		Clause(pg.Identity(acSeq, pg.ByDefault), pg.ColumnCollate(acSlug, "C"), pg.GeneratedStored(acDoubled, sqlb.Mul(acPrice, sqlb.Param(int64(2)))))
+}
+
+// TestDDL_PostgresAddsDeclaredColumnsWithTheirClauses adds four columns to a
+// table holding rows, each through pg.AddColumn with the column and its
+// clauses read back from the CREATE TABLE that declares them, in one ALTER
+// TABLE, and reads the result out of the catalogue: an identity that numbered
+// the existing rows, a collation, a literal default the rows took, and a
+// stored generated column computed from that default in the same statement.
+func TestDDL_PostgresAddsDeclaredColumnsWithTheirClauses(t *testing.T) {
+	inTx(t, func(tx *sql.Tx) {
+		ctx := context.Background()
+		runB(t, tx, pg.CreateTable(acT).Column(ddl.Column(acID)))
+		if _, err := tx.ExecContext(ctx, `INSERT INTO ac_widgets (id) VALUES (1), (2)`); err != nil {
+			t.Fatal(err)
+		}
+
+		def := acTable()
+		var adds []pg.AlterClause
+		for _, col := range def.ColumnSpecs()[1:] {
+			var with []ddl.ColumnClause[pg.Dialect]
+			for _, cl := range def.TableClauses() {
+				if cc, ok := cl.(ddl.ColumnClause[pg.Dialect]); ok && cc.Target().Name() == col.ColumnName() {
+					with = append(with, cc)
+				}
+			}
+			adds = append(adds, pg.AddColumn(col, with...))
+		}
+		runB(t, tx, pg.AlterTable(acT).Clause(adds[0], adds[1:]...))
+
+		type column struct{ nullable, identity, generation, collation, generated, expression, def string }
+		want := map[string]column{
+			"seq":     {nullable: "NO", identity: "YES", generation: "BY DEFAULT", generated: "NEVER"},
+			"slug":    {nullable: "YES", identity: "NO", collation: "C", generated: "NEVER"},
+			"price":   {nullable: "NO", identity: "NO", generated: "NEVER", def: "5"},
+			"doubled": {nullable: "YES", identity: "NO", generated: "ALWAYS", expression: "(price * 2)"},
+		}
+		for name, w := range want {
+			var g column
+			var generation, collation, expression, def sql.NullString
+			err := tx.QueryRowContext(ctx, `SELECT is_nullable, is_identity, identity_generation, collation_name, is_generated, generation_expression, column_default
+				FROM information_schema.columns WHERE table_name = 'ac_widgets' AND column_name = $1`, name).
+				Scan(&g.nullable, &g.identity, &generation, &collation, &g.generated, &expression, &def)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			g.generation, g.collation, g.expression, g.def = generation.String, collation.String, expression.String, def.String
+			if g != w {
+				t.Errorf("%s: catalogue %+v, want %+v", name, g, w)
+			}
+		}
+
+		var seqs, doubled string
+		if err := tx.QueryRowContext(ctx, `SELECT string_agg(seq::text, ',' ORDER BY id), string_agg(doubled::text, ',' ORDER BY id) FROM ac_widgets`).Scan(&seqs, &doubled); err != nil {
+			t.Fatal(err)
+		}
+		if seqs != "1,2" || doubled != "10,10" {
+			t.Errorf("existing rows: seq %s doubled %s, want 1,2 and 10,10", seqs, doubled)
+		}
+	})
+}

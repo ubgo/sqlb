@@ -16,6 +16,7 @@ import (
 // the like are standalone forms in its grammar and get a statement each.
 
 const (
+	kwAddColumn            = "ADD COLUMN"
 	kwAddColumnIfNotExists = "ADD COLUMN IF NOT EXISTS"
 	kwDropColumnIfExists   = "DROP COLUMN IF EXISTS"
 	kwAlterColumn          = "ALTER COLUMN"
@@ -68,6 +69,32 @@ func onColumn(col ddl.ColumnRef, rest func(a *sqlb.Args) string) alterAction {
 		return kwAlterColumn + " " + a.Dialect().QuoteIdent(col.Name()) + " " + rest(a)
 	}}
 }
+
+// AddColumn adds a column with its column clauses, an identity, a generated
+// expression or a collation, which the universal ddl.AddColumn cannot carry.
+// It exists so a column declared on a CREATE TABLE with such clauses can be
+// added to the table later in the same words: contrib/migrate's planner takes
+// the column from CreateTableReady.ColumnSpecs and its clauses from
+// TableClauses. Every clause must name the column being added, or Build fails
+// with ddl.ErrUnknownColumn. Unlike AddColumnIfNotExists it fails when the
+// column exists, so a plan that thought it missing is not silently satisfied
+// by a column of another shape.
+func AddColumn(c ddl.ColumnSpec, with ...ddl.ColumnClause[Dialect]) AlterClause {
+	return addColumn{spec: c, with: with}
+}
+
+type addColumn struct {
+	spec ddl.ColumnSpec
+	with []ddl.ColumnClause[Dialect]
+}
+
+func (x addColumn) WriteSQL(b *strings.Builder, a *sqlb.Args) {
+	b.WriteString(kwAddColumn + " ")
+	ddl.WriteAddColumn(b, a, x.spec, x.with)
+}
+func (addColumn) Standalone() bool          { return false }
+func (addColumn) AlterClauseOf(Dialect)     {}
+func (x addColumn) ClauseTable() sqlb.Table { return x.spec.ColumnTable() }
 
 // AddColumnIfNotExists adds a column unless it exists, which makes the action
 // safe to run on every boot. Like IF NOT EXISTS on a table it checks the name

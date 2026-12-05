@@ -386,6 +386,8 @@ pg.AlterTable(Users).Clause(
 )
 ```
 
+A column the table's `CREATE TABLE` declares is added with `pg.AddColumn(col, with...)`, which takes the column clauses `ddl.AddColumn` cannot carry, `pg.Identity`, `pg.GeneratedStored` or `pg.ColumnCollate`, and each must name the added column. Unlike `AddColumnIfNotExists` it fails when the column exists, so a tool that thought the column missing is not satisfied by one of another shape. A tool takes the column and its clauses from the declaration through `ColumnSpecs` and `TableClauses`; see [Reading a table's parts](../ddl/README.md#reading-a-tables-parts). Executed on Postgres 17 and 18 against a table holding rows.
+
 A storage parameter is the one open set: the names come from the access method and from extensions, so the name is written as an identifier and the value as a literal by the dialect, never by concatenation.
 
 Inheritance, typed tables and rules are each a mechanism a new schema should not reach for — partitioning replaces the first, a declared column list the second, a trigger the third. That is a reason not to start one and no reason for the statement to be unbuildable: the library that has to write the migration is the library that inherited the schema, and until these landed the raw escape hatch was the only answer. This package still creates no rule.
@@ -488,6 +490,7 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | Name | What it is |
 |---|---|
 | `pg.AlterClause` | a Postgres ALTER TABLE action |
+| `pg.AddColumn` | AddColumn adds a column with its column clauses, an identity, a generated expression or a collation, which the universal ddl.AddColumn cannot carry |
 | `pg.AddColumnIfNotExists` | AddColumnIfNotExists adds a column unless it exists, which makes the action safe to run on every boot |
 | `pg.DropColumnClause` | DROP COLUMN IF EXISTS, optionally with CASCADE |
 | `pg.DropColumnIfExists` | DropColumnIfExists drops a column if it exists, so an uninstall or a second run of a migration is not an error |
@@ -1676,6 +1679,6 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.UpdateFrom` | UPDATE .. |
 | `pg.DeleteUsing` | DELETE FROM t USING sources |
 
-979 exported names.
+980 exported names.
 
 <!-- END GENERATED REFERENCE -->

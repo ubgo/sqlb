@@ -148,6 +148,44 @@ func (c *CreateTableReady[D]) Clause(cs ...TableClause[D]) *CreateTableReady[D] 
 // CREATE TABLE into a larger script, as SQLite's table rebuild does.
 func (c *CreateTableReady[D]) Table() expr.Table { return c.core.table }
 
+// The four readers below give back the parts of the statement, so a caller
+// that must render other statements from what the author declared, such as
+// contrib/migrate's planner writing ADD COLUMN or ADD CONSTRAINT for a table
+// that already exists, uses the author's own typed values instead of
+// re-deriving SQL text. They decide nothing: what to emit stays with the
+// caller (ADR-0003).
+//
+// Each is named for the type it returns rather than for the method that adds
+// the part. CreateTable.Columns(list) is a builder, so a reader called Columns
+// on this type would mean "add" on one form of the statement and "read" on the
+// other.
+
+// ColumnSpecs is the statement's columns, in the order they were given. The
+// slice is a copy: changing it never changes the statement, which stays the
+// immutable value every method here derives from. The specs themselves are
+// shared, which is safe because the definitions this module makes, Column's
+// ColumnDef and the engines' own, are values.
+func (c *CreateTableReady[D]) ColumnSpecs() []ColumnSpec { return slices.Clone(c.core.columns) }
+
+// Constraints is the statement's universal table constraints, given through
+// Constraint, in the order they were given. The slice is a copy: changing it
+// never changes the statement.
+func (c *CreateTableReady[D]) Constraints() []Constraint { return slices.Clone(c.core.constraints) }
+
+// TableClauses is the statement's engine clauses, given through Clause, in the
+// order they were given. It includes the column clauses, an identity, a
+// generated expression or a collation, each a ColumnClause naming its column
+// through Target, which is how a caller finds the clauses of one column to add
+// it with. The slice is a copy: changing it never changes the statement.
+func (c *CreateTableReady[D]) TableClauses() []TableClause[D] { return slices.Clone(c.core.clauses) }
+
+// CarriedIndexes is the indexes the statement carries, given through Index, in
+// the order they were given, each able to build and describe itself. The slice
+// is a copy: changing it never changes the statement. The indexes themselves
+// are shared, which is safe because an index statement, like this one, derives
+// a new value from every method rather than changing itself.
+func (c *CreateTableReady[D]) CarriedIndexes() []CarriedIndex[D] { return slices.Clone(c.core.indexes) }
+
 // Build renders the statement, followed by one CREATE INDEX per index it
 // carries, in the order Index was given them: the CREATE TABLE is always the
 // first statement of the Script, which a builder composing it into a larger
