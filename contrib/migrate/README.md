@@ -12,6 +12,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 
 - [Auto mode](#auto-mode)
 - [Moving from numbered migrations](#moving-from-numbered-migrations)
+- [The command line](#the-command-line)
 - [Installing from DDL](#installing-from-ddl)
 - [Running a script](#running-a-script)
 - [A ledger and a lock](#a-ledger-and-a-lock)
@@ -124,7 +125,7 @@ A typical deploy runs `Auto` in a release job and starts its servers with `Check
 
 **Not built yet.** Auto mode creates tables and adds columns, and on Postgres adds, rebuilds and replaces indexes ([what it changes and refuses](#what-auto-mode-changes-and-refuses)). It refuses every other difference and names it.
 
-The ledger's own API (`Ledger.Apply`, `Adopt`, `Script`, `Applied`) stays for an application that runs its migrations itself. Per ADR-0003 there is no migration directory, no file loader, no command line and no down migration.
+The ledger's own API (`Ledger.Apply`, `Adopt`, `Script`, `Applied`) stays for an application that runs its migrations itself. Per ADR-0003 there is no migration directory, no file loader and no down migration; the command line is a package the application embeds in its own binary ([The command line](#the-command-line)), not a tool of its own.
 
 **Tests.** `enginetest` drives `Auto`, `PlanDB`, `Check` and `Inspect` only through the exported API. It runs on Postgres 17 and 18, SQLite and MySQL 8.4.
 
@@ -173,6 +174,93 @@ A changed checksum or a `Translate` error refuses the owner in every call: `Insp
 Two helpers in `migratetest` let a module prove the switch before it ships. `migratetest.Postgres(t, open, dsn)` is a pool on a schema of its own, created for the test and dropped after it; it adds `options=-csearch_path=<schema>` to the DSN, so the schema holds on every connection the pool opens, checks that it does, and skips the test, saying so, when the DSN is empty. `migratetest.FromScript(t, db, ledger, migrations...)` builds the database an older release left by running its numbered migrations through the `Ledger` it ran them with. The test then runs `Auto` with the old ledger in `Config.Legacy`, which must adopt the rows and apply nothing. The guide is [Moving from numbered migrations](../../docs/moving-from-numbered-migrations.md).
 
 **Tests.** `TestAdoptLedger_TheConsumerCanSwitch` is phase 1's milestone, run on Postgres 17 and 18 in a `migratetest.Postgres` schema: five numbered migrations through `Ledger.Apply` build widgets and orders with a unique index, a partial index, a foreign key, a check and two defaults; `Auto` with the same tables declared through `pg.CreateTable` refuses before adoption; after adoption in place it applies nothing and writes one state row; a second `Auto` writes nothing, `Check` passes and a second adoption adopts nothing; and the older release's `Ledger` with `RefuseUnknown` still starts and reports its migrations current. `TestAdoptLedger_RenamedIndexesAreRefused` builds the same database with two indexes named otherwise and requires the refusal naming both live indexes. `TestAdoptLedger_FromAnotherTable`, on all three engines, copies a table holding two owners' rows in a foreign checksum and time layout through a translator, one owner at a time, leaves the source unchanged, adopts nothing the second time or from a missing table, and refuses a changed checksum with nothing recorded. `TestAdoptLedger_InPlaceOnEveryEngine` converts one owner's rows and leaves another's. `TestStatusBeforeAdoption_AGatedStartSwitches`, on Postgres 17 and 18, is an application that gates its start on `Inspect` before `Auto`, on the milestone's database: it refuses without `Config.Legacy`; with it `Inspect` lists the five rows in `Adopting` and nothing unknown or pending, `PlanDB` is empty, `Check` and a dry run pass and nothing is written; the gated start adopts and records one state row; the next writes nothing; the older release still starts. `TestStatusBeforeAdoption_FromAnotherTable`, on every engine, counts a library's own table as applied while the library still lists its migration (without the entry it reads as pending), adopts a row the table gains later alone, and refuses a changed checksum in `Inspect`, `PlanDB`, `Check` and `Auto` with nothing recorded. `TestStatusBeforeAdoption_AutoAdoptsOncePerOwner` gives `Auto` a `Translate` that names its row anew on every call and requires one adoption. The pure judgement, `adoption`, and the adopted view, `asAdopted`, have unit tests of their own. Judging a baseline row unknown, not counting it as applied, verifying its checksum, skipping a checksum mismatch, converting another owner's rows, reading a missing source table and keeping a row `Translate` gave another owner were each broken with the package still compiling, and each failed a named test; so were planning without the adopted view, `Auto` not adopting, adopting more than once per owner, an entry for an owner no contribution has, ignoring a changed checksum in the judgement, counting an in-place row twice, a refused adoption not refusing the owner, and the adopted view leaving out copied rows.
+
+## The command line
+
+The definitions `Auto` compares the database with are the application's Go code, every library's contribution, so a tool that cannot import them cannot plan. The command line is therefore a package the application embeds in a binary of its own, `cli`, and the binary plans, applies and reports exactly as the application's start would. It names no driver (this module has no third-party dependency); the application passes its own opener.
+
+```go
+import "github.com/ubgo/sqlb/contrib/migrate/cli"
+```
+
+### Setup
+
+An application's `cmd/migrate/main.go`, after its `package main` line and its driver's import (`_ "github.com/jackc/pgx/v5/stdlib"`). `contributions` and `config` are what its start already passes to `Auto`:
+
+```go
+import (
+	"context"
+	"database/sql"
+	"os"
+
+	"github.com/ubgo/sqlb/contrib/migrate"
+	"github.com/ubgo/sqlb/contrib/migrate/cli"
+	"github.com/ubgo/sqlb/pg"
+)
+
+// The application's own, shared with its start.
+var (
+	contributions []migrate.Contribution
+	config        = migrate.Config{Dialect: pg.Dialect{}, Legacy: []migrate.LegacyLedger{{Owner: "acme/shop"}}}
+)
+
+func main() {
+	os.Exit(cli.Main(context.Background(), os.Args[1:], cli.Config{
+		Open:          func(url string) (*sql.DB, error) { return sql.Open("pgx", url) },
+		Contributions: contributions,
+		Migrate:       config,
+	}))
+}
+```
+
+`cli.Config` is `Open`, the driver's opener, required; `Contributions`, every library's contribution; `Migrate`, the `migrate.Config` the start passes to `Auto`, so the ledger, the legacy ledgers and the extensions are named once for both; and `Stdout` and `Stderr`, `os.Stdout` and `os.Stderr` when nil. `cli.Main(ctx, args, cfg)` runs the command `args` names (`os.Args[1:]`), never calls `os.Exit`, and returns the exit code.
+
+### Commands
+
+| Command | What it prints | Call |
+|---|---|---|
+| `plan` | the changes `apply` would make, as `Changes.Text` prints them; nothing is applied | `PlanDB` |
+| `sql` | the same plan as plain SQL: each change under a comment naming its owner, object and detail, each statement ended by `;`, and a comment before a statement the runner treats specially (one that cannot run in a transaction, a `SkipIf` guard, a check that must return no rows); a Go step is named, with no SQL | `PlanDB` |
+| `status` | per owner: its generation and the ledger's, its rows, the legacy rows it would adopt, unknown and breaking rows, changed migrations, pending changes, findings, and where `apply` would stop | `Inspect` |
+| `drift` | what the database has that no definition declares, or has otherwise: the changes the definitions would make (not the migrations, statements and steps still to run, which are the ledger's) and every finding | `Inspect` |
+| `apply` | the rows it adopted, the changes it applied, what it left in place, and the owners this release is older for | `Auto` |
+
+There is no `ledger merge` command: the old ledgers are named in `Config.Legacy`, `status` lists the rows they would adopt (`OwnerStatus.Adopting`, the adoption's dry run) and `apply` adopts them ([Moving from numbered migrations](#moving-from-numbered-migrations)).
+
+Each command plans with every contribution. `--owner` only filters what is printed, because a run over fewer owners would judge the ledger's rows differently.
+
+### Flags
+
+| Flag | Commands | What it does |
+|---|---|---|
+| `--url URL` | all | the database, opened with `Open`; `$DATABASE_URL` when not given |
+| `--direct-url URL` | all | `Config.Direct`, a connection without a transaction pooler, for `CREATE INDEX CONCURRENTLY` |
+| `--ledger-table NAME` | all | `Config.Ledger.Table` (the lock follows it unless the application named the lock) |
+| `--allow-drop` | all | turns on `Config.AllowDrop` |
+| `--allow-type-change` | all | turns on `Config.AllowTypeChange` |
+| `--owner OWNER` | `plan`, `sql`, `status`, `drift` | only this owner's output, repeatable; an owner no contribution has is refused; refused on `apply`, which always runs every owner |
+| `--format text\|json` | `plan`, `status`, `drift`, `apply` | the output's form; `sql` prints SQL only |
+| `--lock-wait DURATION` | `apply` | `Config.Ledger.Lock.Wait`; negative tries the lock once |
+| `--lock-timeout DURATION` | `apply` | `Config.LockTimeout` |
+| `--strict` | `status` | exit 1 when an owner is behind (pending changes, legacy rows to adopt) or the database is newer, 2 when `apply` would refuse |
+
+A flag changes a copy of `Config.Migrate` for one command; a flag not given leaves the application's value. A flag a command does not read is a usage error, not silently nothing. `help` prints every command and flag.
+
+The JSON forms mirror the `migrate` types with snake_case names, kinds as names, errors as text, and every list present (`[]`, never `null`).
+
+### Exit codes
+
+| Code | Constant | When |
+|---|---|---|
+| 0 | `cli.ExitOK` | done, or nothing to do; `plan`, `sql` and `status` read the database |
+| 1 | `cli.ExitDifference` | `drift` found a difference, or `status --strict` an owner behind or ahead |
+| 2 | `cli.ExitRefused` | refused, nothing of that owner changed: the command line, a contribution or `Config` (`ErrInvalid`, `ErrBadMigration`, `ErrBadLock`, `ErrOwnerCycle`, `ErrNoLedgerDialect`), a plan (`ErrRefused`, `ErrNotInPhase1`, `ErrPoolerNeedsDirect`), a newer database (`ErrNewerDatabase`, `ErrUnknownMigration`), a legacy ledger (`ErrChecksumMismatch`), an extension (`ErrExtensionPrivilege`), or the rows (`ErrColumnHoldsNull`, `ErrDuplicateKeys`, `ErrValueDoesNotConvert`, `ErrCheckFailed`) |
+| 3 | `cli.ExitLocked` | another process holds the migration lock past `--lock-wait` (`ErrLocked`), or a change waited past `--lock-timeout` for a table (`ErrLockTimeout`) |
+| 4 | `cli.ExitDatabase` | any other error: the database could not be opened, reached or read, or a change failed there |
+
+`ErrInvalid` is what every refusal made for what a call was given, before it reads the database, is besides its own sentinel: a contribution validation refuses, a `Config.Legacy` or `Config.Extensions` entry that cannot be used, a `NewerPolicy` outside the three, a nil `*sql.DB`. It lets a caller tell "fix the code" from "fix the database" with one check.
+
+**Tests.** `TestCLI_EveryCommandOnEveryEngine` runs an application's life on the command line on SQLite, Postgres 17 and MySQL 8.4, with each engine's transcript (every command, its exit code and its output) golden in `enginetest/testdata/cli/`: a fresh database's `status`, `status --strict` (1), `plan` in text and JSON, `sql --owner`, `drift` (1) and `apply`; then `status --strict --format json` (0), `drift` (0), `plan --owner` and a second `apply` that applies nothing; the next release's column through `status --strict --owner` (1), `sql` and `apply --format json`; a column added by hand found by `drift` (1) in text and JSON; and a release adding a NOT NULL column with no default refused by `plan`, `status --strict`, `drift` and `apply` (2). `TestCLI_LockedIsExitLocked` holds the lock on Postgres and requires exit 3 with nothing applied, then 0. The unit tests refuse fourteen command lines before any database is opened (2), run every command against a database that cannot be reached (4), refuse an invalid contribution with no connection tried (2), and map every sentinel to its code.
 
 ## Installing from DDL
 

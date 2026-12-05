@@ -83,7 +83,8 @@ func TestRefusedPlan_NamesEveryRefusalAndItsSentinels(t *testing.T) {
 // an entry of Config.Legacy AdoptLedger would refuse or that names an owner
 // no contribution has (a misspelt owner would adopt nothing it is judged by),
 // and a Config.Extensions entry a run cannot use, or any on an engine with
-// no extensions.
+// no extensions. Each refusal with no exported sentinel of its own is
+// ErrInvalid as well, with its own message kept.
 // The database here would fail any statement, so a refusal that reached it
 // would show as another error.
 func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
@@ -103,17 +104,20 @@ func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
 		cfg  Config
 		cs   []Contribution
 		want error
+		// invalid is whether the refusal is ErrInvalid too: every one
+		// without an exported sentinel of its own is.
+		invalid bool
 	}{
-		{"no database", nil, cfg, []Contribution{widgets()}, errNoDatabase},
-		{"a policy outside the three", db, Config{Dialect: pg.Dialect{}, Newer: NewerAllow + 1}, []Contribution{widgets()}, errUnknownNewerPolicy},
-		{"an invalid contribution", db, cfg, []Contribution{{Owner: "app", Generation: 1}}, errInvalidContribution},
-		{"a migration with no name", db, cfg, []Contribution{noName}, ErrBadMigration},
-		{"a migration name used twice", db, cfg, []Contribution{twice}, ErrBadMigration},
-		{"a migration with no script", db, cfg, []Contribution{noScript}, ErrBadMigration},
-		{"a legacy ledger with no owner", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Table: "old_migrations"}}}, []Contribution{widgets()}, errBadLegacyLedger},
-		{"a legacy ledger of an owner no contribution has", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Owner: "acme/widget"}}}, []Contribution{widgets()}, errBadLegacyLedger},
-		{"an extension declared twice", db, Config{Dialect: pg.Dialect{}, Extensions: []Extension{{Name: "citext"}, {Name: "citext"}}}, []Contribution{widgets()}, errBadExtension},
-		{"an extension declared on sqlite", db, Config{Dialect: sqliteddl.Dialect{}, Extensions: []Extension{{Name: "citext"}}}, nil, ErrNotInPhase1},
+		{"no database", nil, cfg, []Contribution{widgets()}, errNoDatabase, true},
+		{"a policy outside the three", db, Config{Dialect: pg.Dialect{}, Newer: NewerAllow + 1}, []Contribution{widgets()}, errUnknownNewerPolicy, true},
+		{"an invalid contribution", db, cfg, []Contribution{{Owner: "app", Generation: 1}}, errInvalidContribution, true},
+		{"a migration with no name", db, cfg, []Contribution{noName}, ErrBadMigration, false},
+		{"a migration name used twice", db, cfg, []Contribution{twice}, ErrBadMigration, false},
+		{"a migration with no script", db, cfg, []Contribution{noScript}, ErrBadMigration, false},
+		{"a legacy ledger with no owner", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Table: "old_migrations"}}}, []Contribution{widgets()}, errBadLegacyLedger, true},
+		{"a legacy ledger of an owner no contribution has", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Owner: "acme/widget"}}}, []Contribution{widgets()}, errBadLegacyLedger, true},
+		{"an extension declared twice", db, Config{Dialect: pg.Dialect{}, Extensions: []Extension{{Name: "citext"}, {Name: "citext"}}}, []Contribution{widgets()}, errBadExtension, true},
+		{"an extension declared on sqlite", db, Config{Dialect: sqliteddl.Dialect{}, Extensions: []Extension{{Name: "citext"}}}, nil, ErrNotInPhase1, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if _, err := Auto(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {
@@ -125,8 +129,12 @@ func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
 			if err := Check(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {
 				t.Errorf("Check: %v, want %v", err, c.want)
 			}
-			if _, err := Inspect(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {
+			_, err := Inspect(ctx, c.db, c.cfg, c.cs...)
+			if !errors.Is(err, c.want) {
 				t.Errorf("Inspect: %v, want %v", err, c.want)
+			}
+			if errors.Is(err, ErrInvalid) != c.invalid {
+				t.Errorf("Inspect: %v is ErrInvalid %v, want %v", err, !c.invalid, c.invalid)
 			}
 		})
 	}

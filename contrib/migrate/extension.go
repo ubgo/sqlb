@@ -69,7 +69,7 @@ const appOwner = "app"
 var ErrExtensionPrivilege = errors.New("migrate: the role may not create a declared extension")
 
 // errBadExtension is a Config.Extensions entry a run cannot use.
-var errBadExtension = errors.New("migrate: Config.Extensions holds an extension a run cannot use")
+var errBadExtension error = invalid("migrate: Config.Extensions holds an extension a run cannot use")
 
 // validExtensions refuses Config.Extensions on an engine with no extensions,
 // and an entry with no name, a name declared twice or an AtLeast that is not
