@@ -15,6 +15,7 @@ go get github.com/ubgo/sqlb                        # the builder, sqlbtest, the 
 go get github.com/ubgo/sqlb/contrib/driver-sqlite  # SQLite, with the pragmas a library-owned schema needs
 go get github.com/ubgo/sqlb/contrib/driver-pgx     # Postgres, through pgx's database/sql adapter
 go get github.com/ubgo/sqlb/contrib/driver-mysql   # MySQL 8, through go-sql-driver/mysql
+go get github.com/ubgo/sqlb/contrib/migrate        # auto mode: every module's tables brought to the live database in one call
 ```
 
 Every module is tagged together: the core as `v0.1.0`, each contrib module as `contrib/<name>/v0.1.0`. Inside the repository a committed `go.work` resolves the modules against each other.
@@ -63,13 +64,16 @@ Columns are categories, not products, and every cell is a claim about this repos
 | A library can export typed columns for code that has never seen its schema | ✅ | ⚠️ only if both sides adopt the same tool | ❌ | ❌ |
 | An engine-only construct fails before reaching the database | ✅ | ⚠️ varies | ❌ | ❌ |
 | Driver proven by a shared conformance suite | ✅ | ⚠️ varies | ❌ | ❌ |
-| Migrations, relation graph, generated models | ❌ | ✅ | ❌ | ❌ |
+| Migrations from the tables you declare | ✅ in [`contrib/migrate`](contrib/migrate/README.md#auto-mode): every change on Postgres; SQLite and MySQL create tables and add columns | ✅ | ❌ | ❌ |
+| Relation graph, generated models | ❌ | ✅ | ❌ | ❌ |
 
-If you want migrations, a relation graph and generated models, an ORM is the right tool. If you want a library's tables to be joinable by code that has never seen its schema, without either side adopting the other's ORM, that is `sqlb`.
+If you want a relation graph and generated models, an ORM is the right tool. If you want a library's tables to be joinable by code that has never seen its schema, without either side adopting the other's ORM, that is `sqlb`.
 
 ## What it is not
 
-It is not an ORM. There is no relation graph, no code generation, no derived DDL and no lazy loading. A project that wants those should use an ORM; this exists for libraries that cannot.
+It is not an ORM. There is no relation graph, no code generation and no lazy loading, and the core derives no DDL: it renders the `CREATE` and `ALTER` statements you write and decides nothing. A project that wants an ORM should use one; this exists for libraries that cannot.
+
+Derived DDL lives in one place, the separate module [`contrib/migrate`](contrib/migrate/README.md#auto-mode) (ADR-0006). Its auto mode takes the tables every module already declares and, in one call an application makes before it serves, compares them with the live database and applies only the safe changes, recording each in one ledger; anything it cannot do safely it refuses and names. A module that made its tables with numbered migrations adopts their ledger rows and stops writing migrations ([the guide](docs/moving-from-numbered-migrations.md)). On Postgres it makes every kind of change it plans; on SQLite and MySQL it creates tables and adds columns, and refuses the rest until a later release.
 
 ## Documentation
 
@@ -337,7 +341,11 @@ Every snippet above is the shape a test in this repository builds and checks. Th
 
 **Is sqlb an ORM?**
 
-No. There is no relation graph, no code generation, no derived DDL, no lazy loading and no migrations. It builds SQL text and bound arguments, and executes them through `database/sql`. If you want an ORM, use one.
+No. There is no relation graph, no code generation and no lazy loading, and the core derives no DDL. It builds SQL text and bound arguments, and executes them through `database/sql`. If you want an ORM, use one.
+
+**Does it migrate my tables?**
+
+Not the core, which only renders the DDL you write. The separate module [`contrib/migrate`](contrib/migrate/README.md#auto-mode) does: each module hands over the tables it already declares, and one `migrate.Auto` call compares them with the live database and applies the safe changes (a new table, a new column, an index, a default, a widened type, a foreign key added without a long lock), refusing what could lose data: a type change that is not a widening, or a drop of what a module retired, runs only when the application allows it. Every change is recorded in one ledger, an older release never moves the schema back, and a module switching from numbered migrations adopts their rows. Every kind of change is made on Postgres; on SQLite and MySQL it creates tables and adds columns, and refuses the rest until a later release.
 
 **Does it generate code?**
 
