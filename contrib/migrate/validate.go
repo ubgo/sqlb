@@ -102,6 +102,9 @@ type owned struct {
 	// label names the contribution in a refusal.
 	label  string
 	tables []ownedTable
+	// statements are the contribution's statements, rendered for the run's
+	// engine, in the order written.
+	statements []ownedStatement
 }
 
 // ownedTable is one table with its description.
@@ -136,13 +139,16 @@ var rules = []struct {
 	{"renamed", checkRenamed},
 	{"migration owner", checkMigrationOwner},
 	{"concurrent if not exists", checkConcurrentIfNotExists},
+	{"statements", checkStatements},
+	{"statement engines", checkStatementEngines},
 }
 
 // validateContributions checks contributions for a run against cfg.Dialect, returning
-// each contribution with its tables described, in the order given, or every
-// refusal joined, each wrapping errInvalidContribution. A dialect with no
-// ledger is refused first, and a table that is nil or does not describe
-// itself stops validation there, since every rule reads the descriptions.
+// each contribution with its tables described and its statements rendered,
+// in the order given, or every refusal joined, each wrapping
+// errInvalidContribution. A dialect with no ledger is refused first, and a
+// table that is nil or does not describe itself, or a statement that does not
+// render, stops validation there, since the rules read what they made.
 func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 	engine := render.DialectName(cfg.Dialect)
 	limit, ok := identifierLimits[engine]
@@ -167,6 +173,14 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 				continue
 			}
 			o.tables = append(o.tables, ownedTable{def: t, desc: desc})
+		}
+		for _, st := range c.Statements {
+			script, rows, err := st.render(cfg.Dialect)
+			if err != nil {
+				errs = append(errs, refusal{rule: "renders", owner: o.label, object: st.path(), reason: err.Error()})
+				continue
+			}
+			o.statements = append(o.statements, ownedStatement{s: st, script: script, rows: rows})
 		}
 		v.owners = append(v.owners, o)
 	}
@@ -580,4 +594,95 @@ func concurrentIfNotExists(sql string) bool {
 	}
 	want := []string{"CREATE", "INDEX", "CONCURRENTLY", "IF", "NOT", "EXISTS"}
 	return len(w) >= len(want) && slices.Equal(w[:len(want)], want)
+}
+
+// checkStatements refuses a statement its ledger row could not name or run:
+// one not made by Once, OnChange or Step; an empty name, or one holding "/",
+// which separates the parts of a row's name; a name another statement of the
+// owner has, since its row is named by it; a Once or OnChange statement with
+// no script, or with a script not made by its constructor (a nil builder,
+// empty Raw text); a Step with a version below 1 or no function.
+func checkStatements(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		seen := map[string]bool{}
+		for _, st := range o.statements {
+			s := st.s
+			refuse := func(reason string) { out = append(out, refusal{owner: o.label, object: s.path(), reason: reason}) }
+			switch {
+			case s.kind == 0:
+				refuse("a Statement not made by Once, OnChange or Step names nothing to run")
+				continue
+			case s.name == "":
+				refuse("a statement needs a name, which its ledger row is named by")
+			case strings.Contains(s.name, "/"):
+				refuse(`its name holds "/", which separates the parts of a ledger row's name`)
+			case seen[s.name]:
+				refuse("another statement or step of the owner has this name, and each one's ledger row is named by it")
+			}
+			seen[s.name] = true
+			if s.kind == runStep {
+				if s.version < 1 {
+					refuse(fmt.Sprintf("its version is %d; a step's version is 1 or more, and raising it runs the step again", s.version))
+				}
+				if s.step == nil {
+					refuse("a Step with no function has nothing to run")
+				}
+				continue
+			}
+			if len(s.scripts) == 0 {
+				refuse("it has no script to run")
+			}
+			for i, sc := range s.scripts {
+				if sc.build == nil {
+					refuse(fmt.Sprintf("script %d was not made by Postgres, SQLite, MySQL, Portable, Write or Raw, or was made from a nil builder or empty Raw text", i+1))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// checkStatementEngines refuses a Raw script for an engine outside the closed
+// set, and a Once or OnChange statement with no script for an engine the
+// owner runs on: every engine its Engines lists, or all three when it lists
+// none. The statement would otherwise run nothing there and be recorded as
+// run. Every engine is checked, not only the run's, so a contribution tested
+// on one engine is refused there for the others too. A statement checkStatements
+// refuses for its shape is left to it.
+func checkStatementEngines(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		engines := o.c.Engines
+		if len(engines) == 0 {
+			engines = []Engine{EnginePostgres, EngineSQLite, EngineMySQL}
+		}
+	statements:
+		for _, st := range o.statements {
+			s := st.s
+			if s.kind != runOnce && s.kind != runOnChange || len(s.scripts) == 0 {
+				continue
+			}
+			for _, sc := range s.scripts {
+				if sc.build == nil {
+					continue statements
+				}
+			}
+			for i, sc := range s.scripts {
+				if !sc.every && !sc.engine.known() {
+					out = append(out, refusal{owner: o.label, object: s.path(), reason: fmt.Sprintf("script %d is for engine %q, which is not one of postgres, sqlite and mysql", i+1, string(sc.engine))})
+				}
+			}
+			for _, e := range engines {
+				covered := false
+				for _, sc := range s.scripts {
+					covered = covered || sc.applies(string(e))
+				}
+				if !covered && e.known() {
+					out = append(out, refusal{owner: o.label, object: s.path(), reason: fmt.Sprintf("it has no script for %s, which the owner runs on; give it one, or list the engines the owner runs on in Contribution.Engines", e)})
+				}
+			}
+		}
+	}
+	return out
 }

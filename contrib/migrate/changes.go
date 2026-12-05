@@ -12,29 +12,33 @@ import (
 // place, and, per owner, how the database stands against this release.
 
 // Change is one change a run applies to bring an owner's tables to their
-// definitions, or one hand-written migration it runs: what Auto applied and
-// PlanDB would apply, in the order they run.
+// definitions, or one hand-written migration, statement or Go step it runs:
+// what Auto applied and PlanDB would apply, in the order they run.
 type Change struct {
 	// Owner is the contribution the change belongs to.
 	Owner string
 	// Kind is what the change does to the database; zero for a hand-written
-	// migration, whose Object is migration "<name>".
+	// migration, a statement or a step, whose Object is migration "<name>",
+	// statement "<name>" or step "<name>".
 	Kind ChangeKind
 	// Object is the path of the object the change is about, in the
 	// canonical encoding's form: table "widgets" column "note".
 	Object string
 	// Effect is what the change does to code that does not know it; empty
-	// for a hand-written migration, whose effect the run cannot know.
+	// for a hand-written migration, a statement or a step, whose effect the
+	// run cannot know.
 	Effect Effect
 	// Generation is the owner's generation the change is applied under.
 	Generation int
 	// Detail says what the change does in one line, starting with its kind:
-	// "add column, nullable"; empty for a hand-written migration.
+	// "add column, nullable", "run once", "Go step, version 2"; empty for a
+	// hand-written migration.
 	Detail string
 	// Rewrites is true when the engine rewrites the whole table to make the
 	// change, holding its strongest lock throughout; Detail says why.
 	Rewrites bool
-	// Script is the change's statements, with the flags the runner honours.
+	// Script is the change's statements, with the flags the runner honours;
+	// empty for a Go step, whose work is a function.
 	Script ddl.Script
 }
 
@@ -110,7 +114,8 @@ type Result struct {
 	Adopted []AdoptedRow
 	// Findings is everything the run left in place and reported: objects no
 	// definition declares, retired objects, hand-written migrations whose
-	// script changed after they ran, and what differs at an owner this
+	// script and Once statements whose text changed after they ran, and
+	// what differs at an owner this
 	// release is older for. A refusal is here too when the run stopped on
 	// it.
 	Findings []Finding
@@ -152,11 +157,12 @@ type OwnerStatus struct {
 	// once adopted, and when the adoption is refused, which Refusal says.
 	Adopting []AdoptedRow
 	// Changed names every hand-written migration recorded with another
-	// checksum than its script has now; Auto reports it and leaves it as it
-	// ran.
+	// checksum than its script has now, and, by its row's name
+	// statement/<name>, every Once statement whose text changed after it
+	// ran; Auto reports each and leaves it as it ran.
 	Changed []string
 	// Pending is what Auto would apply for the owner, its hand-written
-	// migrations first; empty when Newer. When Refusal is set Auto applies
+	// migrations first and its statements and steps last; empty when Newer. When Refusal is set Auto applies
 	// none of it.
 	Pending Changes
 	// Findings is what the plan found besides its changes, refusals

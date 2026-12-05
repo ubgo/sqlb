@@ -63,7 +63,8 @@ func ordersDef() definedTable {
 }
 
 // validSet is two owners every rule accepts, using every field validation
-// reads: engines, a migration, and a hint of every kind.
+// reads: engines, a migration, a hint of every kind, and a statement of every
+// kind and script, each covering the engines its owner runs on.
 func validSet() []Contribution {
 	return []Contribution{
 		{
@@ -74,12 +75,21 @@ func validSet() []Contribution {
 				RenameColumn(sqlb.Col[string](widgetsT, "title"), "name"),
 			},
 			Retired: []Retirement{RetireTable(sqlb.Table{Name: "widget_tags"}), RetireColumn(widgetsT, "legacy")},
+			Statements: []Statement{
+				Once("backfill_titles", backfillTitles()),
+				OnChange("widgets_view", Postgres(sqlText("CREATE OR REPLACE VIEW PG")), SQLite(sqlText("CREATE VIEW LITE"))),
+				Step("index_titles", 1, noStep),
+			},
 		},
 		{
 			Owner: "acme/orders", Generation: 1, Tables: []Table{ordersDef()},
 			Migrations: []Migration{{Name: "0001_seed"}, {Owner: "acme/orders", Name: "0002_backfill"}},
 			Renames:    []Rename{RenameConstraint(ddl.TableConstraint{Table: ordersT, Name: "orders_id_ok"}, "orders_id_check")},
 			Retired:    []Retirement{RetireIndex(ordersT, "orders_by_day"), RetireConstraint(ddl.TableConstraint{Table: ordersT, Name: "orders_old_ck"})},
+			Statements: []Statement{
+				Once("seed_orders", Raw(EnginePostgres, "INSERT PG"), Raw(EngineSQLite, "INSERT LITE"), Raw(EngineMySQL, "INSERT MY")),
+				OnChange("orders_view", Portable(sqlText("CREATE VIEW EVERY"))),
+			},
 		},
 	}
 }
@@ -202,6 +212,26 @@ func refusalCases() []refusalCase {
 			d.script = ddl.Script{{SQL: "create  unique index\tconcurrently if not exists orders_x on orders (id)"}}
 			return d
 		}), owner: "acme/orders", object: `table "orders": builds an index CONCURRENTLY`},
+		{name: "a zero statement", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Statement{}) }), owner: "acme/widgets", object: "a Statement not made by"},
+		{name: "a statement with no name", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, Once("", Portable(sqlText("X")))) }), owner: "acme/orders", object: `statement "": a statement needs a name`},
+		{name: "a name with a slash", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, Step("labels/v2", 1, noStep)) }), owner: "acme/orders", object: `step "labels/v2": its name holds "/"`},
+		{name: "a name twice", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Step("widgets_view", 1, noStep)) }), owner: "acme/widgets", object: `step "widgets_view": another statement or step`},
+		{name: "a statement with no script", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, OnChange("empty")) }), owner: "acme/orders", object: `statement "empty": it has no script`},
+		{name: "a script from a nil builder", rule: "statements", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("half", Portable(sqlText("X")), Postgres(nil)))
+		}), owner: "acme/orders", object: `statement "half": script 2 was not made by`},
+		{name: "empty raw text", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, Once("blank", Raw(EnginePostgres, ""))) }), owner: "acme/orders", object: `statement "blank": script 1 was not made by`},
+		{name: "a step at version 0", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Step("zero", 0, noStep)) }), owner: "acme/widgets", object: `step "zero": its version is 0`},
+		{name: "a step with no function", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Step("none", 1, nil)) }), owner: "acme/widgets", object: `step "none": a Step with no function`},
+		{name: "a statement missing an engine the owner runs on", rule: "statement engines", change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, OnChange("pg_only", Postgres(sqlText("CREATE FUNCTION"))))
+		}), owner: "acme/widgets", object: `statement "pg_only": it has no script for sqlite`},
+		{name: "every engine when Engines is empty", rule: "statement engines", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("two_of_three", Raw(EnginePostgres, "A"), Raw(EngineSQLite, "B")))
+		}), owner: "acme/orders", object: `statement "two_of_three": it has no script for mysql`},
+		{name: "a raw script for an unknown engine", rule: "statement engines", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("misspelt", Portable(sqlText("X")), Raw("postgresql", "Y")))
+		}), owner: "acme/orders", object: `statement "misspelt": script 2 is for engine "postgresql"`},
 	}
 }
 
@@ -307,6 +337,14 @@ func TestValidateContributions_StopsWhereNothingCanBeRead(t *testing.T) {
 	got := refusals(err)
 	if len(got) != 2 || got[0].object != "table 1" || got[0].reason != "a nil table" || got[1].object != "table 2" || got[1].reason != "boom" {
 		t.Fatalf("refusals = %v, want the nil table and the failing Describe, nothing else", got)
+	}
+	// A statement that does not render for the run's engine stops it too:
+	// what would run is unknown. One for another engine is not rendered.
+	cs = validSet()
+	cs[1].Statements = append(cs[1].Statements, Once("broken", Postgres(failingBuilder{}), Portable(sqlText("X"))), Once("elsewhere", SQLite(failingBuilder{}), Portable(sqlText("X"))))
+	_, err = validateContributions(pgRun, cs)
+	if got := refusals(err); len(got) != 1 || got[0].rule != "renders" || got[0].owner != "acme/orders" || got[0].object != `statement "broken"` || !strings.Contains(got[0].reason, "script 1: boom") {
+		t.Fatalf("refusals = %v, want the statement that does not render, nothing else", got)
 	}
 }
 

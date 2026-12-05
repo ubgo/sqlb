@@ -41,8 +41,9 @@ const fileHeader = "# Each owner's generation and state checksum, per engine, wr
 //
 // It records, in file, one line per owner and engine: the owner, the engine
 // d names, the contribution's Generation and its state checksum
-// (Contribution.StateChecksum). Lines of other engines are left as they are,
-// so one file serves a library tested on several engines; for d's engine the
+// (Contribution.StateChecksum, over its tables, hints and statements). Lines
+// of other engines are left as they are, so one file serves a library tested
+// on several engines; for d's engine the
 // file must record exactly the owners in cs, so a test passes every
 // contribution the library makes. It fails the test:
 //

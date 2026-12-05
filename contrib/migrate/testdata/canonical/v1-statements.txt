@@ -1,0 +1,10 @@
+sqlb-def 1
+engine "postgres"
+table "widgets" primary_key ["id"]
+table "widgets" column "id" type "bigint"
+table "widgets" column "title" type "text"
+table "widgets" index "widgets_by_title" columns ["title"]
+statement "a_seed" once true
+statement "backfill_titles" once true
+step "index_labels" version "2"
+statement "orders_total_fn" on_change "3cf36ebdc614630bb5beef6c9c3999e6298ea4de9670bf5e3a9446fb20135ec6"
