@@ -30,8 +30,9 @@ import (
 //
 // Every difference is either a change, a refusal or a finding:
 //
-//   - A change is a kind the engine makes (changeEngines). In this release
-//     that is creating a table and adding a column.
+//   - A change is a kind the engine makes (changeEngines): creating a table
+//     and adding a column on every engine, and adding, rebuilding and
+//     replacing an index on Postgres (plan_index.go).
 //   - A refusal stops the owner's plan: a NOT NULL column with no default,
 //     an object declared for the first time whose live shape differs, an
 //     index that would duplicate an undeclared one, a change of identity,
@@ -221,7 +222,7 @@ func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 		p.refuse(tp, fmt.Sprintf("the primary key is %s in the database and %s declared; migrate never changes a primary key", cols(lt.PrimaryKey), cols(t.desc.PrimaryKey)), nil)
 	}
 	p.compareColumns(t, lt)
-	p.compareIndexes(t.desc, lt)
+	p.compareIndexes(t, lt)
 	p.compareForeignKeys(t.desc, lt)
 	if p.reads.checks {
 		p.compareChecks(t.desc, lt)
@@ -426,9 +427,12 @@ func generatedText(g schema.Generated) string {
 func cols(c []string) string { return "(" + strings.Join(c, ", ") + ")" }
 
 // compareIndexes matches the declared indexes and engine indexes by name and
-// the database's by what it reports.
-func (p *planner) compareIndexes(t schema.Table, lt catalog.Table) {
-	tp := tablePath(t)
+// the database's by what it reports. A missing index is added, an invalid one
+// rebuilt, and one that differs from the owner's last declaration replaced
+// (plan_index.go); a temporary index an interrupted replace left is dropped
+// by the change of the index it was built for.
+func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
+	tp := tablePath(t.desc)
 	liveByName := map[string]schema.Index{}
 	for _, ix := range lt.Indexes {
 		liveByName[ix.Name] = ix
@@ -443,6 +447,17 @@ func (p *planner) compareIndexes(t schema.Table, lt catalog.Table) {
 	}
 	exists := func(name string) bool { _, ok := liveByName[name]; return ok || engineNames[name] }
 	matched := map[string]bool{}
+	// leftover is the temporary index an interrupted replace of the index
+	// named name left, if the database has one; it is matched, so it is never
+	// judged undeclared, only dropped by the index's own change.
+	leftover := func(name string) string {
+		tmp := temporaryIndexName(name)
+		if !exists(tmp) || p.engine != render.DialectPostgres {
+			return ""
+		}
+		matched[tmp] = true
+		return tmp
+	}
 	// SQLite names no unique constraint; it reports the index behind one as
 	// sqlite_autoindex_<table>_<n>, matched by its columns.
 	autoIndexFor := func(ix schema.Index) (string, bool) {
@@ -456,8 +471,8 @@ func (p *planner) compareIndexes(t schema.Table, lt catalog.Table) {
 		}
 		return "", false
 	}
-	var missing []schema.Index
-	for _, ix := range sortedIndexes(t.Indexes) {
+	var missing []indexChange
+	for _, ix := range sortedIndexes(t.desc.Indexes) {
 		ip := tp + " index " + quote(ix.Name)
 		name := ix.Name
 		if !exists(name) {
@@ -469,25 +484,28 @@ func (p *planner) compareIndexes(t schema.Table, lt catalog.Table) {
 					p.notPlanned(ChangeRenameIndex, ip, fmt.Sprintf("the database has it as %q", old))
 					continue
 				}
-				missing = append(missing, ix)
+				missing = append(missing, indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: "the database does not have it", leftover: leftover(ix.Name)})
 				continue
 			}
 		}
 		matched[name] = true
 		if invalid[name] {
-			p.notPlanned(ChangeRebuildIndex, ip, "the database holds it invalid, left by a failed concurrent build")
+			p.planIndex(indexChange{kind: ChangeRebuildIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: "the database holds it invalid, left by a failed concurrent build", leftover: leftover(ix.Name)})
 			continue
 		}
-		li, plain := liveByName[name]
-		if !plain {
-			p.differs(ip, ChangeReplaceIndex, "the database's index has an expression key")
-			continue
+		what, differs := "the database's index has an expression key", true
+		if li, plain := liveByName[name]; plain {
+			what, differs = p.indexDifference(t.desc, ix, li, ip)
 		}
-		if what, ok := p.indexDifference(t, ix, li, ip); ok {
-			p.differs(ip, ChangeReplaceIndex, what)
+		switch {
+		case !differs:
+		case !p.prev.declares(ip):
+			p.adopting(ip, what)
+		default:
+			p.planIndex(indexChange{kind: ChangeReplaceIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: what, leftover: leftover(ix.Name)})
 		}
 	}
-	for _, ix := range sortedEngineIndexes(t.EngineIndexes) {
+	for _, ix := range sortedEngineIndexes(t.desc.EngineIndexes) {
 		ip := tp + " engine_index " + quote(ix.Name)
 		if !exists(ix.Name) {
 			if old, ok := p.oldIndexName(ip, exists); ok {
@@ -495,22 +513,21 @@ func (p *planner) compareIndexes(t schema.Table, lt catalog.Table) {
 				p.notPlanned(ChangeRenameIndex, ip, fmt.Sprintf("the database has it as %q", old))
 				continue
 			}
-			p.notPlanned(ChangeAddIndex, ip, "the database does not have it")
+			p.planIndex(indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, path: ip, why: "the database does not have it", leftover: leftover(ix.Name)})
 			continue
 		}
 		matched[ix.Name] = true
 		if invalid[ix.Name] {
-			p.notPlanned(ChangeRebuildIndex, ip, "the database holds it invalid, left by a failed concurrent build")
+			p.planIndex(indexChange{kind: ChangeRebuildIndex, t: t, name: ix.Name, path: ip, why: "the database holds it invalid, left by a failed concurrent build", leftover: leftover(ix.Name)})
 		}
 	}
 	undeclared := p.undeclaredIndexes(lt, matched)
-	for _, ix := range missing {
-		ip := tp + " index " + quote(ix.Name)
-		if dup, ok := p.sameShape(t, ix, undeclared); ok {
-			p.refuse(ip, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; building %q would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, %q)", dup, ix.Name, dup), nil)
+	for _, c := range missing {
+		if dup, ok := p.sameShape(t.desc, *c.desc, undeclared); ok {
+			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; building %q would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, %q)", dup, c.name, dup), nil)
 			continue
 		}
-		p.notPlanned(ChangeAddIndex, ip, "the database does not have it")
+		p.planIndex(c)
 	}
 	retired := p.h.retired[tp+" index"]
 	for _, name := range undeclaredNames(lt, undeclared, matched) {

@@ -233,9 +233,9 @@ func (s engineSupport) on(engine string) support {
 var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateTable:        {supportRuns, supportRuns, supportRuns},
 	ChangeAddColumn:          {supportRuns, supportRuns, supportRuns},
-	ChangeAddIndex:           {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeRebuildIndex:       {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeReplaceIndex:       {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
+	ChangeAddIndex:           {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeRebuildIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeReplaceIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeSetDefault:         {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeDropDefault:        {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeSetNotNull:         {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},

@@ -311,6 +311,58 @@ var diffCases = []diffCase{
 		lt.InvalidIndexes = []catalog.InvalidIndex{{Name: byName, Ready: true}}
 		return c, snapshot(f, lt), noCanon, recordedState{}
 	}},
+	{name: "a missing unique partial index, built concurrently", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(indexedWidgets(nil, pg.CreateIndex(pg.Index{Name: "widgets_sku"}, widgetsT).Unique().Concurrently().OnColumns(wSku).Where(sqlb.IsNotNull(wColor))))
+		lt := liveOf(t, f, indexedWidgets(nil))
+		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "a missing index, its temporary name left by an interrupted replace", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Indexes[0].Name = temporaryIndexName(byName)
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a recorded index whose columns changed: replaced", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(indexedWidgets(nil, pg.CreateIndex(pg.Index{Name: "widgets_by_sku"}, widgetsT).OnColumns(wSku, wColor)))
+		lt := liveOf(t, f, indexedWidgets(nil, pg.CreateIndex(pg.Index{Name: "widgets_by_sku"}, widgetsT).OnColumns(wSku)))
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a recorded concurrent index made unique, its interrupted replace left behind", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(indexedWidgets(nil, pg.CreateIndex(pg.Index{Name: "widgets_by_sku"}, widgetsT).Unique().Concurrently().OnColumns(wSku)))
+		lt := liveOf(t, f, indexedWidgets(nil, pg.CreateIndex(pg.Index{Name: "widgets_by_sku"}, widgetsT).OnColumns(wSku)))
+		lt.Indexes = append(lt.Indexes, schema.Index{Name: "widgets_by_sku_sqlb_new", Columns: []string{"sku"}, Unique: true})
+		lt.InvalidIndexes = []catalog.InvalidIndex{{Name: "widgets_by_sku_sqlb_new"}}
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "engine indexes: one missing, one invalid", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(indexedWidgets(nil,
+			pg.CreateIndex(pg.Index{Name: "widgets_lower_name"}, widgetsT).On(pg.IndexExpr(sqlb.Lower(wName))),
+			pg.CreateIndex(pg.Index{Name: "widgets_lower_sku"}, widgetsT).Concurrently().On(pg.IndexExpr(sqlb.Lower(wSku)))))
+		lt := liveOf(t, f, indexedWidgets(nil))
+		lt.EngineIndexes = []schema.EngineIndexRef{{Name: "widgets_lower_sku"}}
+		lt.InvalidIndexes = []catalog.InvalidIndex{{Name: "widgets_lower_sku", Ready: false}}
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a missing UNIQUE constraint: added as a constraint", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(indexedWidgets([]ddl.TableClause[pg.Dialect]{pg.Unique(ddl.TableConstraint{Table: widgetsT, Name: "widgets_sku_key"}, wSku)}))
+		return c, snapshot(f, liveOf(t, f, indexedWidgets(nil))), noCanon, recordedState{}
+	}},
+	{name: "a recorded UNIQUE constraint whose columns changed: refused", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(indexedWidgets([]ddl.TableClause[pg.Dialect]{pg.Unique(ddl.TableConstraint{Table: widgetsT, Name: "widgets_sku_key"}, wSku, wColor)}))
+		lt := liveOf(t, f, indexedWidgets([]ddl.TableClause[pg.Dialect]{pg.Unique(ddl.TableConstraint{Table: widgetsT, Name: "widgets_sku_key"}, wSku)}))
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a missing index on a table that is not the engine's builder: refused", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		w := f.widgets(nil)
+		script, err := w.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := widgetsOwner(definedTable{t: describe(t, w), d: f.d, script: script})
+		lt := liveOf(t, f, w)
+		lt.Indexes = nil
+		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
 	{name: "a renamed column whose old name the database has", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
 		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wColor)}))
 		c.Renames = []Rename{RenameColumn(wColor, "colour")}
@@ -366,6 +418,13 @@ var diffCases = []diffCase{
 	}},
 }
 
+// indexedWidgets is widgets on Postgres with a colour and a sku, the given
+// clauses and the given indexes in place of the fixture's index on its name.
+func indexedWidgets(clauses []ddl.TableClause[pg.Dialect], ixs ...ddl.CarriedIndex[pg.Dialect]) Table {
+	return pg.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wName), ddl.Column(wColor), ddl.Column(wSku)).
+		Clause(append([]ddl.TableClause[pg.Dialect]{pg.PrimaryKey(wID)}, clauses...)...).Index(ixs...)
+}
+
 // partialIndex is widgets on Postgres with a partial index on its colour,
 // the database's table holding the same index with the predicate as an
 // engine might reprint it, NOT (color IS NULL), which no text comparison
@@ -416,6 +475,9 @@ func changeLine(c change) string {
 	b.WriteString("] " + strconv.Quote(c.detail))
 	if c.table != "" {
 		b.WriteString(" locks " + c.table)
+	}
+	if c.check != nil {
+		b.WriteString(" (data check)")
 	}
 	for _, st := range c.script {
 		b.WriteString("\n    " + st.SQL)
@@ -520,23 +582,26 @@ func TestDiff_RefusesADuplicateOfAnUndeclaredIndex(t *testing.T) {
 
 // TestDiff_NotInPhase1OnSQLiteAndMySQL pins decision A21: on SQLite and
 // MySQL every kind but creating a table and adding a column is refused with
-// ErrNotInPhase1, naming the engine.
+// ErrNotInPhase1, naming the engine, while Postgres makes it: a missing index
+// is planned there and refused on the other two.
 func TestDiff_NotInPhase1OnSQLiteAndMySQL(t *testing.T) {
 	for _, f := range fixtures {
 		c := widgetsOwner(f.widgets(nil))
 		lt := liveOf(t, f, c.Tables[0])
 		lt.Indexes = slices.DeleteFunc(lt.Indexes, func(ix schema.Index) bool { return ix.Name == byName })
-		_, findings := diff(ownedOf(t, c), snapshot(f, lt), noCanon, recordedState{}, Config{Dialect: f.d})
+		changes, findings := diff(ownedOf(t, c), snapshot(f, lt), noCanon, recordedState{}, Config{Dialect: f.d})
+		if f.engine == render.DialectPostgres {
+			if len(findings) != 0 || len(changes) != 1 || changes[0].changeKind != ChangeAddIndex {
+				t.Errorf("postgres: the missing index is not planned alone: %v %v", changes, findings)
+			}
+			continue
+		}
 		i := slices.IndexFunc(findings, func(fi Finding) bool { return fi.Refused && strings.Contains(fi.Object, byName) })
 		if i < 0 {
 			t.Fatalf("%s: the missing index was not refused: %v", f.engine, findings)
 		}
-		inPhase1 := !errors.Is(findings[i].Err, ErrNotInPhase1)
-		if want := f.engine == render.DialectPostgres; inPhase1 != want {
-			t.Errorf("%s: errors.Is(ErrNotInPhase1) = %v, want %v: %s", f.engine, !inPhase1, !want, findings[i])
-		}
-		if f.engine != render.DialectPostgres && !strings.Contains(findings[i].Message, f.engine) {
-			t.Errorf("%s: the refusal does not name the engine: %s", f.engine, findings[i])
+		if !errors.Is(findings[i].Err, ErrNotInPhase1) || !strings.Contains(findings[i].Message, f.engine) {
+			t.Errorf("%s: the refusal is not ErrNotInPhase1 naming the engine: %s", f.engine, findings[i])
 		}
 	}
 }

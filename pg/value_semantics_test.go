@@ -384,6 +384,7 @@ var ddlBuilders = map[string][]struct {
 		}},
 		{"Where", vsIndexReady, func(b scriptBuilder) scriptBuilder { return b.(*pg.CreateIndexReady).Where(sqlb.Eq(vsA, 1)) }},
 		{"NullsNotDistinct", vsIndexReady, func(b scriptBuilder) scriptBuilder { return b.(*pg.CreateIndexReady).NullsNotDistinct() }},
+		{"Named", vsIndexReady, func(b scriptBuilder) scriptBuilder { return b.(*pg.CreateIndexReady).Named(vsIndex2) }},
 	},
 	"RenameIndexStatement": {
 		{"IfExists", func() scriptBuilder { return pg.RenameIndex(vsIndex, vsIndex2) }, func(b scriptBuilder) scriptBuilder { return b.(*pg.RenameIndexStatement).IfExists() }},

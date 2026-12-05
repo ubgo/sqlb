@@ -127,6 +127,23 @@ DROP INDEX CONCURRENTLY IF EXISTS "auth"."b"`
 	}
 }
 
+// TestIndexes_NamedChangesOnlyTheName builds one declaration under a second
+// name: everything but the name is written as before, and the original still
+// builds under its own.
+func TestIndexes_NamedChangesOnlyTheName(t *testing.T) {
+	ix := pg.CreateIndex(pg.Index{Schema: "auth", Name: "users_email_key"}, tUsers).Unique().Concurrently().
+		On(pg.IndexKey(tEmail)).Include(oStatCol).Where(sqlb.IsNotNull(tEmail))
+	got := buildAll(t, ix.Named(pg.Index{Schema: "auth", Name: "users_email_key_sqlb_new"}), ix)
+	want := `CREATE UNIQUE INDEX CONCURRENTLY "users_email_key_sqlb_new" ON "auth"."users" ("email") INCLUDE ("status") WHERE "email" IS NOT NULL
+CREATE UNIQUE INDEX CONCURRENTLY "users_email_key" ON "auth"."users" ("email") INCLUDE ("status") WHERE "email" IS NOT NULL`
+	if got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	if n := ix.Named(pg.Index{Name: "x"}).IndexName(); n != "x" {
+		t.Errorf("IndexName of the renamed copy is %q", n)
+	}
+}
+
 // TestIndexes_ConcurrentlyIsNotTransactional pins the flag a runner reads.
 func TestIndexes_ConcurrentlyIsNotTransactional(t *testing.T) {
 	for name, b := range map[string]interface{ Build() (ddl.Script, error) }{
