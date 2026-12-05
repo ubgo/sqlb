@@ -76,6 +76,27 @@ func TestExpr_TypeSafetySurvivesTheSplit(t *testing.T) {
 	}
 }
 
+// TestEqExpr_NullableForeignKeyJoinsItsKey pins the optional reference's
+// join: a Col[*int64] foreign key compared with the Col[int64] key through
+// Nullable renders the plain column comparison, the view changing the Go type
+// and not the SQL, and Nullable keeps the column's name and table for a tool
+// listing the columns a statement touches.
+func TestEqExpr_NullableForeignKeyJoinsItsKey(t *testing.T) {
+	widgets := expr.Table{Name: "widgets", Alias: "w"}
+	widgetID := expr.Col[int64](widgets, "id")
+	widget := expr.Col[*int64](expr.Table{Name: "orders", Alias: "o"}, "widget_id")
+	key := expr.Nullable(widgetID)
+
+	var b strings.Builder
+	expr.EqExpr(widget, key).WriteSQL(&b, render.NewArgs(postgres.Dialect{}))
+	if want := `"o"."widget_id" = "w"."id"`; b.String() != want {
+		t.Fatalf("got %s, want %s", b.String(), want)
+	}
+	if key.Name() != "id" || key.Table() != widgets {
+		t.Fatalf("Nullable lost the column: %q of %+v", key.Name(), key.Table())
+	}
+}
+
 // TestUpper_Renders pins the core upper() beside lower().
 func TestUpper_Renders(t *testing.T) {
 	a := render.NewArgs(postgres.Dialect{})

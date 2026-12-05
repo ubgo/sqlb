@@ -106,6 +106,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 - `examples/prefixed/widgets` and [`docs/declare-once.md`](docs/declare-once.md): a library whose tables are written once under a run-time prefix, with its declaration, hand-written numbered migrations on the `contrib/migrate` ledger, `vet.CheckTables` against the declaration, and `ON CONFLICT`, `RETURNING` and `FOR UPDATE` queries, executed on SQLite and Postgres 17 in `contrib/vet/enginetest`, including adopting a database an earlier release created with `CREATE TABLE IF NOT EXISTS` strings. The page ends with the recipe for converting such a module.
 
+### Documented
+
+- **A nullable foreign key pairs with the non-null key it references through `sqlb.Nullable`, now said where it is looked for.** The most common optional reference, an order that may name a widget, is a `Col[*int64]` referencing a `Col[int64]` key; `RefPair` and `References` (in `pg`, `sqlite` and `mysql`) and the join family `EqExpr` take one Go type, and nothing said that `pg.RefPair(orders.WidgetID, sqlb.Nullable(widgets.ID))` and `sqlb.EqExpr(orders.WidgetID, sqlb.Nullable(widgets.ID))` already compile while a key of another base type does not, so the `contrib/migrate` example avoided the case. Their doc comments and the `pg`, `sqlite`, `ddl`, `mysql` and `expr` pages say it now, the example's plugin declares an optional reference, `examples/typecheck` refuses a mismatched base type, and the engine tests show a `NULL` reference accepted and a dangling one refused on Postgres 17 and 18 and SQLite. No API changed.
+
 ## [contrib modules, 2026-11-10]
 
 `contrib/migrate/v0.1.1`, `contrib/structbind/v0.1.1`, `contrib/driver-sqlite/v0.1.1`, `contrib/driver-pgx/v0.1.1`, `contrib/driver-mysql/v0.1.1`, `contrib/vet/v0.1.2` and the new `contrib/vet/cmd/sqlb` module. No change to any library's Go code ([#4](https://github.com/ubgo/sqlb/issues/4)).

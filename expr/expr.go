@@ -187,6 +187,11 @@ func Literal[T any](sql string) Expr[T] {
 // The same physical column is non-null under an INNER join and nullable under
 // a LEFT join. Discovered when an integration test failed with "couldn't
 // convert <nil> into type time.Time", a failure no test over SQL text catches.
+//
+// It is also how a nullable column meets the key it references: a Col[*T]
+// foreign key compares with Nullable(key) in a join, and pairs with it in an
+// engine's RefPair or References. Every value of T is a value of *T, so the
+// widening needs no promise, unlike AssertNotNull.
 func Nullable[T any](e Expr[T]) Expr[*T] {
 	return Expr[*T](e)
 }

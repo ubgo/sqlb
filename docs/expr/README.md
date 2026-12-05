@@ -112,7 +112,7 @@ Also available: `NotEq`, `Less`, `LessEq`, `GreaterEq`, `In`, `NotIn`, `IsNull`,
 
 ### Comparing two expressions
 
-The `*Expr` forms compare two expressions rather than an expression and a value, and both sides share `T`, so a join between a string column and a bool column does not compile. The family is `EqExpr`, `NotEqExpr`, `LessExpr`, `LessEqExpr`, `GreaterExpr` and `GreaterEqExpr`.
+The `*Expr` forms compare two expressions rather than an expression and a value, and both sides share `T`, so a join between a string column and a bool column does not compile. The family is `EqExpr`, `NotEqExpr`, `LessExpr`, `LessEqExpr`, `GreaterExpr` and `GreaterEqExpr`. A nullable foreign key, a `Col[*int64]`, joins the `Col[int64]` key it references with `Nullable` on the key's side: `expr.EqExpr(OrderWidget, expr.Nullable(WidgetID))`.
 
 ```go
 expr.NotEqExpr(UserID, InvUserID)               // "u"."id" <> "i"."user_id"
@@ -343,7 +343,7 @@ The same physical column is non-null under an inner join and nullable under a le
 optional := expr.Nullable(UserEmail)   // expr.Expr[*string]
 ```
 
-Binding `optional` to a `*string` compiles; binding it to a `string` does not. `AssertNotNull` is the opposite, and it is a promise the author makes.
+Binding `optional` to a `*string` compiles; binding it to a `string` does not. `AssertNotNull` is the opposite, and it is a promise the author makes. `Nullable` is not: every value of `T` is a value of `*T`. That is also how a nullable foreign key meets the key it references, in a join and in an engine's `RefPair` or `References`.
 
 ## Aggregates and functions
 

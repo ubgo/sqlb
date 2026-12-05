@@ -55,6 +55,12 @@ func GreaterEq[T any](e Expr[T], v T) Predicate { return compareExpr{e, OpGreate
 // EqExpr compares two expressions of the same Go type. It is the join
 // condition, and it is where the compiler earns its keep: a join between a
 // string column and a bool column does not compile.
+//
+// A nullable foreign key, a Col[*T], joins the Col[T] key it references
+// through Nullable on the key's side: EqExpr(orders.WidgetID,
+// Nullable(widgets.ID)). The widening is true of every value the key holds,
+// and a key of another base type still does not compile. The rest of the
+// family takes the same spelling.
 func EqExpr[T any](left, right Expr[T]) Predicate { return compareExpr{left, OpEq, right} }
 
 // NotEqExpr renders left <> right.

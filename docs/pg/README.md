@@ -32,6 +32,7 @@ That ratio is the universality rule working rather than a problem. A construct l
 - [Range, shell and base types](#range-shell-and-base-types)
 - [The ALTER forms a migration needs](#the-alter-forms-a-migration-needs)
 - [The forms inside a statement](#the-forms-inside-a-statement)
+- [An optional reference](#an-optional-reference)
 - [Named string types: which are closed](#named-string-types-which-are-closed)
 - [Reference](#reference)
 
@@ -440,6 +441,22 @@ Beside them are the forms that had no spelling at all: `Constraint()` for a trig
 **What the server refuses is measured, not read.** `ALTER EXTENSION ... ADD` accepted an `Index` and a `Statistics` here for a few hours, and both render perfectly; Postgres refuses both with "cannot add an object of this type to an extension". Neither is an `ExtensionMember` now, and `DependsOnExtension` is the form that does work for them. Two more measured rules live in their doc comments: a column's `STORAGE` is dropped in silence when the column is inherited, so set it on the parent, and a collation's recorded `Version` may only be given where the provider reports one, which ICU always does and the libc `C` locale never does.
 
 `CreateTableAs` also arrived in that pass. It had been classified as the operator's on the reading that a table with no declaration is not a library's — but SQLite and MySQL both build it, which made that a difference between engines rather than a decision, and a summary table rebuilt from a query is exactly a library's.
+
+## An optional reference
+
+A foreign key that may be empty is a nullable column, and a nullable column is a pointer: `Col[*int64]`. The key it references is `NOT NULL`, a `Col[int64]`. `RefPair` and `References` take two columns of one Go type, so the pair is written with `sqlb.Nullable` on the key's side, which views the key as `*int64` without changing the SQL:
+
+```go
+var (
+	OrderWidget = sqlb.Col[*int64](Orders, "widget_id") // NULL when the order names no widget
+	WidgetID    = sqlb.Col[int64](Widgets, "id")
+)
+
+pg.ForeignKey(OrdersWidgetFK, pg.RefPair(OrderWidget, sqlb.Nullable(WidgetID))).OnDelete(pg.RefSetNull)
+// CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") ON DELETE SET NULL
+```
+
+The widening is true of every value the key holds, so unlike `sqlb.AssertNotNull` it is not a promise, and a key of another base type still does not compile: a nullable integer paired with `sqlb.Nullable` of a text key is a line in `examples/typecheck`. The column stays nullable in the table and in its description. A join over the same reference takes the same spelling, `sqlb.EqExpr(OrderWidget, sqlb.Nullable(WidgetID))`. Postgres accepts the `NULL` and refuses a widget that does not exist, which `contrib/driver-pgx`'s engine tests run on 17 and 18, and `contrib/migrate`'s example application declares one.
 
 ## Named string types: which are closed
 
