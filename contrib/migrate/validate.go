@@ -119,6 +119,9 @@ type validation struct {
 	engine string
 	limit  identifierLimit
 	owners []owned
+	// legacy is every owner Config.Legacy names an old ledger of, whose
+	// hand-written migrations are in the database rather than in its code.
+	legacy map[string]bool
 }
 
 // rules are validation's rules, in the order their refusals are reported.
@@ -141,6 +144,7 @@ var rules = []struct {
 	{"concurrent if not exists", checkConcurrentIfNotExists},
 	{"statements", checkStatements},
 	{"statement engines", checkStatementEngines},
+	{"done by", checkDoneBy},
 }
 
 // validateContributions checks contributions for a run against cfg.Dialect, returning
@@ -155,7 +159,10 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: Config.Dialect is %s; migrate runs on postgres, sqlite and mysql", errInvalidContribution, engine)
 	}
-	v := &validation{engine: engine, limit: limit}
+	v := &validation{engine: engine, limit: limit, legacy: map[string]bool{}}
+	for _, f := range cfg.Legacy {
+		v.legacy[f.Owner] = true
+	}
 	var errs []error
 	for i, c := range cs {
 		o := owned{c: c, label: c.Owner}
@@ -681,6 +688,50 @@ func checkStatementEngines(v *validation) []refusal {
 				if !covered && e.known() {
 					out = append(out, refusal{owner: o.label, object: s.path(), reason: fmt.Sprintf("it has no script for %s, which the owner runs on; give it one, or list the engines the owner runs on in Contribution.Engines", e)})
 				}
+			}
+		}
+	}
+	return out
+}
+
+// checkDoneBy refuses a DoneBy that could never tell a done statement from
+// one to run: on an OnChange statement or a step, which run again by design,
+// so no migration can have done their work for good; an empty migration
+// name, or one named twice; and a name the owner cannot have had, because
+// it lists no migration of that name in Contribution.Migrations and
+// Config.Legacy names no old ledger of the owner's, the only places its
+// hand-written migrations can be. A name in an old ledger cannot be checked
+// before the database is read; the plan refuses one the ledger does not
+// record when it records others (doneByChange). A statement not made by a
+// constructor is left to checkStatements.
+func checkDoneBy(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		listed := map[string]bool{}
+		for _, m := range o.c.Migrations {
+			listed[m.Name] = true
+		}
+		for _, st := range o.statements {
+			s := st.s
+			if len(s.doneBy) == 0 || s.kind == 0 {
+				continue
+			}
+			refuse := func(reason string) { out = append(out, refusal{owner: o.label, object: s.path(), reason: reason}) }
+			if s.kind != runOnce {
+				refuse("DoneBy is for a Once statement: an OnChange statement runs again when its text changes and a step when its version is raised, so no migration can have done their work for good")
+				continue
+			}
+			seen := map[string]bool{}
+			for _, m := range s.doneBy {
+				switch {
+				case m == "":
+					refuse("DoneBy names a migration with no name")
+				case seen[m]:
+					refuse(fmt.Sprintf("DoneBy names migration %q twice", m))
+				case !listed[m] && !v.legacy[o.c.Owner]:
+					refuse(fmt.Sprintf("DoneBy names migration %q, which the owner never had: Contribution.Migrations lists none of that name and Config.Legacy names no old ledger of the owner's", m))
+				}
+				seen[m] = true
 			}
 		}
 	}

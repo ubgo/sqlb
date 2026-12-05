@@ -232,8 +232,28 @@ func refusalCases() []refusalCase {
 		{name: "a raw script for an unknown engine", rule: "statement engines", change: set(1, func(c *Contribution) {
 			c.Statements = append(c.Statements, Once("misspelt", Portable(sqlText("X")), Raw("postgresql", "Y")))
 		}), owner: "acme/orders", object: `statement "misspelt": script 2 is for engine "postgresql"`},
+		{name: "done by on an OnChange", rule: "done by", cfg: legacyRun, change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, OnChange("orders_fn", Portable(sqlText("CREATE FUNCTION"))).DoneBy("0002_backfill"))
+		}), owner: "acme/orders", object: `statement "orders_fn": DoneBy is for a Once statement`},
+		{name: "done by on a step", rule: "done by", cfg: legacyRun, change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Step("fill_tags", 1, noStep).DoneBy("0012_fill_tags"))
+		}), owner: "acme/widgets", object: `step "fill_tags": DoneBy is for a Once statement`},
+		{name: "done by a migration with no name", rule: "done by", cfg: legacyRun, change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("fill_tags", Portable(sqlText("UPDATE"))).DoneBy(""))
+		}), owner: "acme/widgets", object: `statement "fill_tags": DoneBy names a migration with no name`},
+		{name: "done by one migration twice", rule: "done by", cfg: legacyRun, change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("fill_tags", Portable(sqlText("UPDATE"))).DoneBy("0012_fill_tags").DoneBy("0012_fill_tags"))
+		}), owner: "acme/widgets", object: `statement "fill_tags": DoneBy names migration "0012_fill_tags" twice`},
+		{name: "done by a migration the owner never had", rule: "done by", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("fill_orders", Portable(sqlText("UPDATE"))).DoneBy("0002_backfill", "0003_fill_orders"))
+		}), owner: "acme/orders", object: `statement "fill_orders": DoneBy names migration "0003_fill_orders", which the owner never had`},
 	}
 }
+
+// legacyRun is a Postgres run whose Config.Legacy names acme/widgets' and
+// acme/orders' old ledgers, so a DoneBy may name a migration only the
+// database knows.
+var legacyRun = Config{Dialect: postgres.Dialect{}, Legacy: []LegacyLedger{{Owner: "acme/widgets"}, {Owner: "acme/orders"}}}
 
 func TestValidateContributions_EveryRuleRefusesItsCase(t *testing.T) {
 	for _, c := range refusalCases() {

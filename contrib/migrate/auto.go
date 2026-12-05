@@ -676,7 +676,7 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	}
 	// The owner's statements and steps run after its tables, in the order
 	// written, so a backfill finds the columns it fills.
-	stmts, changed, stmtFindings := statementChanges(o, p.rows)
+	stmts, changed, stmtFindings := statementChanges(o, p.rows, recorded, p.migrations)
 	changes = append(changes, stmts...)
 	p.changed = append(p.changed, changed...)
 	findings = append(findings, stmtFindings...)

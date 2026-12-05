@@ -76,6 +76,15 @@ type change struct {
 	// again: its row exists, and is updated rather than inserted, since the
 	// row is named by the statement and the primary key holds one per name.
 	replaces bool
+	// doneBy is the hand-written migration that already did a Once
+	// statement's work, which the ledger records: the change runs nothing
+	// and records the statement's row, checksummed over text, so the
+	// statement never runs. Empty for every other change.
+	doneBy string
+	// text is a doneBy change's statement text on the run's engine, which
+	// its row is checksummed over though it does not run; nil for every
+	// other change.
+	text ddl.Script
 	// rows is true when the change only writes rows, a Go step or a
 	// statement of Write scripts. MySQL runs every other change alone,
 	// because it commits DDL implicitly, but such a change it rolls back, so
