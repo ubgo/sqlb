@@ -223,6 +223,16 @@ func readColumns(ctx context.Context, q Querier, d render.Dialect, ts []target, 
 	})
 }
 
+// notValidColumn is the select-list column that is false when a foreign key
+// or check is waiting for its VALIDATE: convalidated, except for a constraint
+// declared NOT ENFORCED, which Postgres 18 stores with convalidated false and
+// refuses to validate ("cannot validate NOT ENFORCED constraint", measured on
+// 18.7), so it is never reported as waiting. conenforced exists only from
+// Postgres 18, and a column a server lacks fails the whole query, so it is read
+// through the row's JSON, where it is simply absent on 17 and the constraint
+// counts as enforced, as every constraint there is.
+const notValidColumn = `(con.convalidated OR NOT COALESCE((to_jsonb(con) ->> 'conenforced')::boolean, true))`
+
 // The Postgres queries for everything but columns. Each was checked against
 // Postgres 17's and 18's own output.
 const (
@@ -255,7 +265,8 @@ const (
 	// the filter, not the join on the referenced table that happens to drop
 	// every row without one, is what says which rows are meant. A partition's
 	// copy of its parent's key has conparentid set and is skipped.
-	// convalidated is false for a key added NOT VALID and not yet validated.
+	// The last column is false only for a key added NOT VALID and not yet
+	// validated: notValidColumn says why it is not convalidated alone.
 	pgForeignKeyQuery = `SELECT n.nspname, c.relname, con.conname, rn.nspname, rc.relname,
 			con.confdeltype, con.confupdtype,
 			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
@@ -264,7 +275,7 @@ const (
 			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
 				FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
 				JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum),
-			con.convalidated
+			` + notValidColumn + `
 		FROM pg_constraint con
 		JOIN pg_class c ON c.oid = con.conrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -276,8 +287,9 @@ const (
 	// pgCheckQuery reads each CHECK constraint by contype 'c', for the reason
 	// pgForeignKeyQuery names its type: a NOT NULL constraint on Postgres 18
 	// is a contype 'n' row with no expression. pg_get_expr prints the
-	// predicate as Postgres reprints it, (price > 0) for price > 0.
-	pgCheckQuery = `SELECT n.nspname, c.relname, con.conname, pg_get_expr(con.conbin, con.conrelid), con.convalidated
+	// predicate as Postgres reprints it, (price > 0) for price > 0, and the
+	// last column is notValidColumn.
+	pgCheckQuery = `SELECT n.nspname, c.relname, con.conname, pg_get_expr(con.conbin, con.conrelid), ` + notValidColumn + `
 		FROM pg_constraint con
 		JOIN pg_class c ON c.oid = con.conrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace

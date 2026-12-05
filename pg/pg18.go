@@ -46,10 +46,26 @@ func GeneratedVirtual[T any](col, e sqlb.Expr[T]) ddl.ColumnClause[Dialect] {
 // ENFORCED on one; drop it and add it enforced instead. Postgres 18 or later.
 func (c CheckClause) NotEnforced() CheckClause { c.notEnforced = true; return c }
 
+// Enforced reports whether Postgres enforces the check: true unless
+// NotEnforced was called. It exists for a caller that adds the check to a
+// table that already exists: Postgres 18 stores a check that is not enforced
+// as not validated and refuses VALIDATE CONSTRAINT on it, so one is added
+// with a plain AddConstraint and never validated. It reads; the clause is
+// unchanged.
+func (c CheckClause) Enforced() bool { return !c.notEnforced }
+
 // NotEnforced declares the foreign key without enforcing it, which is how a
 // reference is introduced on data not yet clean: AlterConstraint(...).Enforced()
 // later turns it on and checks every row. Postgres 18 or later.
 func (f ForeignKeyClause) NotEnforced() ForeignKeyClause { f.notEnforced = true; return f }
+
+// Enforced reports whether Postgres enforces the foreign key: true unless
+// NotEnforced was called. It exists for the same reason as
+// CheckClause.Enforced: a key that is not enforced is stored as not validated
+// and Postgres 18 refuses to validate it, so a caller adding one to an
+// existing table adds it plainly and plans no VALIDATE. It reads; the clause
+// is unchanged.
+func (f ForeignKeyClause) Enforced() bool { return !f.notEnforced }
 
 // ErrConstraintAlterMix is returned for an ALTER CONSTRAINT that combines
 // INHERIT or NO INHERIT with the other options: Postgres 18's grammar has them

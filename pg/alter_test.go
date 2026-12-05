@@ -2,6 +2,7 @@ package pg_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ubgo/sqlb"
@@ -133,5 +134,57 @@ func TestAlter_AddColumnRefusesWhatTheColumnCannotBe(t *testing.T) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestCheckOf_AddsAPortableCheckToAnExistingTable renders a check declared for
+// every engine, through ddl.Check and ddl.OneOf, as Postgres's ADD CONSTRAINT:
+// NOT VALID and plain, and dropped by the name it was declared with. The
+// clause writes what CREATE TABLE writes for the same constraint, which the
+// last assertion compares.
+func TestCheckOf_AddsAPortableCheckToAnExistingTable(t *testing.T) {
+	known := ddl.OneOf(pg.TableConstraint{Table: tUsers, Name: "users_email_known"}, tEmail, "a@example.com", "b@example.com")
+	short := ddl.Check(pg.TableConstraint{Table: tUsers, Name: "users_email_short"}, sqlb.Less(pg.Length(tEmail), 100))
+	got := build(t)(pg.AlterTable(tUsers).Clause(
+		pg.AddConstraintNotValid(pg.CheckOf(known)),
+		pg.AddConstraint(pg.CheckOf(short)),
+	).Build())
+	want := `ALTER TABLE "auth"."users" ADD CONSTRAINT "users_email_known" CHECK ("email" IN ('a@example.com', 'b@example.com')) NOT VALID, ` +
+		`ADD CONSTRAINT "users_email_short" CHECK (length("email") < 100)`
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	created := build(t)(pg.CreateTable(tUsers).Column(ddl.Column(tEmail)).Constraint(known).Build())
+	if !strings.Contains(created, `CONSTRAINT "users_email_known" CHECK ("email" IN ('a@example.com', 'b@example.com'))`) {
+		t.Errorf("CREATE TABLE writes the check otherwise: %s", created)
+	}
+}
+
+// TestCheckOf_RefusesWhatIsNotACheck pins the two refusals: a nil constraint
+// is ddl.ErrZeroValue, and one that failed when it was made, an empty OneOf,
+// fails with its own error rather than rendering CHECK with no name.
+func TestCheckOf_RefusesWhatIsNotACheck(t *testing.T) {
+	if _, err := pg.AlterTable(tUsers).Clause(pg.AddConstraint(pg.CheckOf(nil))).Build(); !errors.Is(err, ddl.ErrZeroValue) {
+		t.Errorf("nil: got %v, want ErrZeroValue", err)
+	}
+	empty := ddl.OneOf(pg.TableConstraint{Table: tUsers, Name: "users_email_known"}, tEmail)
+	if _, err := pg.AlterTable(tUsers).Clause(pg.AddConstraintNotValid(pg.CheckOf(empty))).Build(); !errors.Is(err, ddl.ErrEmptyOneOf) {
+		t.Errorf("empty OneOf: got %v, want ErrEmptyOneOf", err)
+	}
+}
+
+// TestEnforced_IsFalseOnlyAfterNotEnforced reads whether a check and a
+// foreign key are enforced, and that reading changes nothing they render.
+func TestEnforced_IsFalseOnlyAfterNotEnforced(t *testing.T) {
+	ck := pg.Check(pg.TableConstraint{Table: tUsers, Name: "users_id_positive"}, sqlb.Greater(tUserID, 0))
+	fk := pg.ForeignKey(pg.TableConstraint{Table: tSessions, Name: "sessions_user_fk"}, pg.RefPair(tSessUser, tUserID))
+	if !ck.Enforced() || !fk.Enforced() {
+		t.Errorf("declared: check %t, foreign key %t, want both enforced", ck.Enforced(), fk.Enforced())
+	}
+	if ck.NotEnforced().Enforced() || fk.NotEnforced().Enforced() {
+		t.Error("NotEnforced: still enforced")
+	}
+	if !ck.Enforced() || !fk.Enforced() {
+		t.Error("NotEnforced changed the clause it was called on")
 	}
 }

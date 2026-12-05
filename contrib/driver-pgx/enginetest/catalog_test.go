@@ -246,12 +246,10 @@ func TestCatalog_PostgresReadsWhatSchemaDescribes(t *testing.T) {
 		if !slices.Equal(read, described) {
 			t.Errorf("checks read %v, described %v", read, described)
 		}
-		var wantNotValid []string
-		if pg18 {
-			wantNotValid = []string{"dc_items_name_ok"}
-		}
-		if !slices.Equal(live.NotValid, wantNotValid) {
-			t.Errorf("NotValid %v, want %v (a NOT ENFORCED check is not validated on 18)", live.NotValid, wantNotValid)
+		// On 18 dc_items_name_ok is NOT ENFORCED, which Postgres stores as not
+		// validated and refuses to validate, so it waits for nothing.
+		if len(live.NotValid) != 0 {
+			t.Errorf("NotValid %v, want none", live.NotValid)
 		}
 		if !reflect.DeepEqual(live.EngineIndexes, d.EngineIndexes) {
 			t.Errorf("engine indexes read %v, described %v", live.EngineIndexes, d.EngineIndexes)
@@ -428,6 +426,48 @@ func TestCatalog_PostgresReadsChecksAndNotValidConstraints(t *testing.T) {
 		}
 		if len(p.ForeignKeys) != 1 || p.ForeignKeys[0].Name != "cat_parts_maker_fk" {
 			t.Errorf("a NOT VALID foreign key is still a foreign key: %+v", p.ForeignKeys)
+		}
+	})
+}
+
+// TestCatalog_PostgresNotEnforcedIsNotWaitingForValidation reads a check and
+// a foreign key declared NOT ENFORCED (Postgres 18) beside ones added NOT
+// VALID: all four are read, and only the NOT VALID ones are in NotValid. It
+// first proves, with SQL of its own, that the server stores the NOT ENFORCED
+// ones as not validated and refuses to validate one, so the case cannot pass
+// because a server stopped doing either.
+func TestCatalog_PostgresNotEnforcedIsNotWaitingForValidation(t *testing.T) {
+	ctx := context.Background()
+	inTx(t, func(tx *sql.Tx) {
+		if v := scalar(t, tx, `SHOW server_version_num`); v < "180000" {
+			t.Skipf("SKIPPED, NOT PASSED: NOT ENFORCED needs Postgres 18, the server is %s", v)
+		}
+		exec(t, tx,
+			`CREATE TABLE cat_ne_makers (id bigint PRIMARY KEY)`,
+			`CREATE TABLE cat_ne_parts (id bigint PRIMARY KEY, maker bigint, weight int,
+				CONSTRAINT cat_ne_parts_weight_positive CHECK (weight > 0) NOT ENFORCED,
+				CONSTRAINT cat_ne_parts_maker_fk FOREIGN KEY (maker) REFERENCES cat_ne_makers NOT ENFORCED)`,
+			`ALTER TABLE cat_ne_parts ADD CONSTRAINT cat_ne_parts_weight_small CHECK (weight < 1000) NOT VALID`,
+			`ALTER TABLE cat_ne_parts ADD CONSTRAINT cat_ne_parts_maker_valid_fk FOREIGN KEY (maker) REFERENCES cat_ne_makers NOT VALID`,
+		)
+		if n := scalar(t, tx, `SELECT count(*) FROM pg_constraint WHERE conrelid = 'cat_ne_parts'::regclass AND NOT convalidated AND NOT conenforced`); n != "2" {
+			t.Fatalf("Postgres 18 should store the two NOT ENFORCED constraints as not validated, found %s", n)
+		}
+		exec(t, tx, `SAVEPOINT ne`)
+		if _, err := tx.Exec(`ALTER TABLE cat_ne_parts VALIDATE CONSTRAINT cat_ne_parts_weight_positive`); err == nil || !strings.Contains(err.Error(), "NOT ENFORCED") {
+			t.Fatalf("validating a NOT ENFORCED check: %v, want the server's refusal", err)
+		}
+		exec(t, tx, `ROLLBACK TO SAVEPOINT ne`)
+		snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_ne_parts"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := snap.Tables["cat_ne_parts"]
+		if len(p.Checks) != 2 || len(p.ForeignKeys) != 2 {
+			t.Errorf("read %d checks and %d foreign keys, want 2 and 2", len(p.Checks), len(p.ForeignKeys))
+		}
+		if want := []string{"cat_ne_parts_maker_valid_fk", "cat_ne_parts_weight_small"}; !slices.Equal(p.NotValid, want) {
+			t.Errorf("NotValid %v, want %v", p.NotValid, want)
 		}
 	})
 }

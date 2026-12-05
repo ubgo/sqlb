@@ -140,6 +140,7 @@ var engineClauses = map[string]clauseCase{
 	"pg.ForeignKey":        {sample: pg.ForeignKey(ecPgCon, pg.RefPair(ecID, ecID))},
 	"pg.References":        {sample: pg.References(ecID, ecID)},
 	"pg.Check":             {sample: pg.Check(ecPgCon, sqlb.Greater(ecID, 0))},
+	"pg.CheckOf":           {sample: pg.CheckOf(ddl.Check(ecPgCon, sqlb.Greater(ecID, 0)))},
 	"pg.Identity":          {sample: pg.Identity(ecID, pg.Always)},
 	"pg.GeneratedStored":   {sample: pg.GeneratedStored(ecID, ecID)},
 	"pg.GeneratedVirtual":  {sample: pg.GeneratedVirtual(ecID, ecID)},
