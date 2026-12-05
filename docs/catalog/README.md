@@ -4,7 +4,7 @@
 import "github.com/ubgo/sqlb/catalog"
 ```
 
-Reads the tables a caller names from a live database: their columns with type, nullability and default, their primary key, their indexes with key order and predicate, and their foreign keys. Beside the readers are the two comparers that judge a declared default or partial-index predicate against the text a catalogue reprinted, because no two engines print one alike.
+Reads the tables a caller names from a live database: their columns with type, nullability, default, identity, generated expression, collation and comment; their primary key, their indexes with key order, predicate and validity, their foreign keys and checks with whether they are validated; the objects that depend on them; their comment and estimated rows; and the extensions the database has. Beside the readers are the comparers that judge a declared default, partial-index predicate or collation against what a catalogue reported, because no two engines print one alike.
 
 It exists so the tools that compare declared tables with a database read that database one way. `contrib/vet` checks a library's tables at boot and `contrib/migrate` will plan the changes that bring a database to its definitions; a contrib module never depends on a sibling, so the readers live here, in the root, and both import them. They moved here from `contrib/vet`, which now reads through this package and keeps no SQL of its own.
 
@@ -13,9 +13,11 @@ It exists so the tools that compare declared tables with a database read that da
 - [Setup](#setup)
 - [Reading the tables you own](#reading-the-tables-you-own)
 - [What a snapshot holds](#what-a-snapshot-holds)
+- [What each engine reads](#what-each-engine-reads)
 - [Reading a whole database](#reading-a-whole-database)
 - [Comparing a default](#comparing-a-default)
 - [Comparing a partial index's predicate](#comparing-a-partial-indexs-predicate)
+- [Comparing a collation](#comparing-a-collation)
 - [Errors](#errors)
 - [Where it sits](#where-it-sits)
 
@@ -54,9 +56,9 @@ widgets := snap.Tables["shop.widgets"]        // the key is the name exactly as 
 
 `catalog.Read` reads only the names it is given, so a check or a migration that reads its own tables never inspects anybody else's. Each name is `table`, meaning the connection's default schema, or `schema.table`, the first dot separating the two; `catalog.Key(schema, name)` builds one. The engine is chosen by the dialect's name: Postgres, SQLite and MySQL are read, and any other dialect is an error.
 
-The `catalog.Snapshot` it returns holds `DefaultSchema`, the connection's (`current_schema()` on Postgres, `DATABASE()` on MySQL, `main` on SQLite), and `Tables`, one entry per name the database has, keyed by that name. A name the database does not have is absent, never an empty table. Two names for one table, `orders` and `public.orders`, are both answered from one read.
+The `catalog.Snapshot` it returns holds `DefaultSchema`, the connection's (`current_schema()` on Postgres, `DATABASE()` on MySQL, `main` on SQLite), `Tables`, one entry per name the database has, keyed by that name, and `Extensions`. A name the database does not have is absent, never an empty table. Two names for one table, `orders` and `public.orders`, are both answered from one read.
 
-Each `catalog.Table` holds `Schema` and `Name` as found, so a bare name reads back qualified, then `Columns`, `PrimaryKey`, `Indexes` and `ForeignKeys`. Each `catalog.Column` holds `Name`, `Type`, `ColumnType`, `Nullable` and `Default`.
+Each `catalog.Table` holds `Schema` and `Name` as found, so a bare name reads back qualified, then `Comment`, `EstimatedRows`, `Columns`, `PrimaryKey`, `Indexes`, `EngineIndexes`, `InvalidIndexes`, `ForeignKeys`, `Checks`, `NotValid` and `Dependents`. Each `catalog.Column` holds `Name`, `Type`, `ColumnType`, `Nullable`, `Default`, `Comment`, `Identity`, `Generated`, `Collation` and `CollationVisible`.
 
 On a `*sql.Tx` the read sees what that transaction sees, which is what a migration needs when it reads, decides and changes a table in one transaction.
 
@@ -66,10 +68,45 @@ On a `*sql.Tx` the read sees what that transaction sees, which is what a migrati
 - **Defaults** as SQL text, `nil` for none. Postgres and SQLite report SQL already; MySQL reports a literal's value unquoted, so it is quoted here (`it's` reads as `'it''s'`), and an expression default (`DEFAULT_GENERATED`) is kept as MySQL prints it. Compare them by meaning, with [`CompareDefault`](#comparing-a-default), never as strings.
 - **Nullability**, the engine's. SQLite lets a primary-key column hold NULL unless it is declared NOT NULL, the table is `STRICT` or `WITHOUT ROWID`, or the key is the rowid itself, so a `TEXT PRIMARY KEY` and an `INTEGER PRIMARY KEY DESC` read as nullable. Postgres and MySQL make every key column NOT NULL.
 - **The primary key** as its columns in key order, `nil` for none.
-- **Indexes** on plain columns, as `schema.Index` values, without the primary key's own. Each carries `Orders` (direction for every key, and the NULLS placement on Postgres, which records one for every key) and a partial index's predicate in `Where` exactly as the engine prints it (SQLite keeps the text it was created with). An `INCLUDE` column is not a key column and is not listed. An index with an expression key is left out, because `schema.Index` has no place for one. MySQL's index for each foreign key is read like any other.
+- **Indexes** on plain columns, as `schema.Index` values, without the primary key's own. Each carries `Orders` (direction for every key, and the NULLS placement on Postgres, which records one for every key) and a partial index's predicate in `Where` exactly as the engine prints it (SQLite keeps the text it was created with). An `INCLUDE` column is not a key column and is not listed. An index with an expression key is not among them, because `schema.Index` has no place for one; it is named in `EngineIndexes`. MySQL's index for each foreign key is read like any other.
 - **Foreign keys** as `schema.ForeignKey` values with `RefTable` always `schema.table`. On SQLite a key written `REFERENCES t` with no column list names `t`'s primary key, and SQLite reports the referenced column as NULL, so `t`'s key is read to fill `RefColumns`, even when `t` was not named. SQLite reports no foreign-key names.
+- **Identity and generated columns.** `Identity` is a `schema.IdentityKind`: a Postgres identity's `ALWAYS` or `BY DEFAULT`, and `BY DEFAULT` for a MySQL `AUTO_INCREMENT`. `Generated` is a `schema.Generated` with the expression as the engine prints it (`(price * 2)` on Postgres, ``(`price` * 2)`` on MySQL) and whether it is stored. A Postgres identity column reads `NOT NULL` whether or not its definition said so, which is what `schema` describes for one; a generated column has no `Default`.
+- **Collations.** `Collation` is the collation the column has, empty for a type that takes none: on Postgres always `schema.name`, a column on the database default included as `pg_catalog.default`; on MySQL the collation's name, which has no schema. `CollationVisible` is whether Postgres finds that collation by its bare name through the connection's `search_path`. Compare a declared one with [`SameCollation`](#comparing-a-collation).
+- **Comments** on the table and each column, empty for none, and **`EstimatedRows`**, the engine's estimate (`reltuples`, MySQL's `table_rows`), for a message about how long a change may take and never for a decision. It is `-1` where there is none: on SQLite, for a Postgres table never vacuumed or analysed, and for a MySQL view.
+- **Engine indexes and invalid indexes.** An index with an expression key is named in `EngineIndexes`, as `schema.EngineIndexRef` values, which is how a declaration's engine index finds it. `InvalidIndexes` names every index Postgres has not finished building, each a `catalog.InvalidIndex` with `Ready` true when writes still maintain it: a failed `CREATE INDEX CONCURRENTLY` leaves one behind under its name, and an index created `ON ONLY` a partitioned table is one until its partitions' indexes are attached. An invalid index is still listed where its shape puts it, because its name is taken.
+- **Checks and validation.** `Checks` are `schema.Check` values with the predicate as the engine prints it (`(weight > 0)`). `NotValid` names, in order, every check and foreign key Postgres has not validated: one added `NOT VALID` whose `VALIDATE` has not run, and on Postgres 18 one declared `NOT ENFORCED`, which Postgres counts as not validated; enforcement itself is not read.
+- **Dependents**, the objects that use the table or one of its columns, each a `catalog.Dependent` with the `Column` it uses (empty for the table as a whole), its `Kind` (a `catalog.DependentKind`), the `Table` it belongs to as `schema.table` and its `Name`. The kinds are `catalog.DependentView`, `catalog.DependentIndex` (including the index behind a primary key, unique or exclusion constraint), `catalog.DependentCheck` and `catalog.DependentForeignKey`, which is how a foreign key from a table nobody named is seen. Postgres drops an index or check on a dropped column silently and refuses the drop while a view or another table's foreign key uses it, so a migration reads these before it drops anything. A generated column is not listed: Postgres refuses to drop a column one uses, naming it.
+- **Extensions**, on Postgres, every installed extension by name as a `catalog.Extension` with its `Schema` and `Version`, whatever tables were named.
 
-Every catalogue read names the rows it means. Postgres 18 keeps each NOT NULL as a `pg_constraint` row of `contype 'n'`, so the foreign-key read says `contype = 'f'`.
+Every catalogue read names the rows it means. Postgres 18 keeps each NOT NULL as a `pg_constraint` row of `contype 'n'`, so the foreign-key read says `contype = 'f'`, the check read `contype = 'c'`, and the dependents read lists the constraint kinds it means.
+
+```go
+live := snap.Tables["orders"]
+for _, ix := range live.InvalidIndexes {
+	_ = ix.Name // drop it and build it again; ix.Ready says how far the failed build got
+}
+for _, dep := range live.Dependents {
+	_ = dep.Kind == catalog.DependentView // a view on dep.Column blocks dropping it
+}
+citext, installed := snap.Extensions["citext"]
+_, _ = citext.Schema, installed
+```
+
+## What each engine reads
+
+| Read | Postgres | MySQL | SQLite |
+|---|---|---|---|
+| columns, keys, indexes, foreign keys | yes | yes | yes |
+| expression indexes by name | yes | yes | yes |
+| identity, generated, collation | yes | yes | phase 2 |
+| comments | yes | yes | none to read |
+| estimated rows | yes | yes | none to read |
+| checks | yes | yes | phase 2 |
+| index validity, `NOT VALID` | yes | none to read | none to read |
+| dependents | yes | phase 2 | phase 2 |
+| extensions | yes | none to read | none to read |
+
+The phase 2 reads are not cheap. On SQLite a check, a collation and a generated expression exist only in the `CREATE TABLE` text in `sqlite_master`, which would have to be parsed, and a generated column is not listed at all, because `pragma_table_info` leaves it out. On MySQL a table's dependents are views (`information_schema.view_table_usage`) and the foreign keys other tables point at it; the first phase of `contrib/migrate` refuses every drop on MySQL, the one change that needs them. A field an engine does not read is its zero value there.
 
 ## Reading a whole database
 
@@ -111,14 +148,23 @@ Both texts are first put in a normal form that only removes what the engines ign
 
 Two spellings of one condition the normal form does not join, `a = 1` against `1 = a`, are different definitions on both engines, even if equivalent.
 
+## Comparing a collation
+
+```go
+same := catalog.SameCollation(declared.Collation, live) // declared is a schema.Column, live a catalog.Column
+```
+
+A declaration and the catalogue spell one collation differently. `pg.ColumnCollate("widgets_ci")` describes `widgets_ci`, the name found through `search_path`, and `pg.ColumnCollation` describes `schema.name`; Postgres always reports `schema.name`. `catalog.SameCollation` compares both in the qualified form: a declared name is live's collation when it equals live's qualified name, or when it equals live's bare name and live's collation is visible, the one Postgres would find by that bare name. So the same name in two schemas is told apart by which one the path finds, and a bare name holding a dot, a libc collation's `en_US.utf8`, is never split. MySQL's collation names have no schema and are compared without case. An empty declared collation is always the same: a definition that states none takes the table's or the database's default and is not judged.
+
 ## Errors
 
 - A dialect with no reader fails `Read` and `Tables` with `render.ErrUnsupportedDialect`, naming the engine.
 - A Postgres foreign key with a referential action letter this package has no name for fails with `catalog.ErrUnknownAction`, rather than being read as another action.
+- A column whose identity or generated kind this package has no name for fails with `catalog.ErrUnknownColumnKind`, rather than being read as an ordinary column.
 - Every database error is returned, wrapped: a refused query, a row that fails mid-read, and a `Close` that fails. Nothing reads as an empty table because a query failed.
 
 ## Where it sits
 
 `catalog` imports the standard library, `render` (the dialect's name and placeholders), `schema` (the index, key and foreign-key shapes a description already uses) and `exec` (for `DBTX`, which `sqlb.DBTX` aliases). It never imports the root, and never a driver. Its queries are each engine's own catalogue SQL, chosen by the dialect's name; it builds no statement for a caller, so the rule that the core holds only universal SQL, which is about the constructs a caller writes, is not what decides where it lives. The rule that does is that no contrib module depends on a sibling. It stays out of the root facade, as `scan`, `schema` and `ddl` do: its `Table`, `Column`, `Read` and `Key` would collide with, or read as, the query builder's `sqlb.Table` and `sqlb.Col`.
 
-It reads what `contrib/vet` read before it moved, nothing more. Checks, identity, generated columns, collation, index validity and comments come later; the reader that adds collations also owns one known normalisation: `pg.ColumnCollate` with a collation found through `search_path` is described unqualified, and Postgres reports it as `schema.name`.
+Every field a `Snapshot` holds is placed, per engine, against the engine case that reads it on a real server or the reason none can, by `TestSnapshot_EveryFieldIsRead`, so a new field fails the build until its read is proved.

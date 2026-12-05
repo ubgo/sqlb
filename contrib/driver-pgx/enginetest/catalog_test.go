@@ -8,8 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/dialect/postgres"
+	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/schema"
 )
 
@@ -33,8 +36,9 @@ var catalogTables = []string{
 // references the first across schemas, and pins what each holds: columns in
 // order with their defaults as Postgres prints them, the key, an index with
 // its orders and predicate, an INCLUDE column that is not a key column, an
-// expression index left out, and the cross-schema foreign key. A table not
-// named is never in the snapshot.
+// expression index named rather than described, and the cross-schema foreign
+// key. A table not named is never in the snapshot. Its dependents have a case
+// of their own.
 func TestCatalog_PostgresReadsATableInItsOwnSchema(t *testing.T) {
 	ctx := context.Background()
 	inTx(t, func(tx *sql.Tx) {
@@ -47,11 +51,13 @@ func TestCatalog_PostgresReadsATableInItsOwnSchema(t *testing.T) {
 			t.Fatalf("default schema %q (server %q), %d tables: %v", snap.DefaultSchema, def, len(snap.Tables), snap.Tables)
 		}
 		unnamed := "'unnamed'::text"
+		text := func(name string, dflt *string) catalog.Column {
+			return catalog.Column{Name: name, Type: "text", Default: dflt, Collation: "pg_catalog.default", CollationVisible: true}
+		}
 		want := catalog.Table{
-			Schema: "cat_shop", Name: "cat_widgets",
+			Schema: "cat_shop", Name: "cat_widgets", EstimatedRows: -1,
 			Columns: []catalog.Column{
-				{Name: "shop", Type: "text"}, {Name: "sku", Type: "text"},
-				{Name: "name", Type: "text", Default: &unnamed}, {Name: "price", Type: "bigint", Nullable: true},
+				text("shop", nil), text("sku", nil), text("name", &unnamed), {Name: "price", Type: "bigint", Nullable: true},
 			},
 			PrimaryKey: []string{"shop", "sku"},
 			Indexes: []schema.Index{
@@ -62,8 +68,11 @@ func TestCatalog_PostgresReadsATableInItsOwnSchema(t *testing.T) {
 				},
 				{Name: "cat_widgets_sku", Columns: []string{"sku"}, Unique: true, Orders: []schema.KeyOrder{{Direction: schema.Ascending, Nulls: schema.NullsLast}}},
 			},
+			EngineIndexes: []schema.EngineIndexRef{{Name: "cat_widgets_lower"}},
 		}
-		if got := snap.Tables["cat_shop.cat_widgets"]; !reflect.DeepEqual(got, want) {
+		got := snap.Tables["cat_shop.cat_widgets"]
+		got.Dependents = nil
+		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("cat_shop.cat_widgets:\n got %+v\nwant %+v", got, want)
 		}
 		if got := snap.Tables["cat_widgets"]; got.Schema != snap.DefaultSchema || len(got.Columns) != 1 || got.Columns[0].Name != "note" {
@@ -161,4 +170,333 @@ func TestCatalog_PostgresComparesPredicatesOnTheCallersTransaction(t *testing.T)
 	if got != catalog.PredicateNotCompared || !strings.Contains(why, "SAVEPOINT") {
 		t.Errorf("a pool with no transaction: %v (%s)", got, why)
 	}
+}
+
+// TestCatalog_PostgresReadsWhatSchemaDescribes creates dcTable, the table
+// using every Postgres clause schema describes, and requires the catalogue to
+// read each column's identity, nullability, generated expression and storage,
+// and collation as the description says them, and the same checks and engine
+// indexes by name. Two of the agreements are engine facts: an identity column
+// declared nullable reads NOT NULL, as Postgres makes it and as schema now
+// describes it; and a collation is compared through catalog.SameCollation,
+// since the catalogue qualifies what a declaration names. On Postgres 18 the
+// table also has a virtual generated column and a NOT ENFORCED check, which
+// Postgres counts as not validated.
+func TestCatalog_PostgresReadsWhatSchemaDescribes(t *testing.T) {
+	ctx := context.Background()
+	inTx(t, func(tx *sql.Tx) {
+		pg18 := scalar(t, tx, `SHOW server_version_num`) >= "180000"
+		s, err := pg.CreateCollationFrom(dcColl, pg.Collation{Name: "C"}).Build()
+		runTx(t, tx, s, err)
+		s, err = dcTable(pg18).Build()
+		runTx(t, tx, s, err)
+		d, err := dcTable(pg18).Describe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, []string{"dc_items"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		live := snap.Tables["dc_items"]
+		if len(live.Columns) != len(d.Columns) {
+			t.Fatalf("%d columns read, %d described: %+v", len(live.Columns), len(d.Columns), live.Columns)
+		}
+		for i, c := range d.Columns {
+			lc := live.Columns[i]
+			if lc.Name != c.Name || lc.Identity != c.Identity || lc.Nullable != c.Nullable ||
+				(lc.Generated.Expr == "") != (c.Generated.Expr == "") || lc.Generated.Stored != c.Generated.Stored ||
+				!catalog.SameCollation(c.Collation, lc) {
+				t.Errorf("column %d:\n read      %+v\n described %+v", i, lc, c)
+			}
+		}
+		byName := map[string]catalog.Column{}
+		for _, c := range live.Columns {
+			byName[c.Name] = c
+		}
+		pins := map[string]func(catalog.Column) bool{
+			"id":           func(c catalog.Column) bool { return c.Identity == schema.IdentityAlways && !c.Nullable },
+			"seq":          func(c catalog.Column) bool { return c.Identity == schema.IdentityByDefault && !c.Nullable },
+			"double_price": func(c catalog.Column) bool { return c.Generated == schema.Generated{Expr: "(price * 2)", Stored: true} },
+			"name":         func(c catalog.Column) bool { return c.Collation == "pg_catalog.C" && c.CollationVisible },
+			"code":         func(c catalog.Column) bool { return c.Collation == "public.dc_c" },
+			"price":        func(c catalog.Column) bool { return c.Collation == "" && c.Identity == schema.IdentityNone },
+		}
+		if pg18 {
+			pins["triple_price"] = func(c catalog.Column) bool { return c.Generated == schema.Generated{Expr: "(price * 3)"} }
+		}
+		for name, ok := range pins {
+			if !ok(byName[name]) {
+				t.Errorf("%s read as %+v", name, byName[name])
+			}
+		}
+		var described, read []string
+		for _, c := range d.Checks {
+			described = append(described, c.Name)
+		}
+		for _, c := range live.Checks {
+			read = append(read, c.Name)
+			if !strings.HasPrefix(c.Expr, "(") {
+				t.Errorf("check %s: %q is not the catalogue's reprint", c.Name, c.Expr)
+			}
+		}
+		slices.Sort(described)
+		if !slices.Equal(read, described) {
+			t.Errorf("checks read %v, described %v", read, described)
+		}
+		var wantNotValid []string
+		if pg18 {
+			wantNotValid = []string{"dc_items_name_ok"}
+		}
+		if !slices.Equal(live.NotValid, wantNotValid) {
+			t.Errorf("NotValid %v, want %v (a NOT ENFORCED check is not validated on 18)", live.NotValid, wantNotValid)
+		}
+		if !reflect.DeepEqual(live.EngineIndexes, d.EngineIndexes) {
+			t.Errorf("engine indexes read %v, described %v", live.EngineIndexes, d.EngineIndexes)
+		}
+	})
+}
+
+// TestCatalog_PostgresComparesCollationsInOneForm pins engine fact 4: a
+// declaration names a collation found through search_path bare, Postgres
+// reports it as schema.name, and catalog.SameCollation brings both to the
+// qualified form through the collation's visibility. The same name in two
+// schemas is the case that needs the visibility: only the one search_path
+// finds is what the bare name means.
+func TestCatalog_PostgresComparesCollationsInOneForm(t *testing.T) {
+	ctx := context.Background()
+	inTx(t, func(tx *sql.Tx) {
+		def := scalar(t, tx, `SELECT current_schema()`)
+		exec(t, tx,
+			`CREATE SCHEMA cat_hidden`,
+			`CREATE COLLATION cat_ci FROM "C"`,
+			`CREATE COLLATION cat_hidden.cat_ci FROM "C"`,
+		)
+		labels := sqlb.Table{Name: "cat_labels"}
+		bare, qualified := sqlb.Col[string](labels, "bare"), sqlb.Col[string](labels, "qualified")
+		create := pg.CreateTable(labels).Column(ddl.Column(bare), ddl.Column(qualified)).
+			Clause(pg.ColumnCollate(bare, "cat_ci"), pg.ColumnCollation(qualified, pg.Collation{Schema: "cat_hidden", Name: "cat_ci"}))
+		s, err := create.Build()
+		runTx(t, tx, s, err)
+		d, err := create.Describe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_labels"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cols := snap.Tables["cat_labels"].Columns
+		if cols[0].Collation != def+".cat_ci" || !cols[0].CollationVisible || cols[1].Collation != "cat_hidden.cat_ci" || cols[1].CollationVisible {
+			t.Fatalf("the catalogue's form: %+v", cols)
+		}
+		if d.Columns[0].Collation != "cat_ci" || d.Columns[1].Collation != "cat_hidden.cat_ci" {
+			t.Fatalf("the description's form: %+v", d.Columns)
+		}
+		for i, c := range d.Columns {
+			if !catalog.SameCollation(c.Collation, cols[i]) {
+				t.Errorf("%s: declared %q is not the same as live %q", c.Name, c.Collation, cols[i].Collation)
+			}
+		}
+		if catalog.SameCollation("cat_ci", cols[1]) {
+			t.Error("the bare name matched the collation search_path does not find")
+		}
+		if catalog.SameCollation("cat_hidden.cat_ci", cols[0]) {
+			t.Error("a qualified name matched another schema's collation of the same name")
+		}
+	})
+}
+
+// TestCatalog_PostgresReadsCommentsAndEstimatedRows reads the comments on a
+// table and a column, and reltuples: -1 for a table never analysed, the
+// count after ANALYZE.
+func TestCatalog_PostgresReadsCommentsAndEstimatedRows(t *testing.T) {
+	ctx := context.Background()
+	inTx(t, func(tx *sql.Tx) {
+		exec(t, tx, `CREATE TABLE cat_notes (id bigint, body text)`,
+			`COMMENT ON TABLE cat_notes IS 'what people wrote'`,
+			`COMMENT ON COLUMN cat_notes.body IS 'as typed'`)
+		read := func() catalog.Table {
+			snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_notes"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return snap.Tables["cat_notes"]
+		}
+		n := read()
+		if n.Comment != "what people wrote" || n.Columns[0].Comment != "" || n.Columns[1].Comment != "as typed" || n.EstimatedRows != -1 {
+			t.Fatalf("comments and estimate before ANALYZE: %+v", n)
+		}
+		exec(t, tx, `INSERT INTO cat_notes SELECT g, 'x' FROM generate_series(1, 3) g`, `ANALYZE cat_notes`)
+		if got := read().EstimatedRows; got != 3 {
+			t.Errorf("EstimatedRows after ANALYZE: %d", got)
+		}
+	})
+}
+
+// TestCatalog_PostgresReadsIndexValidity reads both kinds of invalid index:
+// one CREATE INDEX CONCURRENTLY left behind when its build failed, which
+// writes no longer maintain (indisready false), and one on a partitioned
+// table created ON ONLY it, which writes maintain but queries cannot use yet
+// (indisready true). A failed expression index is named in EngineIndexes and
+// still listed as invalid. The concurrent builds need a pool, not a
+// transaction, so the test owns a schema and drops it.
+func TestCatalog_PostgresReadsIndexValidity(t *testing.T) {
+	ctx := context.Background()
+	db := openOrSkip(t)
+	run := func(q string) error { _, err := db.ExecContext(ctx, q); return err }
+	_ = run(`DROP SCHEMA IF EXISTS cat_valid CASCADE`)
+	t.Cleanup(func() { _ = run(`DROP SCHEMA IF EXISTS cat_valid CASCADE`) })
+	for _, q := range []string{
+		`CREATE SCHEMA cat_valid`,
+		`CREATE TABLE cat_valid.dups (k int, note text)`,
+		`INSERT INTO cat_valid.dups VALUES (1, 'a'), (1, 'a')`,
+		`CREATE INDEX cat_valid_dups_note ON cat_valid.dups (note)`,
+		`CREATE TABLE cat_valid.parts (k int) PARTITION BY RANGE (k)`,
+		`CREATE TABLE cat_valid.parts_1 PARTITION OF cat_valid.parts FOR VALUES FROM (0) TO (10)`,
+		`CREATE INDEX cat_valid_parts_k ON ONLY cat_valid.parts (k)`,
+	} {
+		if err := run(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for _, q := range []string{
+		`CREATE UNIQUE INDEX CONCURRENTLY cat_valid_dups_k ON cat_valid.dups (k)`,
+		`CREATE UNIQUE INDEX CONCURRENTLY cat_valid_dups_lower ON cat_valid.dups (lower(note))`,
+	} {
+		if err := run(q); err == nil || !strings.Contains(err.Error(), "23505") {
+			t.Fatalf("%s should fail on the duplicate: %v", q, err)
+		}
+	}
+	snap, err := catalog.Read(ctx, db, postgres.Dialect{}, []string{"cat_valid.dups", "cat_valid.parts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dups, parts := snap.Tables["cat_valid.dups"], snap.Tables["cat_valid.parts"]
+	wantDups := []catalog.InvalidIndex{{Name: "cat_valid_dups_k"}, {Name: "cat_valid_dups_lower"}}
+	if !reflect.DeepEqual(dups.InvalidIndexes, wantDups) {
+		t.Errorf("dups invalid indexes %+v, want %+v", dups.InvalidIndexes, wantDups)
+	}
+	if want := []schema.EngineIndexRef{{Name: "cat_valid_dups_lower"}}; !reflect.DeepEqual(dups.EngineIndexes, want) {
+		t.Errorf("dups engine indexes %+v", dups.EngineIndexes)
+	}
+	var names []string
+	for _, ix := range dups.Indexes {
+		names = append(names, ix.Name)
+	}
+	if !slices.Equal(names, []string{"cat_valid_dups_k", "cat_valid_dups_note"}) {
+		t.Errorf("an invalid index is still listed where its shape puts it: %v", names)
+	}
+	if want := []catalog.InvalidIndex{{Name: "cat_valid_parts_k", Ready: true}}; !reflect.DeepEqual(parts.InvalidIndexes, want) {
+		t.Errorf("parts invalid indexes %+v, want %+v", parts.InvalidIndexes, want)
+	}
+}
+
+// TestCatalog_PostgresReadsChecksAndNotValidConstraints reads checks by
+// contype 'c' with their validation, and a foreign key added NOT VALID. On
+// Postgres 18 it first proves the table's NOT NULL columns are contype 'n'
+// rows, which a check read that did not say contype 'c' would read too, so
+// the case cannot pass vacuously.
+func TestCatalog_PostgresReadsChecksAndNotValidConstraints(t *testing.T) {
+	ctx := context.Background()
+	inTx(t, func(tx *sql.Tx) {
+		exec(t, tx,
+			`CREATE TABLE cat_makers (id bigint PRIMARY KEY)`,
+			`CREATE TABLE cat_parts (id bigint NOT NULL, maker bigint NOT NULL, weight int NOT NULL,
+				CONSTRAINT cat_parts_weight_positive CHECK (weight > 0))`,
+			`ALTER TABLE cat_parts ADD CONSTRAINT cat_parts_weight_small CHECK (weight < 1000) NOT VALID`,
+			`ALTER TABLE cat_parts ADD CONSTRAINT cat_parts_maker_fk FOREIGN KEY (maker) REFERENCES cat_makers NOT VALID`,
+		)
+		if v := scalar(t, tx, `SHOW server_version_num`); v >= "180000" {
+			if n := scalar(t, tx, `SELECT count(*) FROM pg_constraint WHERE conrelid = 'cat_parts'::regclass AND contype = 'n'`); n != "3" {
+				t.Fatalf("Postgres 18 should keep three contype 'n' rows, found %s", n)
+			}
+		}
+		snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_parts"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := snap.Tables["cat_parts"]
+		wantChecks := []schema.Check{{Name: "cat_parts_weight_positive", Expr: "(weight > 0)"}, {Name: "cat_parts_weight_small", Expr: "(weight < 1000)"}}
+		if !reflect.DeepEqual(p.Checks, wantChecks) {
+			t.Errorf("checks %+v, want %+v", p.Checks, wantChecks)
+		}
+		if want := []string{"cat_parts_maker_fk", "cat_parts_weight_small"}; !slices.Equal(p.NotValid, want) {
+			t.Errorf("NotValid %v, want %v", p.NotValid, want)
+		}
+		if len(p.ForeignKeys) != 1 || p.ForeignKeys[0].Name != "cat_parts_maker_fk" {
+			t.Errorf("a NOT VALID foreign key is still a foreign key: %+v", p.ForeignKeys)
+		}
+	})
+}
+
+// TestCatalog_PostgresReadsDependents reads what uses a table: an index on a
+// column, a partial index through its predicate, an expression index on the
+// table and its column, a check, the primary key's index, a view in another
+// schema, and a foreign key from a table nobody named, which is the one a
+// migration cannot otherwise see. One object using two columns is two rows,
+// and a check, which pg_depend records twice per column, is one. A generated
+// column is not a dependent, and on Postgres 18 neither is a NOT NULL
+// constraint, contype 'n', which the case first proves is there.
+func TestCatalog_PostgresReadsDependents(t *testing.T) {
+	ctx := context.Background()
+	inTx(t, func(tx *sql.Tx) {
+		def := scalar(t, tx, `SELECT current_schema()`)
+		exec(t, tx,
+			`CREATE SCHEMA cat_reports`,
+			`CREATE TABLE cat_gadgets (id bigint PRIMARY KEY, price int NOT NULL, note text,
+				doubled int GENERATED ALWAYS AS (price * 2) STORED,
+				CONSTRAINT cat_gadgets_price_positive CHECK (price > 0))`,
+			`CREATE INDEX cat_gadgets_by_price ON cat_gadgets (price) WHERE note IS NOT NULL`,
+			`CREATE INDEX cat_gadgets_lower ON cat_gadgets (lower(note))`,
+			`CREATE TABLE cat_gadget_orders (id bigint PRIMARY KEY, gadget bigint REFERENCES cat_gadgets (id))`,
+			`CREATE VIEW cat_reports.cheap AS SELECT id FROM cat_gadgets WHERE price < 10`,
+		)
+		if v := scalar(t, tx, `SHOW server_version_num`); v >= "180000" {
+			if n := scalar(t, tx, `SELECT count(*) FROM pg_depend d JOIN pg_constraint c ON c.oid = d.objid
+				WHERE d.refobjid = 'cat_gadgets'::regclass AND c.contype = 'n'`); n == "0" {
+				t.Fatal("Postgres 18 should record the NOT NULL constraints as dependents of their columns")
+			}
+		}
+		snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_gadgets"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		own := def + ".cat_gadgets"
+		want := []catalog.Dependent{
+			{Column: "", Kind: catalog.DependentIndex, Table: own, Name: "cat_gadgets_lower"},
+			{Column: "id", Kind: catalog.DependentForeignKey, Table: def + ".cat_gadget_orders", Name: "cat_gadget_orders_gadget_fkey"},
+			{Column: "id", Kind: catalog.DependentIndex, Table: own, Name: "cat_gadgets_pkey"},
+			{Column: "id", Kind: catalog.DependentView, Table: "cat_reports.cheap", Name: "cheap"},
+			{Column: "price", Kind: catalog.DependentCheck, Table: own, Name: "cat_gadgets_price_positive"},
+			{Column: "price", Kind: catalog.DependentIndex, Table: own, Name: "cat_gadgets_by_price"},
+			{Column: "price", Kind: catalog.DependentView, Table: "cat_reports.cheap", Name: "cheap"},
+			{Column: "note", Kind: catalog.DependentIndex, Table: own, Name: "cat_gadgets_by_price"},
+			{Column: "note", Kind: catalog.DependentIndex, Table: own, Name: "cat_gadgets_lower"},
+		}
+		if got := snap.Tables["cat_gadgets"].Dependents; !reflect.DeepEqual(got, want) {
+			t.Errorf("dependents:\n got %+v\nwant %+v", got, want)
+		}
+	})
+}
+
+// TestCatalog_PostgresReadsExtensions reads every installed extension with
+// its schema and version, whatever tables were named: plpgsql, which every
+// database has, and one created in a schema of its own for the test.
+func TestCatalog_PostgresReadsExtensions(t *testing.T) {
+	ctx := context.Background()
+	inTx(t, func(tx *sql.Tx) {
+		exec(t, tx, `CREATE SCHEMA cat_ext`, `CREATE EXTENSION citext SCHEMA cat_ext`)
+		version := scalar(t, tx, `SELECT extversion FROM pg_extension WHERE extname = 'citext'`)
+		snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snap.Extensions["citext"]; got != (catalog.Extension{Schema: "cat_ext", Version: version}) {
+			t.Errorf("citext: %+v, want cat_ext %s", got, version)
+		}
+		if got := snap.Extensions["plpgsql"]; got.Schema != "pg_catalog" || got.Version == "" {
+			t.Errorf("plpgsql: %+v", got)
+		}
+	})
 }

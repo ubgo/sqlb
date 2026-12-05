@@ -90,7 +90,8 @@ func TestCatalog_SQLiteKeyNullabilityIsTheEngines(t *testing.T) {
 // TestCatalog_SQLiteReadsOnlyTheNamedTables reads two tables, one by its bare
 // name and one as main.name, on a transaction, and pins what each holds: the
 // columns in order with their defaults, a descending partial index with its
-// predicate as written, an expression index left out, and a foreign key with
+// predicate as written, an expression index named rather than described, no
+// row estimate, which SQLite does not keep, and a foreign key with
 // no column list resolved to the key of a table nobody named. A table not
 // named is not in the snapshot, and neither is one in another schema.
 func TestCatalog_SQLiteReadsOnlyTheNamedTables(t *testing.T) {
@@ -130,7 +131,10 @@ func TestCatalog_SQLiteReadsOnlyTheNamedTables(t *testing.T) {
 		Where:  "name <> 'unnamed'",
 	}}
 	if !reflect.DeepEqual(w.Indexes, wantIx) {
-		t.Fatalf("widgets indexes (the expression index left out):\n got %+v\nwant %+v", w.Indexes, wantIx)
+		t.Fatalf("widgets indexes (the expression index named elsewhere):\n got %+v\nwant %+v", w.Indexes, wantIx)
+	}
+	if want := []schema.EngineIndexRef{{Name: "widgets_lower"}}; !reflect.DeepEqual(w.EngineIndexes, want) || w.EstimatedRows != -1 {
+		t.Errorf("widgets: engine indexes %+v, estimate %d", w.EngineIndexes, w.EstimatedRows)
 	}
 	wantFK := []schema.ForeignKey{
 		{Columns: []string{"shop", "sku"}, RefTable: "main.widgets", RefColumns: []string{"shop", "sku"}, OnDelete: schema.Cascade, OnUpdate: schema.NoAction},

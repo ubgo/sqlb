@@ -1,8 +1,10 @@
 // Package catalog reads what a live database has: the columns of the tables a
-// caller names, with their types, nullability and defaults, and their primary
-// keys, indexes and foreign keys. It also holds the two comparers that judge a
-// declared default or partial-index predicate against the text a catalogue
-// reprinted.
+// caller names, with their types, nullability, defaults, identity, generated
+// expressions, collations and comments, and their primary keys, indexes with
+// their validity, foreign keys, checks and the objects that depend on them,
+// beside the extensions the database has. It also holds the comparers that
+// judge a declared default, partial-index predicate or collation against what
+// a catalogue reported.
 //
 // It exists so that the tools which compare declared tables with a database
 // read that database one way. contrib/vet checks a library's tables at boot
@@ -20,7 +22,12 @@
 //   - Every read is the engine's own catalogue, one query per question, each
 //     naming the rows it means: Postgres 18 added NOT NULL constraints to
 //     pg_constraint as contype 'n', so a read that does not say contype 'f'
-//     for foreign keys reads rows it does not mean.
+//     for foreign keys, 'c' for checks and which kinds it means for
+//     dependents reads rows it does not mean.
+//   - A collation is compared in one form. Postgres reports a column's
+//     collation as schema.name, while a declaration names a collation found
+//     through search_path bare; [SameCollation] brings both to the qualified
+//     form, using whether the collation is visible on the search path.
 //   - Only the standard library and the layers below: render for the
 //     dialect's name and placeholders, schema for the index, key and
 //     foreign-key shapes a description already uses, and exec for DBTX, the
@@ -29,11 +36,19 @@
 //     pool, a pinned connection, or the transaction a migration applies its
 //     change in.
 //
-// Known normalisations the readers will own, not yet done here: a column
-// collation found through search_path is described unqualified by
-// pg.ColumnCollate and reported as schema.name by Postgres, so a reader of
-// collations must bring both to one form before they are compared. Collations
-// are not read yet; the reader that adds them owns that rule.
+// What is read on which engine. Postgres is read in full. MySQL adds to the
+// columns, keys and foreign keys its comments, identity (AUTO_INCREMENT),
+// generated columns, collations, checks, estimated rows and indexes with an
+// expression key by name; it has no index validity, NOT VALID constraint or
+// extension to read. Left to phase 2, because none of it is a cheap read:
+// on MySQL, a table's dependents (information_schema.view_table_usage and
+// the foreign keys other tables point at it), which phase 1 does not need
+// because it refuses every drop on MySQL; on SQLite, identity, generated
+// columns, collations and checks, which exist only in the CREATE TABLE text
+// in sqlite_master and would have to be parsed. SQLite names its expression
+// indexes and keeps no comments, row estimates or anything Postgres-only. A
+// SQLite generated column is not listed at all: pragma_table_info leaves it
+// out.
 //
 // The package stays out of the root facade, as scan, schema and ddl do: its
 // Table, Column, Read and Key would collide with, or read as, the query
@@ -64,29 +79,109 @@ type Querier interface {
 // SQLite, which a reference written without a schema means. Tables holds one
 // entry per table name Read was given that the database has, keyed by that
 // name exactly as given; a name the database does not have is absent, never
-// an empty Table.
+// an empty Table. Extensions is every extension the database has installed,
+// keyed by name, on Postgres; the other engines have none, and it is nil.
 type Snapshot struct {
 	DefaultSchema string
 	Tables        map[string]Table
+	Extensions    map[string]Extension
+}
+
+// Extension is one installed Postgres extension: the schema its objects were
+// created in and its installed version, as pg_extension records them. A
+// migration reads it to refuse an extension installed in another schema than
+// declared, or below the version it needs, rather than creating it twice.
+type Extension struct {
+	Schema  string
+	Version string
 }
 
 // Table is one table as the catalogue describes it. Schema is the schema it
-// was found in, so a name given bare reads back qualified. Columns are in the
-// table's own order. PrimaryKey is the key's columns in key order, nil for a
-// table without one. Indexes are every index on plain columns except the
-// primary key's, each with its key orders, NULLS placement where the engine
-// records one (Postgres) and a partial index's predicate in Where as the
-// engine prints it; an index with an expression key is left out, because
+// was found in, so a name given bare reads back qualified. Comment is the
+// table's comment, empty for none. EstimatedRows is the engine's estimate of
+// its row count, for a message about how long a change may take and never
+// for a decision: Postgres's reltuples, MySQL's table_rows, and -1 where
+// there is no estimate, on SQLite and for a Postgres table never vacuumed or
+// analysed. Columns are in the table's own order. PrimaryKey is the key's
+// columns in key order, nil for a table without one.
+//
+// Indexes are every index on plain columns except the primary key's, each
+// with its key orders, NULLS placement where the engine records one
+// (Postgres) and a partial index's predicate in Where as the engine prints
+// it. An index with an expression key is not among them, because
 // schema.Index has no place for one and its column list alone would call it
-// something it is not. ForeignKeys carry RefTable as "schema.table" always.
+// something it is not; it is named in EngineIndexes instead, which is how a
+// declaration's schema.EngineIndexRef finds it. InvalidIndexes names every
+// index, of either list, that Postgres has not finished building: a
+// CREATE INDEX CONCURRENTLY that failed leaves one behind under its name,
+// which is taken, and the planner must not use it. Such an index is still
+// listed where its shape puts it.
+//
+// ForeignKeys carry RefTable as "schema.table" always. Checks are the
+// table's CHECK constraints with the predicate as the engine prints it.
+// NotValid names every check and foreign key Postgres has not validated, one
+// added NOT VALID whose VALIDATE has not run; Postgres 18 also counts a
+// constraint declared NOT ENFORCED as not validated, and enforcement itself
+// is not read. Dependents are the objects that use the table or one of its
+// columns (see [Dependent]).
 type Table struct {
-	Schema      string
-	Name        string
-	Columns     []Column
-	PrimaryKey  []string
-	Indexes     []schema.Index
-	ForeignKeys []schema.ForeignKey
+	Schema         string
+	Name           string
+	Comment        string
+	EstimatedRows  int64
+	Columns        []Column
+	PrimaryKey     []string
+	Indexes        []schema.Index
+	EngineIndexes  []schema.EngineIndexRef
+	InvalidIndexes []InvalidIndex
+	ForeignKeys    []schema.ForeignKey
+	Checks         []schema.Check
+	NotValid       []string
+	Dependents     []Dependent
 }
+
+// InvalidIndex is an index Postgres does not use for queries, pg_index's
+// indisvalid false. Ready is indisready: true when writes still maintain it,
+// a build that failed while validating, and false when they do not, a build
+// that failed before. Either way it is dropped and built again, never
+// trusted; Ready only says how far the failed build got.
+type InvalidIndex struct {
+	Name  string
+	Ready bool
+}
+
+// Dependent is an object that uses a table, or one of its columns, which a
+// change to that table must account for: Postgres drops an index or check on
+// a dropped column silently, and refuses the drop while a view or another
+// table's foreign key uses it. Column is the column of the read table that
+// is used, or empty when the object depends on the table as a whole (an
+// expression index does both). Table is the relation the object belongs to,
+// as "schema.table": the table an index or constraint is on, which for a
+// foreign key from another table is that other table, and for a view the
+// view itself. Name is the index's, the constraint's or the view's own name.
+// One object using two columns is two dependents. They are ordered by
+// column, the table as a whole first, then by kind, table and name.
+type Dependent struct {
+	Column string
+	Kind   DependentKind
+	Table  string
+	Name   string
+}
+
+// DependentKind is what kind of object a [Dependent] is. It is a closed set
+// the readers produce and nothing renders, named so a message can say it.
+type DependentKind string
+
+// The dependent kinds. DependentIndex includes the index behind a primary
+// key, unique or exclusion constraint, under the constraint's name, which
+// is the index's. A generated column is not a dependent: Postgres refuses to
+// drop a column one uses, naming it, so nothing is lost silently.
+const (
+	DependentView       DependentKind = "view"
+	DependentIndex      DependentKind = "index"
+	DependentCheck      DependentKind = "check"
+	DependentForeignKey DependentKind = "foreign key"
+)
 
 // Column is one column as the catalogue describes it. Type is the engine's
 // own spelling, lower-cased, information_schema's data_type on Postgres and
@@ -94,16 +189,36 @@ type Table struct {
 // the type with its length and precision, varchar(255) where Type is varchar,
 // and empty on the other engines, whose Type already carries it. Nullable is
 // whether the engine lets the column hold NULL, which on SQLite follows its
-// own primary-key rule (see [Read]). Default is the default as SQL text, nil
-// for none; Postgres and SQLite report SQL already and MySQL's unquoted
-// literal is quoted here, so every engine's is SQL. Compare it by meaning
-// with [CompareDefault], never as a string.
+// own primary-key rule (see [Read]) and on Postgres is false for every
+// identity column, as schema describes one. Default is the default as SQL
+// text, nil for none; Postgres and SQLite report SQL already and MySQL's
+// unquoted literal is quoted here, so every engine's is SQL. Compare it by
+// meaning with [CompareDefault], never as a string. Comment is the column's
+// comment, empty for none.
+//
+// Identity is the engine supplying the value: a Postgres identity's kind,
+// and schema.IdentityByDefault for a MySQL AUTO_INCREMENT. Generated is a
+// generated column's expression as the engine prints it and whether it is
+// stored; an identity or generated column has no Default.
+//
+// Collation is the collation the column has, empty for a type that takes
+// none: on Postgres always qualified, "schema.name", the database default
+// included as "pg_catalog.default", and on MySQL the collation's name, which
+// has no schema. CollationVisible is whether Postgres finds that collation by
+// its bare name through the connection's search_path, which is what lets a
+// declaration name it bare; compare a declared collation with
+// [SameCollation], never as a string.
 type Column struct {
-	Name       string
-	Type       string
-	ColumnType string
-	Nullable   bool
-	Default    *string
+	Name             string
+	Type             string
+	ColumnType       string
+	Nullable         bool
+	Default          *string
+	Comment          string
+	Identity         schema.IdentityKind
+	Generated        schema.Generated
+	Collation        string
+	CollationVisible bool
 }
 
 // Key is the name a table is given to [Read] and kept under in
@@ -126,10 +241,13 @@ var ErrUnknownAction = errors.New("sqlb/catalog: the catalogue reports an unknow
 // meaning the connection's default schema, or "schema.table", the first dot
 // separating the two; [Key] builds one. On SQLite the only schema is "main".
 //
-// Nothing outside the named tables is inspected, with one exception on SQLite:
-// a foreign key written REFERENCES t with no column list names t's primary
-// key, which SQLite reports as NULL, so t's key columns are read to fill
-// RefColumns.
+// Nothing outside the named tables is inspected, with two exceptions. The
+// objects that depend on a named table are named in its Dependents, a view
+// or another table's foreign key included, without reading their shapes;
+// and on SQLite a foreign key written REFERENCES t with no column list names
+// t's primary key, which SQLite reports as NULL, so t's key columns are read
+// to fill RefColumns. On Postgres the installed extensions are read whatever
+// the tables, since they belong to the database rather than to a table.
 //
 // A SQLite primary-key column's nullability is SQLite's rule, not the SQL
 // standard's: it holds NULL unless it is declared NOT NULL, the table is

@@ -3,7 +3,9 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,13 +20,15 @@ const columnSep = "\x1f"
 
 // engineQueries is what one information_schema engine is asked. The %s in
 // columns is the filter pairsIn renders over its two named expressions.
+// extensions is empty for an engine that has none.
 type engineQueries struct {
 	defaultSchema  string
+	extensions     string
 	tables         string
 	columns        string
 	columnsFilter  [2]string
 	quotedDefaults bool // MySQL reports a literal default unquoted
-	keys           func(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error
+	objects        func(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error
 }
 
 // The Postgres queries. Each reads only user schemas: the system schemas,
@@ -33,35 +37,85 @@ type engineQueries struct {
 // the connecting role can access, so a table the role has no privilege on
 // reads as absent. Every name is compared as text, so a driver never has to
 // encode a parameter as information_schema's sql_identifier or as name.
+//
+// The columns query joins pg_attribute for what information_schema does not
+// say plainly: attidentity ('a' ALWAYS, 'd' BY DEFAULT), attgenerated ('s'
+// stored, 'v' virtual on Postgres 18) with the expression from pg_attrdef,
+// the collation by attcollation, qualified, with pg_collation_is_visible,
+// and the comments. information_schema's collation_name is NULL for a column
+// on its type's default and its column_default NULL for a generated column,
+// so neither would do. The table's comment and reltuples ride on each of its
+// column rows rather than costing a query of their own.
 var postgresQueries = engineQueries{
 	defaultSchema: `SELECT current_schema()`,
+	extensions: `SELECT e.extname, n.nspname, e.extversion
+		FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+		ORDER BY e.extname`,
 	tables: `SELECT DISTINCT table_schema::text, table_name::text
 		FROM information_schema.columns
 		WHERE table_schema <> 'information_schema' AND left(table_schema, 3) <> 'pg_'
 		ORDER BY 1, 2`,
-	columns: `SELECT table_schema, table_name, column_name, lower(data_type), is_nullable = 'YES', column_default, '', ''
-		FROM information_schema.columns
-		WHERE table_schema <> 'information_schema' AND left(table_schema, 3) <> 'pg_' AND %s
-		ORDER BY table_schema, table_name, ordinal_position`,
-	columnsFilter: [2]string{"table_schema::text", "table_name::text"},
-	keys:          readPostgresKeys,
+	columns: `SELECT c.table_schema, c.table_name, c.column_name, lower(c.data_type), c.is_nullable = 'YES', c.column_default, '', '',
+			COALESCE(col_description(t.oid, a.attnum), ''), a.attidentity::text, a.attgenerated::text,
+			CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) END,
+			COALESCE(cn.nspname::text, ''), COALESCE(co.collname::text, ''), COALESCE(pg_collation_is_visible(co.oid), false),
+			COALESCE(obj_description(t.oid, 'pg_class'), ''), t.reltuples::bigint
+		FROM information_schema.columns c
+		JOIN pg_namespace n ON n.nspname = c.table_schema::name
+		JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name::name
+		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = c.column_name::name
+		LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+		LEFT JOIN pg_collation co ON co.oid = a.attcollation
+		LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace
+		WHERE c.table_schema <> 'information_schema' AND left(c.table_schema, 3) <> 'pg_' AND %s
+		ORDER BY c.table_schema, c.table_name, c.ordinal_position`,
+	columnsFilter: [2]string{"c.table_schema::text", "c.table_name::text"},
+	objects:       readPostgresObjects,
 }
 
-// The MySQL queries, over every schema but the server's own.
+// The MySQL queries, over every schema but the server's own. The columns
+// query states identity and generated in Postgres's letters, from extra, so
+// one scan reads both engines: 'd' for auto_increment, which takes an
+// explicit value as a BY DEFAULT identity does, and 's' or 'v' for a STORED
+// or VIRTUAL GENERATED column. MySQL's collations have no schema. table_rows
+// is NULL for a view, which has no estimate.
 var mysqlQueries = engineQueries{
 	defaultSchema: `SELECT DATABASE()`,
 	tables: `SELECT DISTINCT table_schema, table_name
 		FROM information_schema.columns
 		WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
 		ORDER BY 1, 2`,
-	columns: `SELECT table_schema, table_name, column_name, lower(data_type), is_nullable = 'YES', column_default, extra, lower(column_type)
-		FROM information_schema.columns
-		WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') AND %s
-		ORDER BY table_schema, table_name, ordinal_position`,
-	columnsFilter:  [2]string{"table_schema", "table_name"},
+	columns: `SELECT c.table_schema, c.table_name, c.column_name, lower(c.data_type), c.is_nullable = 'YES', c.column_default, c.extra, lower(c.column_type),
+			c.column_comment,
+			CASE WHEN LOCATE('auto_increment', c.extra) > 0 THEN 'd' ELSE '' END,
+			CASE WHEN LOCATE('STORED GENERATED', c.extra) > 0 THEN 's' WHEN LOCATE('VIRTUAL GENERATED', c.extra) > 0 THEN 'v' ELSE '' END,
+			NULLIF(c.generation_expression, ''),
+			'', COALESCE(c.collation_name, ''), false,
+			t.table_comment, COALESCE(t.table_rows, -1)
+		FROM information_schema.columns c
+		JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+		WHERE c.table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') AND %s
+		ORDER BY c.table_schema, c.table_name, c.ordinal_position`,
+	columnsFilter:  [2]string{"c.table_schema", "c.table_name"},
 	quotedDefaults: true,
-	keys:           readMySQLKeys,
+	objects:        readMySQLObjects,
 }
+
+// identityKinds maps the columns query's identity letter to schema's kind.
+var identityKinds = map[string]schema.IdentityKind{
+	"": schema.IdentityNone, "a": schema.IdentityAlways, "d": schema.IdentityByDefault,
+}
+
+// The columns query's generated letters: stored, virtual, or not generated.
+const (
+	generatedStored  = "s"
+	generatedVirtual = "v"
+)
+
+// ErrUnknownColumnKind is returned when a catalogue reports an identity or
+// generated kind this package has no name for, rather than reading the
+// column as an ordinary one.
+var ErrUnknownColumnKind = errors.New("sqlb/catalog: the catalogue reports an unknown identity or generated kind")
 
 // pairsIn renders "(a, b) IN ((p1, p2), ...)" over the targets in the
 // dialect's placeholders, and its arguments.
@@ -80,27 +134,79 @@ func pairsIn(d render.Dialect, exprs [2]string, ts []target) (string, []any) {
 	return b.String(), args
 }
 
-// readInformationSchema is Read on Postgres and MySQL: the default schema,
-// then the named tables' columns, then their keys.
+// readInformationSchema is Read on Postgres and MySQL: the default schema
+// and the extensions, then the named tables' columns, then everything else
+// about them.
 func readInformationSchema(ctx context.Context, q Querier, d render.Dialect, names []string, e engineQueries) (Snapshot, error) {
 	var def sql.NullString
 	if err := queryOne(ctx, q, e.defaultSchema, nil, &def); err != nil {
 		return Snapshot{}, err
 	}
+	exts, err := readExtensions(ctx, q, e.extensions)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	ts, asked := resolve(names, def.String)
 	b := newSnapshotBuilder()
-	if len(ts) == 0 {
-		return b.snapshot(def.String, asked), nil
+	if len(ts) > 0 {
+		if err := readColumns(ctx, q, d, ts, e, b); err != nil {
+			return Snapshot{}, err
+		}
+		if err := e.objects(ctx, q, d, ts, b); err != nil {
+			return Snapshot{}, err
+		}
 	}
-	filter, args := pairsIn(d, e.columnsFilter, ts)
-	err := eachRow(ctx, q, fmt.Sprintf(e.columns, filter), args, func(rows *sql.Rows) error {
-		var sch, table, name, typ, extra, colType string
-		var nullable bool
-		var dflt sql.NullString
-		if err := rows.Scan(&sch, &table, &name, &typ, &nullable, &dflt, &extra, &colType); err != nil {
+	snap := b.snapshot(def.String, asked)
+	snap.Extensions = exts
+	return snap, nil
+}
+
+// readExtensions reads every installed extension by name; an engine with no
+// extensions query has none, and nil is returned.
+func readExtensions(ctx context.Context, q Querier, query string) (map[string]Extension, error) {
+	if query == "" {
+		return nil, nil
+	}
+	out := map[string]Extension{}
+	err := eachRow(ctx, q, query, nil, func(rows *sql.Rows) error {
+		var name string
+		var x Extension
+		if err := rows.Scan(&name, &x.Schema, &x.Version); err != nil {
 			return err
 		}
-		col := Column{Name: name, Type: typ, Nullable: nullable, ColumnType: colType}
+		out[name] = x
+		return nil
+	})
+	return out, err
+}
+
+// readColumns reads the named tables' columns, and the table facts that ride
+// on each column row, into b.
+func readColumns(ctx context.Context, q Querier, d render.Dialect, ts []target, e engineQueries, b *snapshotBuilder) error {
+	filter, args := pairsIn(d, e.columnsFilter, ts)
+	return eachRow(ctx, q, fmt.Sprintf(e.columns, filter), args, func(rows *sql.Rows) error {
+		var sch, table, name, typ, extra, colType, comment, identity, generated, collSchema, collName, tableComment string
+		var nullable, collVisible bool
+		var dflt, genExpr sql.NullString
+		var estimate int64
+		if err := rows.Scan(&sch, &table, &name, &typ, &nullable, &dflt, &extra, &colType,
+			&comment, &identity, &generated, &genExpr, &collSchema, &collName, &collVisible, &tableComment, &estimate); err != nil {
+			return err
+		}
+		col := Column{Name: name, Type: typ, Nullable: nullable, ColumnType: colType, Comment: comment,
+			Collation: Key(collSchema, collName), CollationVisible: collVisible}
+		kind, ok := identityKinds[identity]
+		if !ok {
+			return fmt.Errorf("%w: identity %q on %s.%s", ErrUnknownColumnKind, identity, table, name)
+		}
+		col.Identity = kind
+		switch generated {
+		case "":
+		case generatedStored, generatedVirtual:
+			col.Generated = schema.Generated{Expr: genExpr.String, Stored: generated == generatedStored}
+		default:
+			return fmt.Errorf("%w: generated %q on %s.%s", ErrUnknownColumnKind, generated, table, name)
+		}
 		if dflt.Valid {
 			v := dflt.String
 			col.Default = &v
@@ -109,26 +215,22 @@ func readInformationSchema(ctx context.Context, q Querier, d render.Dialect, nam
 			}
 		}
 		t := b.table(sch, table)
+		t.Comment, t.EstimatedRows = tableComment, estimate
 		t.Columns = append(t.Columns, col)
 		return nil
 	})
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if err := e.keys(ctx, q, d, ts, b); err != nil {
-		return Snapshot{}, err
-	}
-	return b.snapshot(def.String, asked), nil
 }
 
-// The Postgres key queries. Each was checked against Postgres 17's and 18's
-// own output.
+// The Postgres queries for everything but columns. Each was checked against
+// Postgres 17's and 18's own output.
 const (
 	// pgIndexQuery reads every index with its key columns in order: INCLUDE
-	// columns (beyond indnkeyatts) are not key columns, and an expression key
-	// is attnum 0 and its index is skipped. indoption holds one flag word per
-	// key column, bit 1 DESC and bit 2 NULLS FIRST; a partial index's
-	// predicate is pg_get_expr of indpred, NULL for an index that is not.
+	// columns (beyond indnkeyatts) are not key columns. An expression key is
+	// attnum 0, and such an index is flagged so it is named rather than
+	// described. indoption holds one flag word per key column, bit 1 DESC
+	// and bit 2 NULLS FIRST; a partial index's predicate is pg_get_expr of
+	// indpred, NULL for an index that is not. indisvalid and indisready say
+	// how far its build got.
 	pgIndexQuery = `SELECT n.nspname, c.relname, i.indisprimary, i.indisunique,
 			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
 				FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
@@ -138,19 +240,20 @@ const (
 			(SELECT string_agg(o.opt::text, chr(31) ORDER BY o.ord)
 				FROM unnest(i.indoption::int2[]) WITH ORDINALITY AS o(opt, ord)
 				WHERE o.ord <= i.indnkeyatts),
-			pg_get_expr(i.indpred, i.indrelid)
+			pg_get_expr(i.indpred, i.indrelid),
+			0 = ANY (i.indkey::int2[]), i.indisvalid, i.indisready
 		FROM pg_index i
 		JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_class x ON x.oid = i.indexrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_'
-			AND NOT (0 = ANY (i.indkey::int2[])) AND %s
+		WHERE n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_' AND %s
 		ORDER BY n.nspname, c.relname, x.relname`
 	// pgForeignKeyQuery reads each foreign key once, by contype 'f': Postgres
 	// 18 also keeps NOT NULL constraints in pg_constraint, as contype 'n', and
 	// the filter, not the join on the referenced table that happens to drop
 	// every row without one, is what says which rows are meant. A partition's
 	// copy of its parent's key has conparentid set and is skipped.
+	// convalidated is false for a key added NOT VALID and not yet validated.
 	pgForeignKeyQuery = `SELECT n.nspname, c.relname, con.conname, rn.nspname, rc.relname,
 			con.confdeltype, con.confupdtype,
 			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
@@ -158,7 +261,8 @@ const (
 				JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum),
 			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
 				FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
-				JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum)
+				JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum),
+			con.convalidated
 		FROM pg_constraint con
 		JOIN pg_class c ON c.oid = con.conrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -167,14 +271,78 @@ const (
 		WHERE con.contype = 'f' AND con.conparentid = 0
 			AND n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_' AND %s
 		ORDER BY n.nspname, c.relname, con.conname`
+	// pgCheckQuery reads each CHECK constraint by contype 'c', for the reason
+	// pgForeignKeyQuery names its type: a NOT NULL constraint on Postgres 18
+	// is a contype 'n' row with no expression. pg_get_expr prints the
+	// predicate as Postgres reprints it, (price > 0) for price > 0.
+	pgCheckQuery = `SELECT n.nspname, c.relname, con.conname, pg_get_expr(con.conbin, con.conrelid), con.convalidated
+		FROM pg_constraint con
+		JOIN pg_class c ON c.oid = con.conrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE con.contype = 'c'
+			AND n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_' AND %s
+		ORDER BY n.nspname, c.relname, con.conname`
+	// pgDependentsQuery reads, from pg_depend, every view, index and
+	// constraint that uses a named table or one of its columns, one branch
+	// per kind of object. refobjsubid is the column's attnum, 0 for the table
+	// as a whole. Only normal ('n') and automatic ('a') dependencies are
+	// meant; the internal ones are the table's own row type, TOAST table and
+	// identity sequence. A view is reached through its rewrite rule, whose
+	// own dependency on the view is skipped. A constraint is named by its
+	// kind: 'c' check and 'f' foreign key, and 'p', 'u' and 'x' report their
+	// index, which depends on the constraint rather than on the columns. The
+	// list of kinds is what keeps out Postgres 18's NOT NULL constraints,
+	// contype 'n', which depend on their column too. A check depends on its
+	// columns twice, once of each kind, hence UNION rather than UNION ALL.
+	// %[1]s is the filter, which every branch repeats over the same numbered
+	// placeholders.
+	pgDependentsQuery = `SELECT n.nspname, c.relname, d.refobjsubid, COALESCE(a.attname::text, ''), 'view', vn.nspname, v.relname, v.relname
+		FROM pg_depend d
+		JOIN pg_class c ON c.oid = d.refobjid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid AND d.refobjsubid > 0
+		JOIN pg_rewrite r ON r.oid = d.objid
+		JOIN pg_class v ON v.oid = r.ev_class
+		JOIN pg_namespace vn ON vn.oid = v.relnamespace
+		WHERE d.refclassid = 'pg_class'::regclass AND d.classid = 'pg_rewrite'::regclass AND d.deptype IN ('n', 'a')
+			AND v.oid <> d.refobjid AND %[1]s
+	UNION
+	SELECT n.nspname, c.relname, d.refobjsubid, COALESCE(a.attname::text, ''), 'index', tn.nspname, t.relname, x.relname
+		FROM pg_depend d
+		JOIN pg_class c ON c.oid = d.refobjid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid AND d.refobjsubid > 0
+		JOIN pg_index i ON i.indexrelid = d.objid
+		JOIN pg_class x ON x.oid = i.indexrelid
+		JOIN pg_class t ON t.oid = i.indrelid
+		JOIN pg_namespace tn ON tn.oid = t.relnamespace
+		WHERE d.refclassid = 'pg_class'::regclass AND d.classid = 'pg_class'::regclass AND d.deptype IN ('n', 'a') AND %[1]s
+	UNION
+	SELECT n.nspname, c.relname, d.refobjsubid, COALESCE(a.attname::text, ''),
+			CASE con.contype WHEN 'c' THEN 'check' WHEN 'f' THEN 'foreign key' ELSE 'index' END, tn.nspname, t.relname, con.conname
+		FROM pg_depend d
+		JOIN pg_class c ON c.oid = d.refobjid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid AND d.refobjsubid > 0
+		JOIN pg_constraint con ON con.oid = d.objid
+		JOIN pg_class t ON t.oid = con.conrelid
+		JOIN pg_namespace tn ON tn.oid = t.relnamespace
+		WHERE d.refclassid = 'pg_class'::regclass AND d.classid = 'pg_constraint'::regclass AND d.deptype IN ('n', 'a')
+			AND con.contype IN ('c', 'f', 'p', 'u', 'x') AND %[1]s
+	ORDER BY 1, 2, 3, 5, 6, 7, 8`
 )
 
-// pgTableFilter is the pair the Postgres key queries filter on, as text.
+// pgTableFilter is the pair the Postgres queries filter on, as text.
 var pgTableFilter = [2]string{"n.nspname::text", "c.relname::text"}
 
 // pgActions maps pg_constraint's action letters to schema's names.
 var pgActions = map[string]schema.Action{
 	"a": schema.NoAction, "r": schema.Restrict, "c": schema.Cascade, "n": schema.SetNull, "d": schema.SetDefault,
+}
+
+// pgDependentKinds maps pgDependentsQuery's kind column to DependentKind.
+var pgDependentKinds = map[string]DependentKind{
+	"view": DependentView, "index": DependentIndex, "check": DependentCheck, "foreign key": DependentForeignKey,
 }
 
 func splitCols(s sql.NullString) []string {
@@ -184,34 +352,55 @@ func splitCols(s sql.NullString) []string {
 	return strings.Split(s.String, columnSep)
 }
 
-func readPostgresKeys(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error {
+// readPostgresObjects reads the named tables' indexes, foreign keys, checks
+// and dependents into b.
+func readPostgresObjects(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error {
 	filter, args := pairsIn(d, pgTableFilter, ts)
-	err := eachRow(ctx, q, fmt.Sprintf(pgIndexQuery, filter), args, func(rows *sql.Rows) error {
-		var sch, table, name string
-		var primary, unique bool
-		var cols, opts, pred sql.NullString
-		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred); err != nil {
+	for _, read := range []func(context.Context, Querier, string, []any, *snapshotBuilder) error{
+		readPostgresIndexes, readPostgresForeignKeys, readPostgresChecks, readPostgresDependents,
+	} {
+		if err := read(ctx, q, filter, args, b); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []any, b *snapshotBuilder) error {
+	return eachRow(ctx, q, fmt.Sprintf(pgIndexQuery, filter), args, func(rows *sql.Rows) error {
+		var sch, table, name string
+		var primary, unique, expr, valid, ready bool
+		var cols, opts, pred sql.NullString
+		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred, &expr, &valid, &ready); err != nil {
+			return err
+		}
+		t := b.table(sch, table)
+		if !valid {
+			t.InvalidIndexes = append(t.InvalidIndexes, InvalidIndex{Name: name, Ready: ready})
+		}
+		switch {
+		case expr:
+			t.EngineIndexes = append(t.EngineIndexes, schema.EngineIndexRef{Name: name})
+			return nil
+		case primary:
+			t.PrimaryKey = splitCols(cols)
+			return nil
 		}
 		orders, err := pgOrders(opts)
 		if err != nil {
 			return fmt.Errorf("sqlb/catalog: index %s: %w", name, err)
 		}
-		t := b.table(sch, table)
-		if primary {
-			t.PrimaryKey = splitCols(cols)
-			return nil
-		}
 		t.Indexes = append(t.Indexes, schema.Index{Name: name, Columns: splitCols(cols), Unique: unique, Orders: orders, Where: pred.String})
 		return nil
 	})
-	if err != nil {
-		return err
-	}
+}
+
+func readPostgresForeignKeys(ctx context.Context, q Querier, filter string, args []any, b *snapshotBuilder) error {
 	return eachRow(ctx, q, fmt.Sprintf(pgForeignKeyQuery, filter), args, func(rows *sql.Rows) error {
 		var sch, table, name, rsch, rtable, del, upd string
 		var cols, rcols sql.NullString
-		if err := rows.Scan(&sch, &table, &name, &rsch, &rtable, &del, &upd, &cols, &rcols); err != nil {
+		var validated bool
+		if err := rows.Scan(&sch, &table, &name, &rsch, &rtable, &del, &upd, &cols, &rcols, &validated); err != nil {
 			return err
 		}
 		onDel, ok1 := pgActions[del]
@@ -224,6 +413,49 @@ func readPostgresKeys(ctx context.Context, q Querier, d render.Dialect, ts []tar
 			Name: name, Columns: splitCols(cols), RefTable: rsch + "." + rtable, RefColumns: splitCols(rcols),
 			OnDelete: onDel, OnUpdate: onUpd,
 		})
+		if !validated {
+			t.NotValid = append(t.NotValid, name)
+		}
+		return nil
+	})
+}
+
+func readPostgresChecks(ctx context.Context, q Querier, filter string, args []any, b *snapshotBuilder) error {
+	err := eachRow(ctx, q, fmt.Sprintf(pgCheckQuery, filter), args, func(rows *sql.Rows) error {
+		var sch, table, name, expr string
+		var validated bool
+		if err := rows.Scan(&sch, &table, &name, &expr, &validated); err != nil {
+			return err
+		}
+		t := b.table(sch, table)
+		t.Checks = append(t.Checks, schema.Check{Name: name, Expr: expr})
+		if !validated {
+			t.NotValid = append(t.NotValid, name)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, t := range b.tables {
+		slices.Sort(t.NotValid)
+	}
+	return nil
+}
+
+func readPostgresDependents(ctx context.Context, q Querier, filter string, args []any, b *snapshotBuilder) error {
+	return eachRow(ctx, q, fmt.Sprintf(pgDependentsQuery, filter), args, func(rows *sql.Rows) error {
+		var sch, table, col, kind, dsch, dtable, name string
+		var attnum int
+		if err := rows.Scan(&sch, &table, &attnum, &col, &kind, &dsch, &dtable, &name); err != nil {
+			return err
+		}
+		k, ok := pgDependentKinds[kind]
+		if !ok {
+			return fmt.Errorf("sqlb/catalog: unknown dependent kind %q on %s.%s", kind, sch, table)
+		}
+		t := b.table(sch, table)
+		t.Dependents = append(t.Dependents, Dependent{Column: col, Kind: k, Table: Key(dsch, dtable), Name: name})
 		return nil
 	})
 }
@@ -261,7 +493,7 @@ func pgOrders(opts sql.NullString) ([]schema.KeyOrder, error) {
 // The MySQL key queries, checked against MySQL 8.4's own output.
 const (
 	// mysqlIndexQuery reads every index column in order; an expression key
-	// part has no column_name and makes its index skipped. collation is A for
+	// part has no column_name, and its index is named rather than described. collation is A for
 	// ascending, D for descending and NULL for a key that is not sorted, a
 	// HASH or FULLTEXT one. MySQL has no partial indexes.
 	mysqlIndexQuery = `SELECT table_schema, table_name, index_name, non_unique = 0, column_name, collation
@@ -276,9 +508,37 @@ const (
 		WHERE k.referenced_table_name IS NOT NULL
 			AND k.table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') AND %s
 		ORDER BY k.table_schema, k.table_name, k.constraint_name, k.ordinal_position`
+	// mysqlCheckQuery reads each CHECK constraint of a table, a column's
+	// included, with its predicate as MySQL prints it, (`price` > 0). MySQL
+	// has no NOT VALID; its NOT ENFORCED is not read, as on Postgres.
+	mysqlCheckQuery = `SELECT tc.table_schema, tc.table_name, tc.constraint_name, cc.check_clause
+		FROM information_schema.table_constraints tc
+		JOIN information_schema.check_constraints cc
+			ON cc.constraint_schema = tc.constraint_schema AND cc.constraint_name = tc.constraint_name
+		WHERE tc.constraint_type = 'CHECK'
+			AND tc.table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') AND %s
+		ORDER BY tc.table_schema, tc.table_name, tc.constraint_name`
 	// mysqlPrimaryIndex is the name MySQL gives every primary key's index.
 	mysqlPrimaryIndex = "PRIMARY"
 )
+
+// readMySQLObjects reads the named tables' indexes, foreign keys and checks
+// into b.
+func readMySQLObjects(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error {
+	if err := readMySQLKeys(ctx, q, d, ts, b); err != nil {
+		return err
+	}
+	filter, args := pairsIn(d, [2]string{"tc.table_schema", "tc.table_name"}, ts)
+	return eachRow(ctx, q, fmt.Sprintf(mysqlCheckQuery, filter), args, func(rows *sql.Rows) error {
+		var sch, table, name, expr string
+		if err := rows.Scan(&sch, &table, &name, &expr); err != nil {
+			return err
+		}
+		t := b.table(sch, table)
+		t.Checks = append(t.Checks, schema.Check{Name: name, Expr: expr})
+		return nil
+	})
+}
 
 func readMySQLKeys(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error {
 	type idx struct {
@@ -321,10 +581,11 @@ func readMySQLKeys(ctx context.Context, q Querier, d render.Dialect, ts []target
 	}
 	for _, k := range order {
 		x := byKey[k]
+		t := b.table(x.sch, x.table)
 		if x.expr {
+			t.EngineIndexes = append(t.EngineIndexes, schema.EngineIndexRef{Name: x.name})
 			continue
 		}
-		t := b.table(x.sch, x.table)
 		if x.name == mysqlPrimaryIndex {
 			t.PrimaryKey = x.cols
 			continue
