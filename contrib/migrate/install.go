@@ -26,6 +26,16 @@ type Table interface {
 type Contribution struct {
 	Owner  string
 	Tables []Table
+	// Generation is the number of the owner's definitions, 1 or more, raised
+	// by the owner whenever its tables change. The ledger records the
+	// generation every row of the owner was written under, and a release
+	// whose generation is below the highest recorded one is older than the
+	// database: it changes nothing for the owner, so a rolling deploy or a
+	// rollback never moves the schema back (NewerPolicy says when it may
+	// still start). A definition that returns to an earlier shape is a new
+	// generation like any other change. Forgetting to raise it is what
+	// migratetest.Generations catches. Install does not read it.
+	Generation int
 }
 
 // Install orders every contributed CREATE TABLE so each table is created after

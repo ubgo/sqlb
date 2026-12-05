@@ -20,6 +20,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Indexes](#indexes)
 - [Engines](#engines)
 - [Checksums](#checksums)
+- [Generations](#generations)
 - [Why this is a separate module](#why-this-is-a-separate-module)
 
 ## Deliberately narrow
@@ -154,7 +155,7 @@ MySQL's text spelling is `VARCHAR(255)`, which cannot hold an owner's encoded st
 
 ### Reading the ledger
 
-`Applied(ctx, conn)` returns every recorded row as an `AppliedMigration`, its `Owner`, `Name`, `Checksum` and `AppliedAt` in UTC, and its `Kind`, `Seq`, `Generation` and `Effect`, oldest first: the rows written without a sequence first (every row `Apply` and `Adopt` write, a `RowMigration` with a zero `Seq`), by `AppliedAt`, with rows recorded at the same instant in owner then name order; then the rows the migrator writes, by `Seq`, whatever their times say. `AppliedDB` pins a connection from a pool. A database with no ledger table yet returns an empty list, not an error: the table's existence is read from the engine's catalogue (`to_regclass` on Postgres, `information_schema.tables` in the current database on MySQL, `sqlite_master` on SQLite), so any other failure is still returned rather than read as "nothing applied". It takes no lock, since a ledger row commits with its migration. A caller uses it to report a schema's version, or to refuse a database newer than its code without reading the ledger table's columns itself.
+`Applied(ctx, conn)` returns every recorded row as an `AppliedMigration`, its `Owner`, `Name`, `Checksum` and `AppliedAt` in UTC, and its `Kind`, `Seq`, `Generation`, `Effect` and `Detail`, oldest first: the rows written without a sequence first (every row `Apply` and `Adopt` write, a `RowMigration` with a zero `Seq`), by `AppliedAt`, with rows recorded at the same instant in owner then name order; then the rows the migrator writes, by `Seq`, whatever their times say. `AppliedDB` pins a connection from a pool. A database with no ledger table yet returns an empty list, not an error: the table's existence is read from the engine's catalogue (`to_regclass` on Postgres, `information_schema.tables` in the current database on MySQL, `sqlite_master` on SQLite), so any other failure is still returned rather than read as "nothing applied". It takes no lock, since a ledger row commits with its migration. A caller uses it to report a schema's version, or to refuse a database newer than its code without reading the ledger table's columns itself.
 
 ```go
 rows, err := l.AppliedDB(ctx, db)
@@ -289,7 +290,7 @@ migrate: a change waited too long for a table's lock: acme/widgets: table "widge
 
 Nothing retries it: a sleeping retry hides time, and the caller (an orchestrator, a restart) runs again once the blocking transaction has ended. A concurrent index build waits for every older transaction that writes to its table, and that wait is bounded by the same setting: measured on Postgres 17, a build behind a transaction holding an uncommitted insert fails with `lock_timeout` and leaves the index in the catalogue with `indisvalid = false`, where Postgres keeps it until it is dropped.
 
-**`Config`.** `Config` holds the two fields the runner reads, `Direct` and `LockTimeout`; the call that runs a whole plan completes it. `TestChange` and `Ledger.ApplyTestChange` (a change with its planned `PlannedSeq` and `PlannedCount`, applied as a run of one) exist only because the engine tests live in `enginetest`, a module of their own so their drivers stay out of this one, and cannot reach unexported code. They carry no compatibility promise and go when the planner's call runs changes.
+**`Config`.** `Config` holds the two fields the runner reads, `Direct` and `LockTimeout`; the call that runs a whole plan completes it. `TestChange` and `Ledger.ApplyTestChange` (a change with its planned `PlannedSeq` and `PlannedCount`, applied as a run of one), and `Ledger.ApplyTestState` and `Ledger.JudgeTestOwner` ([Generations](#generations)), exist only because the engine tests live in `enginetest`, a module of their own so their drivers stay out of this one, and cannot reach unexported code. They carry no compatibility promise and go when the planner's call runs changes.
 
 **Tests.** A fault driver fails every statement the runner sends in turn and checks what ran after it, in order: each failure in a transaction rolls back the change with its row and commits nothing, each failure alone resets `lock_timeout` once set and releases the session lock once taken, and none leaves a transaction open. On Postgres 17 and 18, SQLite and MySQL 8.4 the engine tests apply changes and read their rows back with SQL of their own, refuse a stale plan, a failing change and a refusing check with no row, and hold the migration lock on a connection of the test's own, record a change under it and only then start a runner planned before it: it waits, then plans again and applies nothing. On Postgres a `CREATE INDEX CONCURRENTLY` change is held in its first phase while a second runner is started and seen waiting, under both lock kinds, and both finish with no `deadlock detected` and a valid index; a table held in `ACCESS EXCLUSIVE` mode makes a change in a transaction and one alone give up after their 200 ms with `ErrLockTimeout` naming the holder; a runner waits for the migration lock five times longer than its `lock_timeout` and still applies; and `lock_timeout` is read back unchanged on every connection a change ran on. Behind PgBouncer in transaction mode a change in a transaction applies and leaves no advisory lock and no `lock_timeout` on a pooled connection, a concurrent build without `Direct` is refused with nothing run, and on `Direct` it applies. Three source gates parse the package: `TestMigrate_NoBlockingLockCall` fails on a blocking advisory lock call in its SQL, `TestMigrate_CorePathStartsNoGoroutine` on a `go` statement, `TestMigrate_NoInit` on an `init`. Each guard was verified by breaking it, with the package still compiling: no ledger read under the lock, a blocking session or transaction lock, `lock_timeout` set for the session or not at all, no reset, no refusal without `Direct`, no rollback, no blockers named, the wrong `seq`, a goroutine and an `init` each fail a named test. Moving `lock_timeout` before the lock fails none and is not a guard: every lock attempt is a try that never waits, so there is nothing for it to cancel there.
 
@@ -392,6 +393,58 @@ schema "app" table "orders" index "orders_recent" orders [{direction "DESC" null
 - A column's `Identity` and `Collation` are a line each, and its `Generated` is one line with a braced value, `generated {expr "(\"n\" * 2)" stored true}`, so a column's generation is added or removed as a whole. A check is `check "<name>" expr "<predicate>"`; an engine index, which `schema` describes by name alone, is `engine_index "<name>" declared true`, so it still leaves a line.
 
 The tests pin the format byte for byte against fixtures in `testdata/canonical`: `v1-frozen.txt` may never change, `v1-full.txt` only gains lines as `schema` gains fields, and `v1-minimal.txt` covers zero values. A test reflects over `schema.Table`, `Column`, `Index`, `KeyOrder`, `ForeignKey`, `Generated`, `Check` and `EngineIndexRef` and fails on any field that is neither encoded nor listed as skipped with a reason.
+
+## Generations
+
+During a rolling deploy, a rollback, or when one pod of the previous release restarts, two releases share one database. If each simply brought the tables to its own definitions, the older release would undo what the newer one applied. So every owner states the generation of its definitions, `Contribution.Generation`, 1 or more, raised whenever its tables change, and every ledger row records the generation it was written under. Before an owner is planned, its generation is compared with the highest generation over **all** of the owner's rows:
+
+- **higher**: a new release, planned and applied;
+- **the same**: planned and applied as usual, since drift and a configuration change need no new release;
+- **lower**: an older release. It changes nothing for the owner, and `NewerPolicy` says whether it starts.
+
+| `NewerPolicy` | an older release starts when |
+|---|---|
+| `NewerRefuseBreaking` (the zero value, the default) | every change recorded after its generation is additive; a breaking one (a rename, a drop, a narrowing) refuses with `ErrNewerDatabase`, naming each, because the release's queries would fail on the newer schema |
+| `NewerRefuse` | never: any newer generation refuses with `ErrNewerDatabase` |
+| `NewerAllow` | always; the breaking changes it starts beside are listed in its `OwnerBehind` |
+
+An older release that starts is reported as an `OwnerBehind`: the owner, its `Generation`, the database's `Recorded` generation and, under `NewerAllow`, the `Breaking` change rows recorded after it. A refusal reads:
+
+```text
+migrate: the database is newer than this release: acme/widgets: this release has generation 2, the database has generation 3;
+a breaking change was recorded after this release's generation (NewerRefuseBreaking); recorded under generation 3: change/57 table "widgets" column "name": rename to title (breaking)
+```
+
+Only what was recorded after the release's own generation counts: a breaking change made under generation 2 is one the release of generation 2 knows. A definition that goes back to an earlier shape (A to B to A) is a new generation and applies; the release of A's first generation is still older, and refuses when a breaking change was recorded after it, because the rule reads the record and not the shapes. Hand-written migrations keep their own rule, `RefuseUnknown`.
+
+**The state row is written last.** When an owner reaches a new state, the run records it in a `state/<seq>` row: the owner's canonical encoding ([Checksums](#checksums)) in the `state` column, its `d1:` checksum, the generation, and a detail such as `state: 3 tables`. It is written like any change, under the lock at the next `seq`, but after the owner's last change, or alone when only the state changed, never before the first. A run that stops part-way therefore leaves the previous state recorded, and the next run still sees every difference against it, a changed expression default included. That is also why the highest generation is read over every row and not only the state rows: a run that applied a change and stopped before its state row has still recorded the newer generation, on the change's row.
+
+`Contribution.StateChecksum(d)` is the checksum that row records, for the contribution's tables in dialect `d`: the same in any table order and on any sqlb release that renders the same definition, and different per engine, since the engine is in the encoding.
+
+### Forgetting to raise a generation is a test failure
+
+The rule rests on one habit, raising the generation with every change, so it is a test instead of a habit. `migratetest.Generations` records each owner's generation and state checksum in a file the library commits, and fails when a state changed under the same generation:
+
+```go
+import "github.com/ubgo/sqlb/contrib/migrate/migratetest"
+
+func TestGenerations(t *testing.T) {
+	migratetest.Generations(t, "testdata/generations.txt", pg.Dialect{}, widgets.Contribution(), orders.Contribution())
+}
+```
+
+```text
+# Each owner's generation and state checksum, per engine, written by migratetest.Generations.
+# A state that changes needs a higher generation; rewrite this file with SQLB_UPDATE_GENERATIONS=1.
+"acme/orders" postgres 1 d1:6f0c...
+"acme/widgets" postgres 2 d1:91ab...
+```
+
+- A state that changed under the recorded generation fails (`raise its Generation`), and so does a generation lower than the recorded one. Neither is ever written to the file: the fix is the generation.
+- A record that is missing or out of date (a new owner, a raised generation, an owner no longer contributed, no file yet) fails and lists the lines it expected and the lines the file holds. The helper never writes the file on its own, so a test that passes in CI passes against the record that was committed. Run the tests with `SQLB_UPDATE_GENERATIONS=1` to write it, then review and commit it. It is an environment variable rather than a test flag because a flag in a helper package registers itself in every test binary that imports it.
+- Lines are keyed by owner and engine, so one file serves a library tested on several engines; a call rewrites only its own engine's lines, and must pass every contribution the file records for that engine.
+
+**Tests.** `judgeOwner`, the rule, is a pure function, tested in fifteen cases under each of the three policies: no rows, rows without a generation, the same generation, a higher one, a lower one after additive rows, after a breaking row, with a breaking row only at its own generation, a run that stopped before its state row, another owner's newer rows, and four releases around an A to B to A history. A policy outside the three is refused. On Postgres 17 and 18, SQLite and MySQL 8.4 the engine tests apply a change and then the owner's state, refuse a state planned before the change, read the state row back with SQL of their own (name, seq, generation, checksum equal to `StateChecksum` and to the SHA-256 of the stored encoding, no effect), then write by hand what a newer release would, an additive change and a breaking one with its detail, and judge the owner at each generation under each policy from the rows each engine returns. `Ledger.ApplyTestState` and `Ledger.JudgeTestOwner` are how those tests reach the writer and the rule; like `ApplyTestChange` they go when the planner's call runs. `migratetest`'s own tests write a record, refuse a changed state and a lowered generation with the variable set, keep each engine's lines apart, drop an owner no longer contributed, and refuse malformed input. Each guard was verified by breaking it with the packages still compiling: `<` made `<=` in either comparison, the effect ignored, the highest generation read from state rows only, the state row named or checksummed as a change, and the helper writing without the variable or recording a changed state each fail a named test.
 
 ## Why this is a separate module
 

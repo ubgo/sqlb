@@ -49,7 +49,7 @@ PACKAGES = {
     # contrib modules, so their own READMEs are checked too. A module is a
     # separate go.mod, which changes nothing here: the check reads source.
     "structbind": "contrib/structbind", "debug": "contrib/debug",
-    "migrate": "contrib/migrate", "driverpgx": "contrib/driver-pgx", "drivermysql": "contrib/driver-mysql", "vet": "contrib/vet",
+    "migrate": "contrib/migrate", "migratetest": "contrib/migrate/migratetest", "driverpgx": "contrib/driver-pgx", "drivermysql": "contrib/driver-mysql", "vet": "contrib/vet",
     # driversqlite was missing here until 2026-09-20, so roughly ten snippets
     # naming it had never been read by anything — the same shape as a guard
     # whose matcher matches nothing and passes vacuously.
