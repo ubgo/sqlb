@@ -9,7 +9,8 @@
 // and contrib/migrate plans the changes that bring a database to its
 // definitions; a contrib module never depends on a sibling, so the readers
 // live here, in the root, and both import them. They moved here from
-// contrib/vet, whose own copy is re-pointed at this package in a later change.
+// contrib/vet, which now reads through this package and keeps no SQL of its
+// own.
 //
 // What stays true:
 //

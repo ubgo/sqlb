@@ -6,7 +6,7 @@ import "github.com/ubgo/sqlb/catalog"
 
 Reads the tables a caller names from a live database: their columns with type, nullability and default, their primary key, their indexes with key order and predicate, and their foreign keys. Beside the readers are the two comparers that judge a declared default or partial-index predicate against the text a catalogue reprinted, because no two engines print one alike.
 
-It exists so the tools that compare declared tables with a database read that database one way. `contrib/vet` checks a library's tables at boot and `contrib/migrate` will plan the changes that bring a database to its definitions; a contrib module never depends on a sibling, so the readers live here, in the root, and both import them. They moved here from `contrib/vet`, which keeps its own copy until it is re-pointed at this package.
+It exists so the tools that compare declared tables with a database read that database one way. `contrib/vet` checks a library's tables at boot and `contrib/migrate` will plan the changes that bring a database to its definitions; a contrib module never depends on a sibling, so the readers live here, in the root, and both import them. They moved here from `contrib/vet`, which now reads through this package and keeps no SQL of its own.
 
 ## Contents
 
