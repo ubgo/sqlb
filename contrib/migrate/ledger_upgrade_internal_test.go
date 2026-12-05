@@ -18,11 +18,15 @@ type guarded struct{ sql, skipIf string }
 // once, because every release deployed against a database reads it; a change
 // to this golden is a change to what every installed ledger becomes. MySQL's
 // state and detail are MEDIUMTEXT, since its text spelling, VARCHAR(255),
-// cannot hold an owner's encoded state. Postgres guards with its own IF NOT
-// EXISTS; SQLite and MySQL have none for a column and guard with a catalogue
-// query as SkipIf. TableScript is the CREATE alone, which a person can run as
-// plain text, and the test holds it to the start's first statement.
+// cannot hold an owner's encoded state. Every engine guards each ADD COLUMN
+// with a catalogue query as SkipIf, so a start on a ledger at its shape runs
+// no ALTER TABLE; Postgres also keeps its own IF NOT EXISTS. TableScript is
+// the CREATE alone, which a person can run as plain text, and the test holds
+// it to the start's first statement.
 func TestCreateLedger_IsTheLedgerAtItsCurrentShapeOnEveryEngine(t *testing.T) {
+	pgGuard := func(col string) string {
+		return "SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass('\"sqlb_migrations\"') AND attname = '" + col + "' AND NOT attisdropped"
+	}
 	sqliteGuard := func(col string) string {
 		return "SELECT 1 FROM pragma_table_info('sqlb_migrations') WHERE name = '" + col + "'"
 	}
@@ -35,13 +39,13 @@ func TestCreateLedger_IsTheLedgerAtItsCurrentShapeOnEveryEngine(t *testing.T) {
 	}{
 		{sqlb.PostgresDialect{}, []guarded{
 			{`CREATE TABLE IF NOT EXISTS "sqlb_migrations" ("owner" TEXT NOT NULL, "name" TEXT NOT NULL, "checksum" TEXT NOT NULL, "applied_at" TEXT NOT NULL, "seq" BIGINT, "kind" TEXT, "generation" BIGINT, "effect" TEXT, "detail" TEXT, "applied_by" TEXT, "state" TEXT, PRIMARY KEY ("owner", "name"))`, ""},
-			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "seq" BIGINT`, ""},
-			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "kind" TEXT`, ""},
-			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "generation" BIGINT`, ""},
-			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "effect" TEXT`, ""},
-			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "detail" TEXT`, ""},
-			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "applied_by" TEXT`, ""},
-			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "state" TEXT`, ""},
+			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "seq" BIGINT`, pgGuard("seq")},
+			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "kind" TEXT`, pgGuard("kind")},
+			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "generation" BIGINT`, pgGuard("generation")},
+			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "effect" TEXT`, pgGuard("effect")},
+			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "detail" TEXT`, pgGuard("detail")},
+			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "applied_by" TEXT`, pgGuard("applied_by")},
+			{`ALTER TABLE "sqlb_migrations" ADD COLUMN IF NOT EXISTS "state" TEXT`, pgGuard("state")},
 		}},
 		{sqlb.MySQLDialect{}, []guarded{
 			{"CREATE TABLE IF NOT EXISTS `sqlb_migrations` (`owner` VARCHAR(255) NOT NULL, `name` VARCHAR(255) NOT NULL, `checksum` VARCHAR(255) NOT NULL, `applied_at` VARCHAR(255) NOT NULL, `seq` BIGINT, `kind` VARCHAR(255), `generation` BIGINT, `effect` VARCHAR(255), `detail` MEDIUMTEXT, `applied_by` VARCHAR(255), `state` MEDIUMTEXT, PRIMARY KEY (`owner`, `name`))", ""},

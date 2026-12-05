@@ -183,9 +183,10 @@ func TestPlanDB_PostgresReadsOneSnapshot(t *testing.T) {
 // creates both tables, then lets it go on: it must find the work done, with
 // no error, nothing applied and the ledger as the second run wrote it. Read
 // statement by statement it found widgets with a key and an index but no
-// columns and refused the plan. Every start's ledger upgrade waits for a plan
-// being read, so the second run is first held at its own first plan read,
-// past its upgrade, while the first starts.
+// columns and refused the plan. A start whose ledger upgrade alters the
+// table would wait for a plan being read, so the second run, which creates
+// the ledger, is first held at its own first plan read, past its upgrade,
+// and the first starts on a ledger already at its shape.
 func TestAuto_PostgresPlansFromOneSnapshot(t *testing.T) {
 	e := autoEngines()[render.DialectPostgres]
 	freshAutoDB(t, e, "sa")
