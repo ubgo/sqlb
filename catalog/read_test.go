@@ -67,49 +67,106 @@ func injected(qs []fakeQuery) bool {
 
 func str(s string) *string { return &s }
 
-var columnCols = []string{"table_schema", "table_name", "column_name", "data_type", "nullable", "column_default", "extra", "column_type"}
+var columnCols = []string{"table_schema", "table_name", "column_name", "data_type", "nullable", "column_default", "extra", "column_type",
+	"comment", "identity", "generated", "generation_expression", "collation_schema", "collation_name", "collation_visible", "table_comment", "estimate"}
+
+// colRow is one row of the columns question, with every field a test does
+// not set at the value a plain column of a table with no estimate reads as.
+type colRow struct {
+	schema, table, name, typ string
+	nullable                 bool
+	dflt                     driver.Value
+	extra, colType, comment  string
+	identity, generated      string
+	genExpr                  driver.Value
+	collSchema, collName     string
+	collVisible              bool
+	tableComment             string
+	estimate                 int64
+	estimateSet              bool
+}
+
+func (r colRow) values() []driver.Value {
+	if !r.estimateSet {
+		r.estimate = -1
+	}
+	return []driver.Value{r.schema, r.table, r.name, r.typ, r.nullable, r.dflt, r.extra, r.colType,
+		r.comment, r.identity, r.generated, r.genExpr, r.collSchema, r.collName, r.collVisible, r.tableComment, r.estimate}
+}
+
+func colRows(rs ...colRow) [][]driver.Value {
+	out := make([][]driver.Value, len(rs))
+	for i, r := range rs {
+		out[i] = r.values()
+	}
+	return out
+}
 
 // The match strings of each engine's questions.
 const (
-	pgDefault   = "SELECT current_schema()"
-	pgColumns   = "column_name, lower(data_type)"
-	pgIndexes   = "FROM pg_index"
-	pgFKs       = "FROM pg_constraint"
-	myDefault   = "SELECT DATABASE()"
-	myColumns   = "column_name, lower(data_type)"
-	myIndexes   = "information_schema.statistics"
-	myFKs       = "key_column_usage"
-	ltTable     = "'sqlite_%' AND name = ?"
-	ltPKIndex   = "origin = 'pk'"
-	ltColumns   = "ORDER BY cid"
-	ltPK        = "WHERE pk > 0"
-	ltIndexList = "origin <> 'pk'"
-	ltIndexInfo = "pragma_index_xinfo"
-	ltIndexSQL  = "sqlite_master"
-	ltFKs       = "pragma_foreign_key_list"
+	pgDefault    = "SELECT current_schema()"
+	pgExtensions = "FROM pg_extension"
+	pgColumns    = "lower(c.data_type)"
+	pgIndexes    = "FROM pg_index"
+	pgFKs        = "con.confdeltype"
+	pgChecks     = "pg_get_expr(con.conbin"
+	pgDependents = "FROM pg_depend"
+	myDefault    = "SELECT DATABASE()"
+	myColumns    = "lower(c.data_type)"
+	myIndexes    = "information_schema.statistics"
+	myFKs        = "key_column_usage"
+	myChecks     = "check_constraints"
+	ltTable      = "'sqlite_%' AND name = ?"
+	ltPKIndex    = "origin = 'pk'"
+	ltColumns    = "ORDER BY cid"
+	ltPK         = "WHERE pk > 0"
+	ltIndexList  = "origin <> 'pk'"
+	ltIndexInfo  = "pragma_index_xinfo"
+	ltIndexSQL   = "sqlite_master"
+	ltFKs        = "pragma_foreign_key_list"
 )
 
 // TestRead_Postgres runs the Postgres reader on canned rows: a name given bare
 // is the default schema's and reads back qualified, a name in another schema
 // is read there, a name the database lacks is absent rather than empty, two
-// names for one table are both answered from one read, and every question
-// filters on exactly the named tables in Postgres's numbered placeholders.
+// names for one table are both answered from one read, every table question
+// filters on exactly the named tables in Postgres's numbered placeholders,
+// and the extensions are read whatever was named. It pins each column fact
+// (comment, identity, generated, the collation qualified with its
+// visibility), the table's comment and estimate, an expression index named
+// and an invalid one listed, checks, NOT VALID constraints in name order,
+// and dependents.
 func TestRead_Postgres(t *testing.T) {
 	sep := "\x1f"
 	f := &faultDB{queries: []fakeQuery{
 		{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}},
-		{match: pgColumns, cols: columnCols, rows: [][]driver.Value{
-			{"public", "orders", "id", "bigint", false, nil, "", ""},
-			{"public", "orders", "status", "text", false, "'new'::text", "", ""},
-			{"auth", "users", "id", "text", true, nil, "", ""},
+		{match: pgExtensions, cols: []string{"n", "s", "v"}, rows: [][]driver.Value{{"citext", "ext", "1.6"}, {"plpgsql", "pg_catalog", "1.0"}}},
+		{match: pgColumns, cols: columnCols, rows: colRows(
+			colRow{schema: "public", table: "orders", name: "id", typ: "bigint", identity: "a", tableComment: "the orders", estimate: 42, estimateSet: true},
+			colRow{schema: "public", table: "orders", name: "status", typ: "text", dflt: "'new'::text", comment: "where it is",
+				collSchema: "pg_catalog", collName: "default", collVisible: true, tableComment: "the orders", estimate: 42, estimateSet: true},
+			colRow{schema: "public", table: "orders", name: "total", typ: "bigint", generated: "s", genExpr: "(price * 2)", tableComment: "the orders", estimate: 42, estimateSet: true},
+			colRow{schema: "public", table: "orders", name: "half", typ: "bigint", nullable: true, generated: "v", genExpr: "(price / 2)", tableComment: "the orders", estimate: 42, estimateSet: true},
+			colRow{schema: "auth", table: "users", name: "id", typ: "text", nullable: true, identity: "d", collSchema: "auth", collName: "ci"},
+		)},
+		{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r"}, rows: [][]driver.Value{
+			{"public", "orders", true, true, "id", "orders_pkey", "0", nil, false, true, true},
+			{"public", "orders", false, false, "status" + sep + "id", "orders_recent", "0" + sep + "3", "(status <> 'done'::text)", false, true, true},
+			{"public", "orders", false, false, nil, "orders_lower", "0", nil, true, false, false},
+			{"auth", "users", false, true, nil, "users_bare", nil, nil, false, false, true},
 		}},
-		{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w"}, rows: [][]driver.Value{
-			{"public", "orders", true, true, "id", "orders_pkey", "0", nil},
-			{"public", "orders", false, false, "status" + sep + "id", "orders_recent", "0" + sep + "3", "(status <> 'done'::text)"},
-			{"auth", "users", false, true, nil, "users_bare", nil, nil},
+		{match: pgFKs, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}, rows: [][]driver.Value{
+			{"public", "orders", "orders_user_fk", "auth", "users", "c", "a", "user_id", "id", false},
 		}},
-		{match: pgFKs, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc"}, rows: [][]driver.Value{
-			{"public", "orders", "orders_user_fk", "auth", "users", "c", "a", "user_id", "id"},
+		{match: pgChecks, cols: []string{"s", "t", "n", "e", "v"}, rows: [][]driver.Value{
+			{"public", "orders", "orders_a_check", "(total > 0)", false},
+			{"public", "orders", "orders_b_check", "(total < 10)", true},
+		}},
+		{match: pgDependents, cols: []string{"s", "t", "a", "c", "k", "ds", "dt", "n"}, rows: [][]driver.Value{
+			{"public", "orders", int64(0), "", "index", "public", "orders", "orders_lower"},
+			{"public", "orders", int64(1), "id", "view", "reports", "recent", "recent"},
+			{"public", "orders", int64(1), "id", "foreign key", "public", "returns", "returns_order_fk"},
+			{"public", "orders", int64(2), "status", "check", "public", "orders", "orders_a_check"},
 		}},
 	}}
 	snap, err := catalog.Read(context.Background(), f.open(), postgres.Dialect{}, []string{"orders", "auth.users", "public.orders", "missing"})
@@ -119,15 +176,21 @@ func TestRead_Postgres(t *testing.T) {
 	if snap.DefaultSchema != "public" || len(snap.Tables) != 3 {
 		t.Fatalf("snapshot: %+v", snap)
 	}
+	wantExt := map[string]catalog.Extension{"citext": {Schema: "ext", Version: "1.6"}, "plpgsql": {Schema: "pg_catalog", Version: "1.0"}}
+	if !reflect.DeepEqual(snap.Extensions, wantExt) {
+		t.Errorf("extensions: %+v", snap.Extensions)
+	}
 	if _, ok := snap.Tables["missing"]; ok {
 		t.Error("a table the database lacks is in the snapshot")
 	}
 	o := snap.Tables["orders"]
 	want := catalog.Table{
-		Schema: "public", Name: "orders",
+		Schema: "public", Name: "orders", Comment: "the orders", EstimatedRows: 42,
 		Columns: []catalog.Column{
-			{Name: "id", Type: "bigint"},
-			{Name: "status", Type: "text", Default: str("'new'::text")},
+			{Name: "id", Type: "bigint", Identity: schema.IdentityAlways},
+			{Name: "status", Type: "text", Default: str("'new'::text"), Comment: "where it is", Collation: "pg_catalog.default", CollationVisible: true},
+			{Name: "total", Type: "bigint", Generated: schema.Generated{Expr: "(price * 2)", Stored: true}},
+			{Name: "half", Type: "bigint", Nullable: true, Generated: schema.Generated{Expr: "(price / 2)"}},
 		},
 		PrimaryKey: []string{"id"},
 		Indexes: []schema.Index{{
@@ -135,10 +198,20 @@ func TestRead_Postgres(t *testing.T) {
 			Orders: []schema.KeyOrder{{Direction: schema.Ascending, Nulls: schema.NullsLast}, {Direction: schema.Descending, Nulls: schema.NullsFirst}},
 			Where:  "(status <> 'done'::text)",
 		}},
+		EngineIndexes:  []schema.EngineIndexRef{{Name: "orders_lower"}},
+		InvalidIndexes: []catalog.InvalidIndex{{Name: "orders_lower"}},
 		ForeignKeys: []schema.ForeignKey{{
 			Name: "orders_user_fk", Columns: []string{"user_id"}, RefTable: "auth.users", RefColumns: []string{"id"},
 			OnDelete: schema.Cascade, OnUpdate: schema.NoAction,
 		}},
+		Checks:   []schema.Check{{Name: "orders_a_check", Expr: "(total > 0)"}, {Name: "orders_b_check", Expr: "(total < 10)"}},
+		NotValid: []string{"orders_a_check", "orders_user_fk"},
+		Dependents: []catalog.Dependent{
+			{Kind: catalog.DependentIndex, Table: "public.orders", Name: "orders_lower"},
+			{Column: "id", Kind: catalog.DependentView, Table: "reports.recent", Name: "recent"},
+			{Column: "id", Kind: catalog.DependentForeignKey, Table: "public.returns", Name: "returns_order_fk"},
+			{Column: "status", Kind: catalog.DependentCheck, Table: "public.orders", Name: "orders_a_check"},
+		},
 	}
 	if !reflect.DeepEqual(o, want) {
 		t.Fatalf("orders:\n got %+v\nwant %+v", o, want)
@@ -150,29 +223,45 @@ func TestRead_Postgres(t *testing.T) {
 	if u.Schema != "auth" || !u.Columns[0].Nullable || len(u.Indexes) != 1 || u.Indexes[0].Columns != nil || !u.Indexes[0].Unique {
 		t.Fatalf("auth.users (a NULL column list reads as no columns): %+v", u)
 	}
+	if c := u.Columns[0]; c.Identity != schema.IdentityByDefault || c.Collation != "auth.ci" || c.CollationVisible || u.EstimatedRows != -1 {
+		t.Fatalf("auth.users column facts: %+v", u)
+	}
+	if want := []catalog.InvalidIndex{{Name: "users_bare", Ready: true}}; !reflect.DeepEqual(u.InvalidIndexes, want) {
+		t.Errorf("an invalid index writes still maintain: %+v", u.InvalidIndexes)
+	}
 	wantArgs := []any{"public", "orders", "auth", "users", "public", "missing"}
 	filters := []string{
-		"AND (table_schema::text, table_name::text) IN (($1, $2), ($3, $4), ($5, $6))\n",
+		"AND (c.table_schema::text, c.table_name::text) IN (($1, $2), ($3, $4), ($5, $6))\n",
 		"AND (n.nspname::text, c.relname::text) IN (($1, $2), ($3, $4), ($5, $6))\n",
 	}
-	for _, s := range f.seen[1:] {
+	for _, s := range f.seen[2:] {
 		if !slices.ContainsFunc(filters, func(w string) bool { return strings.Contains(s.sql, w) }) || !slices.Equal(s.args, wantArgs) {
 			t.Errorf("a question not filtered on the named tables: %s %v", s.sql, s.args)
 		}
 	}
+	if s := f.seen[3]; !strings.Contains(s.sql, pgIndexes) {
+		t.Fatalf("the questions are not in the order this test reads them: %v", f.statements())
+	}
+	if deps := f.seen[len(f.seen)-1].sql; strings.Count(deps, filters[1]) != 3 {
+		t.Errorf("every dependents branch must filter on the named tables: %s", deps)
+	}
 }
 
 // TestRead_MySQL runs the MySQL reader on canned rows: a literal default is
-// quoted and an expression kept, an expression index is skipped, a key's
-// direction is read, a foreign key's columns are gathered in order, and the
-// filter uses MySQL's ? placeholders.
+// quoted and an expression kept, the column and table facts read, an
+// expression index named, a key's direction read, a foreign key's columns
+// gathered in order, checks read, and the filter in MySQL's ? placeholders.
 func TestRead_MySQL(t *testing.T) {
 	f := &faultDB{queries: []fakeQuery{
 		{match: myDefault, cols: []string{"d"}, rows: [][]driver.Value{{"app"}}},
-		{match: myColumns, cols: columnCols, rows: [][]driver.Value{
-			{"app", "orders", "s", "varchar", true, "it's", "", "varchar(255)"},
-			{"app", "orders", "at", "datetime", true, "utc_timestamp()", "DEFAULT_GENERATED", "datetime(6)"},
-		}},
+		{match: myColumns, cols: columnCols, rows: colRows(
+			colRow{schema: "app", table: "orders", name: "s", typ: "varchar", nullable: true, dflt: "it's", colType: "varchar(255)", comment: "a note",
+				collName: "utf8mb4_bin", tableComment: "the orders", estimateSet: true},
+			colRow{schema: "app", table: "orders", name: "at", typ: "datetime", nullable: true, dflt: "utc_timestamp()", extra: "DEFAULT_GENERATED", colType: "datetime(6)",
+				tableComment: "the orders", estimateSet: true},
+			colRow{schema: "app", table: "orders", name: "id", typ: "bigint", extra: "auto_increment", identity: "d", tableComment: "the orders", estimateSet: true},
+			colRow{schema: "app", table: "orders", name: "g", typ: "bigint", extra: "VIRTUAL GENERATED", generated: "v", genExpr: "(`id` * 2)", tableComment: "the orders", estimateSet: true},
+		)},
 		{match: myIndexes, cols: []string{"s", "t", "i", "u", "c", "o"}, rows: [][]driver.Value{
 			{"app", "orders", "PRIMARY", true, "id", "A"},
 			{"app", "orders", "orders_code", true, "code", "A"},
@@ -184,6 +273,7 @@ func TestRead_MySQL(t *testing.T) {
 			{"app", "orders", "fk", "a", "app", "p", "x", "CASCADE", "NO ACTION"},
 			{"app", "orders", "fk", "b", "app", "p", "y", "CASCADE", "NO ACTION"},
 		}},
+		{match: myChecks, cols: []string{"s", "t", "n", "e"}, rows: [][]driver.Value{{"app", "orders", "orders_id_positive", "(`id` > 0)"}}},
 	}}
 	snap, err := catalog.Read(context.Background(), f.open(), mysql.Dialect{}, []string{"orders"})
 	if err != nil {
@@ -194,7 +284,25 @@ func TestRead_MySQL(t *testing.T) {
 		t.Fatalf("mysql columns: %+v", o.Columns)
 	}
 	if o.PrimaryKey[0] != "id" || len(o.Indexes) != 2 || strings.Join(o.Indexes[1].Columns, ",") != "a,b" {
-		t.Fatalf("mysql indexes (the expression index must be skipped): %+v", o.Indexes)
+		t.Fatalf("mysql indexes (the expression index named elsewhere): %+v", o.Indexes)
+	}
+	if want := []schema.EngineIndexRef{{Name: "orders_expr"}}; !reflect.DeepEqual(o.EngineIndexes, want) {
+		t.Errorf("mysql engine indexes: %+v", o.EngineIndexes)
+	}
+	if c := o.Columns[0]; c.Comment != "a note" || c.Collation != "utf8mb4_bin" || c.CollationVisible || o.Comment != "the orders" || o.EstimatedRows != 0 {
+		t.Errorf("mysql column and table facts: %+v, %q, %d", c, o.Comment, o.EstimatedRows)
+	}
+	if c := o.Columns[2]; c.Identity != schema.IdentityByDefault {
+		t.Errorf("mysql AUTO_INCREMENT: %+v", c)
+	}
+	if c := o.Columns[3]; c.Generated != (schema.Generated{Expr: "(`id` * 2)"}) {
+		t.Errorf("mysql virtual generated: %+v", c)
+	}
+	if want := []schema.Check{{Name: "orders_id_positive", Expr: "(`id` > 0)"}}; !reflect.DeepEqual(o.Checks, want) {
+		t.Errorf("mysql checks: %+v", o.Checks)
+	}
+	if snap.Extensions != nil {
+		t.Errorf("MySQL has no extensions: %+v", snap.Extensions)
 	}
 	if got := o.Indexes[1].Orders; len(got) != 2 || got[0].Direction != schema.Ascending || got[1].Direction != schema.Descending {
 		t.Fatalf("mysql key directions: %+v", got)
@@ -202,7 +310,8 @@ func TestRead_MySQL(t *testing.T) {
 	if fk := o.ForeignKeys[0]; strings.Join(fk.Columns, ",") != "a,b" || strings.Join(fk.RefColumns, ",") != "x,y" || fk.RefTable != "app.p" || fk.OnDelete != schema.Cascade {
 		t.Fatalf("mysql foreign key: %+v", fk)
 	}
-	filters := []string{"AND (table_schema, table_name) IN ((?, ?))\n", "AND (k.table_schema, k.table_name) IN ((?, ?))\n"}
+	filters := []string{"AND (c.table_schema, c.table_name) IN ((?, ?))\n", "AND (table_schema, table_name) IN ((?, ?))\n",
+		"AND (k.table_schema, k.table_name) IN ((?, ?))\n", "AND (tc.table_schema, tc.table_name) IN ((?, ?))\n"}
 	for _, s := range f.seen[1:] {
 		if !slices.ContainsFunc(filters, func(w string) bool { return strings.Contains(s.sql, w) }) || !slices.Equal(s.args, []any{"app", "orders"}) {
 			t.Errorf("a question not filtered on the named table: %s %v", s.sql, s.args)
@@ -222,7 +331,7 @@ func sqliteTable(name string, strict, wr, pkIndexes int64, cols [][]driver.Value
 
 // TestRead_SQLite runs the SQLite reader on canned rows: the primary key in
 // key order and SQLite's own nullability rule for it, a partial index's
-// predicate read from its CREATE INDEX, an expression index skipped, a foreign
+// predicate read from its CREATE INDEX, an expression index named, a foreign
 // key with no column list resolved to the referenced key, both for a table
 // that was read and one that was not, and names outside main never asked.
 func TestRead_SQLite(t *testing.T) {
@@ -274,7 +383,10 @@ func TestRead_SQLite(t *testing.T) {
 		t.Fatalf("a rowid table's TEXT key holds NULL unless NOT NULL: %+v", w.Columns)
 	}
 	if len(w.Indexes) != 1 || w.Indexes[0].Where != "name <> 'unnamed'" || w.Indexes[0].Orders[0].Direction != schema.Descending {
-		t.Fatalf("widgets indexes (the expression index skipped): %+v", w.Indexes)
+		t.Fatalf("widgets indexes (the expression index named elsewhere): %+v", w.Indexes)
+	}
+	if want := []schema.EngineIndexRef{{Name: "widgets_lower"}}; !reflect.DeepEqual(w.EngineIndexes, want) || w.EstimatedRows != -1 {
+		t.Fatalf("widgets: engine indexes %+v, estimate %d", w.EngineIndexes, w.EstimatedRows)
 	}
 	o := snap.Tables["main.orders"]
 	if o.Columns[0].Nullable {
@@ -298,18 +410,22 @@ func TestRead_SQLite(t *testing.T) {
 }
 
 // TestRead_NothingNamedReadsNothing pins Ent's rule from the other side: an
-// empty list asks for the default schema and nothing else, on every engine.
+// empty list asks no table question on any engine, only for the default
+// schema and, on Postgres, the extensions, which belong to the database.
 func TestRead_NothingNamedReadsNothing(t *testing.T) {
 	for _, c := range []struct {
 		d     render.Dialect
-		first fakeQuery
+		qs    []fakeQuery
 		asked int
 	}{
-		{postgres.Dialect{}, fakeQuery{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}}, 1},
-		{mysql.Dialect{}, fakeQuery{match: myDefault, cols: []string{"d"}, rows: [][]driver.Value{{nil}}}, 1},
-		{sqlite.Dialect{}, fakeQuery{}, 0},
+		{postgres.Dialect{}, []fakeQuery{
+			{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}},
+			{match: pgExtensions, cols: []string{"n", "s", "v"}},
+		}, 2},
+		{mysql.Dialect{}, []fakeQuery{{match: myDefault, cols: []string{"d"}, rows: [][]driver.Value{{nil}}}}, 1},
+		{sqlite.Dialect{}, nil, 0},
 	} {
-		f := &faultDB{queries: []fakeQuery{c.first}}
+		f := &faultDB{queries: c.qs}
 		snap, err := catalog.Read(context.Background(), f.open(), c.d, nil)
 		if err != nil || len(snap.Tables) != 0 || snap.Tables == nil {
 			t.Errorf("%s: %+v, %v", render.DialectName(c.d), snap, err)
@@ -326,11 +442,18 @@ func TestRead_NothingNamedReadsNothing(t *testing.T) {
 func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 	ctx := context.Background()
 	pgDef := fakeQuery{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}}
-	pgCol := fakeQuery{match: pgColumns, cols: columnCols, rows: [][]driver.Value{{"public", "t", "c", "text", true, nil, "", ""}, {"public", "t", "d", "text", true, nil, "", ""}}}
-	pgIdx := fakeQuery{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w"}, rows: [][]driver.Value{{"public", "t", false, false, "c", "t_c", "0", nil}}}
-	pgFK := fakeQuery{match: pgFKs, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc"}}
+	pgExt := fakeQuery{match: pgExtensions, cols: []string{"n", "s", "v"}, rows: [][]driver.Value{{"plpgsql", "pg_catalog", "1.0"}}}
+	pgCol := fakeQuery{match: pgColumns, cols: columnCols, rows: colRows(
+		colRow{schema: "public", table: "t", name: "c", typ: "text", nullable: true},
+		colRow{schema: "public", table: "t", name: "d", typ: "text", nullable: true},
+	)}
+	pgIdx := fakeQuery{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r"}, rows: [][]driver.Value{{"public", "t", false, false, "c", "t_c", "0", nil, false, true, true}}}
+	pgFK := fakeQuery{match: pgFKs, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}}
+	pgChk := fakeQuery{match: pgChecks, cols: []string{"s", "t", "n", "e", "v"}, rows: [][]driver.Value{{"public", "t", "t_check", "(c > 0)", true}}}
+	pgDep := fakeQuery{match: pgDependents, cols: []string{"s", "t", "a", "c", "k", "ds", "dt", "n"}, rows: [][]driver.Value{{"public", "t", int64(1), "c", "index", "public", "t", "t_c"}}}
 	myDef := fakeQuery{match: myDefault, cols: []string{"d"}, rows: [][]driver.Value{{"app"}}}
 	myCol := fakeQuery{match: myColumns, cols: columnCols}
+	myChk := fakeQuery{match: myChecks, cols: []string{"s", "t", "n", "e"}, rows: [][]driver.Value{{"app", "t", "t_check", "(`c` > 0)"}}}
 	myIdx := fakeQuery{match: myIndexes, cols: []string{"s", "t", "i", "u", "c", "o"}, rows: [][]driver.Value{{"app", "t", "t_c", true, "c", "A"}}}
 	myFK := fakeQuery{match: myFKs, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}, rows: [][]driver.Value{{"app", "t", "fk", "c", "app", "p", "x", "CASCADE", "NO ACTION"}}}
 	ltT := fakeQuery{match: ltTable, cols: []string{"strict", "wr"}, rows: [][]driver.Value{{int64(0), int64(0)}}}
@@ -357,18 +480,27 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 	}{
 		{"pg default schema refused", postgres.Dialect{}, []fakeQuery{refuse(pgDef)}},
 		{"pg default schema has no row", postgres.Dialect{}, []fakeQuery{with(pgDef, func(q *fakeQuery) { q.rows = nil })}},
-		{"pg columns refused", postgres.Dialect{}, []fakeQuery{pgDef, refuse(pgCol)}},
-		{"pg column row fails", postgres.Dialect{}, []fakeQuery{pgDef, with(pgCol, func(q *fakeQuery) { q.failAt, q.rowErr = 2, errBoom })}},
-		{"pg column does not scan", postgres.Dialect{}, []fakeQuery{pgDef, noScan(pgCol)}},
-		{"pg columns close fails", postgres.Dialect{}, []fakeQuery{pgDef, failClose(pgCol)}},
-		{"pg indexes refused", postgres.Dialect{}, []fakeQuery{pgDef, pgCol, refuse(pgIdx)}},
-		{"pg index row fails", postgres.Dialect{}, []fakeQuery{pgDef, pgCol, failRow(pgIdx)}},
-		{"pg index does not scan", postgres.Dialect{}, []fakeQuery{pgDef, pgCol, noScan(pgIdx)}},
-		{"pg indoption not a number", postgres.Dialect{}, []fakeQuery{pgDef, pgCol, with(pgIdx, func(q *fakeQuery) {
-			q.rows = [][]driver.Value{{"public", "t", false, false, "c", "t_c", "x", nil}}
+		{"pg extensions refused", postgres.Dialect{}, []fakeQuery{pgDef, refuse(pgExt)}},
+		{"pg extension does not scan", postgres.Dialect{}, []fakeQuery{pgDef, noScan(pgExt)}},
+		{"pg columns refused", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, refuse(pgCol)}},
+		{"pg column row fails", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, with(pgCol, func(q *fakeQuery) { q.failAt, q.rowErr = 2, errBoom })}},
+		{"pg column does not scan", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, noScan(pgCol)}},
+		{"pg columns close fails", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, failClose(pgCol)}},
+		{"pg indexes refused", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, refuse(pgIdx)}},
+		{"pg index row fails", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, failRow(pgIdx)}},
+		{"pg index does not scan", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, noScan(pgIdx)}},
+		{"pg indoption not a number", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, with(pgIdx, func(q *fakeQuery) {
+			q.rows = [][]driver.Value{{"public", "t", false, false, "c", "t_c", "x", nil, false, true, true}}
 		})}},
-		{"pg foreign keys refused", postgres.Dialect{}, []fakeQuery{pgDef, pgCol, pgIdx, refuse(pgFK)}},
-		{"pg foreign key does not scan", postgres.Dialect{}, []fakeQuery{pgDef, pgCol, pgIdx, noScan(pgFK)}},
+		{"pg foreign keys refused", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, refuse(pgFK)}},
+		{"pg foreign key does not scan", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, noScan(pgFK)}},
+		{"pg checks refused", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, refuse(pgChk)}},
+		{"pg check does not scan", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, noScan(pgChk)}},
+		{"pg dependents refused", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, refuse(pgDep)}},
+		{"pg dependent does not scan", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, noScan(pgDep)}},
+		{"pg dependent of an unknown kind", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, with(pgDep, func(q *fakeQuery) {
+			q.rows = [][]driver.Value{{"public", "t", int64(1), "c", "trigger", "public", "t", "t_trg"}}
+		})}},
 		{"mysql database refused", mysql.Dialect{}, []fakeQuery{refuse(myDef)}},
 		{"mysql columns refused", mysql.Dialect{}, []fakeQuery{myDef, refuse(myCol)}},
 		{"mysql indexes refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, refuse(myIdx)}},
@@ -376,6 +508,8 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		{"mysql foreign keys refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, refuse(myFK)}},
 		{"mysql foreign key does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, noScan(myFK)}},
 		{"mysql foreign keys close fails", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, failClose(myFK)}},
+		{"mysql checks refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, refuse(myChk)}},
+		{"mysql check does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, noScan(myChk)}},
 		{"sqlite table refused", sqlite.Dialect{}, []fakeQuery{refuse(ltT)}},
 		{"sqlite table row fails", sqlite.Dialect{}, []fakeQuery{failRow(ltT)}},
 		{"sqlite table does not scan", sqlite.Dialect{}, []fakeQuery{noScan(ltT)}},
@@ -411,8 +545,8 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		d  render.Dialect
 		qs []fakeQuery
 	}{
-		"postgres": {postgres.Dialect{}, []fakeQuery{pgDef, pgCol, pgIdx, pgFK}},
-		"mysql":    {mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK}},
+		"postgres": {postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, pgDep}},
+		"mysql":    {mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk}},
 		"sqlite":   {sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, ltInfo, ltSQL, ltFK, ltRefPK}},
 	} {
 		if _, err := catalog.Read(ctx, (&faultDB{queries: c.qs}).open(), c.d, []string{"t"}); err != nil {
@@ -420,10 +554,19 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		}
 	}
 	badAction := with(pgFK, func(q *fakeQuery) {
-		q.rows = [][]driver.Value{{"public", "t", "fk", "public", "p", "z", "a", "c", "id"}}
+		q.rows = [][]driver.Value{{"public", "t", "fk", "public", "p", "z", "a", "c", "id", true}}
 	})
-	if _, err := catalog.Read(ctx, (&faultDB{queries: []fakeQuery{pgDef, pgCol, pgIdx, badAction}}).open(), postgres.Dialect{}, []string{"t"}); !errors.Is(err, catalog.ErrUnknownAction) {
+	if _, err := catalog.Read(ctx, (&faultDB{queries: []fakeQuery{pgDef, pgExt, pgCol, pgIdx, badAction}}).open(), postgres.Dialect{}, []string{"t"}); !errors.Is(err, catalog.ErrUnknownAction) {
 		t.Errorf("an unknown action letter: %v", err)
+	}
+	for _, r := range []colRow{
+		{schema: "public", table: "t", name: "c", typ: "bigint", identity: "x"},
+		{schema: "public", table: "t", name: "c", typ: "bigint", generated: "x", genExpr: "(a)"},
+	} {
+		col := with(pgCol, func(q *fakeQuery) { q.rows = colRows(r) })
+		if _, err := catalog.Read(ctx, (&faultDB{queries: []fakeQuery{pgDef, pgExt, col}}).open(), postgres.Dialect{}, []string{"t"}); !errors.Is(err, catalog.ErrUnknownColumnKind) {
+			t.Errorf("an unknown identity %q or generated %q letter: %v", r.identity, r.generated, err)
+		}
 	}
 	if _, err := catalog.Read(ctx, (&faultDB{connectErr: errBoom}).open(), postgres.Dialect{}, []string{"t"}); !errors.Is(err, errBoom) {
 		t.Errorf("a refused connection: %v", err)

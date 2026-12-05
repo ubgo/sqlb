@@ -17,6 +17,9 @@ import (
 const (
 	// sqliteMainSchema is the schema name of SQLite's own database file.
 	sqliteMainSchema = "main"
+	// sqliteNoEstimate is EstimatedRows on SQLite, which keeps no estimate
+	// of a table's rows short of counting them.
+	sqliteNoEstimate = -1
 	// sqliteAllTablesQuery is Tables on SQLite.
 	sqliteAllTablesQuery = `SELECT schema, name FROM pragma_table_list
 		WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'
@@ -113,6 +116,7 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 	}
 	keyEnforced := strict || wr || pkIndexes == 0
 	t := b.table(sqliteMainSchema, name)
+	t.EstimatedRows = sqliteNoEstimate
 	type keyed struct {
 		pos  int
 		name string
@@ -189,6 +193,7 @@ func readSQLiteIndexes(ctx context.Context, q Querier, t *Table) error {
 			return err
 		}
 		if expr {
+			t.EngineIndexes = append(t.EngineIndexes, schema.EngineIndexRef{Name: l.name})
 			continue
 		}
 		ix := schema.Index{Name: l.name, Columns: cols, Unique: l.unique, Orders: orders}
