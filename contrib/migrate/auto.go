@@ -186,8 +186,29 @@ var ErrRefused = errors.New("migrate: the plan was refused")
 // Changes.Text prints them.
 var ErrPending = errors.New("migrate: the database is behind this release's definitions")
 
+// ErrInvalid is a call refused for what it was given, before it reads the
+// database: a contribution validation refuses, a Config.Legacy or
+// Config.Extensions entry that cannot be used, a NewerPolicy outside the
+// three, a nil *sql.DB. Nothing was read or changed; the code, not the
+// database, must change. Every such refusal keeps its own message and is
+// also ErrInvalid, so a caller that only tells "fix the code" from "fix the
+// database" (a command line's exit code) needs this one sentinel. The
+// exported sentinels for the same kind of mistake, ErrBadMigration,
+// ErrBadLock, ErrOwnerCycle and ErrNoLedgerDialect, are their own.
+var ErrInvalid = errors.New("migrate: refused for what the call was given")
+
+// invalid is a sentinel of its own that is also ErrInvalid: it keeps its
+// message, and errors.Is finds both it and ErrInvalid.
+type invalid string
+
+// Error is the sentinel's own message.
+func (e invalid) Error() string { return string(e) }
+
+// Unwrap makes the sentinel ErrInvalid.
+func (invalid) Unwrap() error { return ErrInvalid }
+
 // errNoDatabase is a run given a nil *sql.DB.
-var errNoDatabase = errors.New("migrate: a run needs a database, and the *sql.DB is nil")
+var errNoDatabase error = invalid("migrate: a run needs a database, and the *sql.DB is nil")
 
 // Auto brings the database to every contribution's definitions: the ledger
 // table brought to its shape, then each owner, in foreign-key order, planned

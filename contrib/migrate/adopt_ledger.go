@@ -85,7 +85,7 @@ type AdoptedRow struct {
 // errBadLegacyLedger is a LegacyLedger AdoptLedger cannot act on: no owner, a
 // Translate with nothing to translate, or the central ledger named as a
 // table to copy from.
-var errBadLegacyLedger = errors.New("migrate: a LegacyLedger that cannot be adopted")
+var errBadLegacyLedger error = invalid("migrate: a LegacyLedger that cannot be adopted")
 
 // The detail a baseline row records: where it came from.
 const (

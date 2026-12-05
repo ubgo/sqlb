@@ -63,7 +63,7 @@ func (p NewerPolicy) valid() bool { return p <= NewerAllow }
 var ErrNewerDatabase = errors.New("migrate: the database is newer than this release")
 
 // errUnknownNewerPolicy is a NewerPolicy that is none of the three.
-var errUnknownNewerPolicy = errors.New("migrate: the NewerPolicy is not NewerRefuseBreaking, NewerRefuse or NewerAllow")
+var errUnknownNewerPolicy error = invalid("migrate: the NewerPolicy is not NewerRefuseBreaking, NewerRefuse or NewerAllow")
 
 // OwnerBehind is an owner for which this release is older than the database,
 // by a higher generation recorded or a hand-written migration it does not

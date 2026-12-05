@@ -23,7 +23,7 @@ import (
 // walks it, so a rule added without a refusal case fails the build.
 
 // errInvalidContribution is what every refusal wraps.
-var errInvalidContribution = errors.New("migrate: a contribution was refused")
+var errInvalidContribution error = invalid("migrate: a contribution was refused")
 
 // refusal is one thing validation refuses: which rule, which owner, which
 // object, and why.

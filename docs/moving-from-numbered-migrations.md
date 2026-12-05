@@ -182,7 +182,7 @@ func start(ctx context.Context, db *sql.DB) error {
 }
 ```
 
-`OwnerStatus.Adopting` is the adoption's dry run: every row `Auto` would adopt for the owner, with where it comes from (`From`, empty in place). The rows are not in `Pending` or in `PlanDB`'s `Changes`, which hold changes to the schema: an adoption changes only the ledger, so `Check`, the gate for servers that do not migrate, passes on a database whose tables are already what the release declares, adopted or not. `OwnerStatus.Applied` is the ledger as it is, so before adoption it still shows the five rows as migrations. A dry run reports one `migrate: would adopt` line per row.
+`OwnerStatus.Adopting` is the adoption's dry run: every row `Auto` would adopt for the owner, with where it comes from (`From`, empty in place). The rows are not in `Pending` or in `PlanDB`'s `Changes`, which hold changes to the schema: an adoption changes only the ledger, so `Check`, the gate for servers that do not migrate, passes on a database whose tables are already what the release declares, adopted or not. `OwnerStatus.Applied` is the ledger as it is, so before adoption it still shows the five rows as migrations. A dry run reports one `migrate: would adopt` line per row. From the embedded command line ([`contrib/migrate/cli`](../contrib/migrate/README.md#the-command-line)), `migrate status` prints the same rows as `adopting:` lines, and `migrate apply` adopts them.
 
 ## Step 6: move a data step out of a numbered migration
 
