@@ -200,10 +200,78 @@ func TestCreateTable_ClausesRenderAtTheirPositions(t *testing.T) {
 	if want := `CREATE UNLOGGED TABLE "users" ("id" BIGINT NOT NULL UNIQUE, PRIMARY KEY ("id")) WITH (fillfactor = 70)`; sql != want {
 		t.Fatalf("got  %s\nwant %s", sql, want)
 	}
-	if len(ddl.PositionValues) != 4 {
+	after := cl(ddl.PositionAfter, `COMMENT ON TABLE "users" IS 'people'`)
+	s, err := ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(id)).Clause(after).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(s.SQL(), "; "); got != `CREATE TABLE "users" ("id" BIGINT NOT NULL); COMMENT ON TABLE "users" IS 'people'` {
+		t.Fatalf("PositionAfter: got %s", got)
+	}
+	if len(ddl.PositionValues) != 5 {
 		t.Fatalf("a new position must be rendered by CREATE TABLE and added to this test: %v", ddl.PositionValues)
 	}
 }
+
+// TestCreateTable_AfterClausesFollowTheTableAndPrecedeItsIndexes pins where
+// a clause at PositionAfter goes: a statement of its own, transactional,
+// right after the CREATE TABLE and before every carried index, in the order
+// given whatever order Clause and Index were called in. A carried index may
+// be built CONCURRENTLY, outside any transaction, so the statements that only
+// declare something about the table run with it rather than after the index.
+func TestCreateTable_AfterClausesFollowTheTableAndPrecedeItsIndexes(t *testing.T) {
+	after := func(s string) ddl.TableClause[postgres.Dialect] {
+		return ddl.NewTableClause[postgres.Dialect](ddl.PositionAfter, func(*render.Args) string { return s })
+	}
+	s, err := ddl.NewCreateTable(postgres.Dialect{}, users).Index(ixOn("users_email", email)).
+		Clause(after("A1")).Column(ddl.Column(id), ddl.Column(email)).Clause(after("A2")).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`CREATE TABLE "users" ("id" BIGINT NOT NULL, "email" TEXT NOT NULL)`, "A1", "A2", "CREATE INDEX users_email"}
+	if got := s.SQL(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	for i, st := range s[1:3] {
+		if !st.Transactional {
+			t.Errorf("after statement %d is not transactional", i+1)
+		}
+	}
+}
+
+// TestCreateTable_AfterClausesAreChecked pins that a clause at PositionAfter
+// is held to what a clause anywhere else is: one naming a column the
+// statement does not define, or saying it belongs to another table, fails
+// Build and Describe rather than reaching the server as a statement about a
+// column or table the CREATE TABLE never made.
+func TestCreateTable_AfterClausesAreChecked(t *testing.T) {
+	onCols := func(cols ...ddl.ColumnRef) ddl.TableClause[postgres.Dialect] {
+		return ddl.NewTableClauseOn[postgres.Dialect](ddl.PositionAfter, cols, func(*render.Args) string { return "X" })
+	}
+	for name, c := range map[string]struct {
+		clause ddl.TableClause[postgres.Dialect]
+		want   error
+	}{
+		"undefined column":   {onCols(email), ddl.ErrUnknownColumn},
+		"another table's":    {onCols(sUserID), ddl.ErrForeignColumn},
+		"another table name": {otherTable{TableClause: onCols()}, ddl.ErrForeignColumn},
+	} {
+		q := ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(id)).Clause(c.clause)
+		if _, err := q.Build(); !errors.Is(err, c.want) {
+			t.Errorf("%s: Build gave %v, want %v", name, err, c.want)
+		}
+		if _, err := q.Describe(); !errors.Is(err, c.want) {
+			t.Errorf("%s: Describe gave %v, want %v", name, err, c.want)
+		}
+	}
+}
+
+// otherTable is a clause that says it belongs to sessions.
+type otherTable struct {
+	ddl.TableClause[postgres.Dialect]
+}
+
+func (otherTable) ClauseTable() expr.Table { return sessions }
 
 // TestRawClauses_RenderColumnsBare pins that a raw clause naming a column
 // writes it bare at every CREATE TABLE position and in an ALTER action. The
@@ -214,11 +282,15 @@ func TestRawClauses_RenderColumnsBare(t *testing.T) {
 	check := func(p ddl.Position) ddl.TableClause[postgres.Dialect] {
 		return ddl.NewTableClause[postgres.Dialect](p, func(a *render.Args) string { return "X(" + email.SQL(a) + ")" })
 	}
-	sql := one(t)(ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(email)).
-		Clause(check(ddl.PositionModifier), check(ddl.PositionElement), check(ddl.PositionOption)).Build())
-	if want := `CREATE X("email") TABLE "users" ("email" TEXT NOT NULL, X("email")) X("email")`; sql != want {
-		t.Fatalf("got  %s\nwant %s", sql, want)
+	s, err := ddl.NewCreateTable(postgres.Dialect{}, users).Column(ddl.Column(email)).
+		Clause(check(ddl.PositionModifier), check(ddl.PositionElement), check(ddl.PositionOption), check(ddl.PositionAfter)).Build()
+	if err != nil {
+		t.Fatal(err)
 	}
+	if want := `CREATE X("email") TABLE "users" ("email" TEXT NOT NULL, X("email")) X("email"); X("email")`; strings.Join(s.SQL(), "; ") != want {
+		t.Fatalf("got  %s\nwant %s", strings.Join(s.SQL(), "; "), want)
+	}
+	var sql string
 	action := ddl.NewAlterClause[postgres.Dialect](func(a *render.Args) string { return "ADD CHECK (" + email.SQL(a) + " <> '')" })
 	sql = one(t)(ddl.NewAlterTable(postgres.Dialect{}, users).Clause(action).Build())
 	if want := `ALTER TABLE "users" ADD CHECK ("email" <> '')`; sql != want {

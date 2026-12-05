@@ -131,6 +131,9 @@ func main() {
 	_ = mysql.StepUpdate(mysql.Update(t).Set(sqlb.Set(name, "b")))                                                                          // an unfiltered UPDATE in a trigger body
 	_ = mysql.IndexPrefix(flag, 10)                                                                                                         // a prefix key on a boolean column
 	_ = mysql.CreateTable(t).Column(ddl.Column(name)).Clause(pg.Unlogged())                                                                 // a Postgres table clause on MySQL
+	_ = sqlite.CreateTable(t).Column(ddl.Column(name)).Clause(pg.TableComment(t, "c"))                                                      // a table comment on SQLite, which has none
+	_ = sqlite.CreateTable(t).Column(ddl.Column(name)).Clause(mysql.ColumnComment(name, "c"))                                               // a column comment on SQLite, which has none
+	_ = mysql.CreateTable(t).Column(ddl.Column(name)).Clause(pg.ColumnComment(name, "c"))                                                   // a Postgres COMMENT ON on MySQL, whose comment is inline
 	_ = pg.CreateTable(t).Column(ddl.Column(name)).Index(sqlite.CreateIndex(sqlite.Index{Name: "i"}, t).OnColumns(name))                    // a SQLite index carried by a Postgres table
 	_ = mysql.CreateTable(t).Column(ddl.Column(name)).Index(pg.CreateIndex(pg.Index{Name: "i"}, t).OnColumns(name))                         // a Postgres index carried by a MySQL table
 	_ = pg.CreateTable(t).Column(ddl.Column(name)).Index(pg.CreateIndex(pg.Index{Name: "i"}, t))                                            // an index with no key carried by a table

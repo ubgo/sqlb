@@ -13,19 +13,40 @@ import (
 
 // addPostgresColumn is the Postgres columnAdder: ALTER TABLE ... ADD COLUMN
 // through pg.AddColumn, with the column's identity, generated expression or
-// collation from the CREATE TABLE.
-func addPostgresColumn(def Table, name string, d render.Dialect) (ddl.Script, string, error) {
+// collation from the CREATE TABLE, followed by COMMENT ON COLUMN when the
+// column declares a comment, which Postgres has no inline form for. Both run
+// in the change's one transaction, so the column is never there without its
+// comment, as a created table is never there without its own.
+func addPostgresColumn(def Table, c schema.Column, d render.Dialect) (ddl.Script, string, error) {
 	ct, ok := def.(*ddl.CreateTableReady[pg.Dialect])
 	if !ok {
 		return nil, "", errNotAlterable
 	}
-	spec, with, err := declaredColumn(ct, name)
+	spec, with, err := declaredColumn(ct, c.Name)
 	if err != nil {
 		return nil, "", err
 	}
 	script, err := pg.AlterTable(ct.Table()).Clause(pg.AddColumn(spec, with...)).Build()
-	return script, ct.Table().Qualified(d), err
+	if err != nil || c.Comment == "" {
+		return script, ct.Table().Qualified(d), err
+	}
+	comment, err := pg.CommentOnColumn(sqlb.Col[any](ct.Table(), c.Name)).Is(c.Comment).Build()
+	return append(script, comment...), ct.Table().Qualified(d), err
 }
+
+// postgresComment renders COMMENT ON TABLE for table t, or COMMENT ON COLUMN
+// for its column when column is not empty, through pg's own builders. It
+// needs only the names and the text, which the description holds, so a
+// table that is not pg.CreateTable's builder gets its comment too.
+func postgresComment(t schema.Table, column, text string) (ddl.Script, error) {
+	if column == "" {
+		return pg.CommentOnTable(tableRef(t)).Is(text).Build()
+	}
+	return pg.CommentOnColumn(sqlb.Col[any](tableRef(t), column)).Is(text).Build()
+}
+
+// tableRef is the table a description names, as a statement takes it.
+func tableRef(t schema.Table) sqlb.Table { return sqlb.Table{Schema: t.Schema, Name: t.Name} }
 
 // postgresIndex is one index of a Postgres table as its declaration builds
 // it: the CREATE INDEX the table's pg.CreateTable carries, or a UNIQUE

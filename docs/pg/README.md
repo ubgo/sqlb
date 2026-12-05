@@ -423,6 +423,8 @@ Until that date the statement wrote them in the order given, so `WITH (...)` bef
 
 **A `CREATE TABLE` describes its identities, generated columns, collations and checks.** `Describe()` on `pg.CreateTable` (see [Describing a table](../ddl/README.md#describing-a-table)) sets a column's `Identity` from `Identity`, `schema.IdentityAlways` or `schema.IdentityByDefault`, and describes it `NOT NULL`, because Postgres makes every identity column `NOT NULL` whatever its definition says (measured on 17 and 18); its `Generated` from `GeneratedStored` and `GeneratedVirtual`, the expression exactly as `Build` writes it, with the column described nullable since no `NOT NULL` is written on one; and its `Collation` from `ColumnCollate`, by the name given, or `ColumnCollation`, as `schema.name`. `Check` adds a `schema.Check`, its predicate in the statement's text; `NoInherit` and `NotEnforced` are not described. An index with an expression key the table carries is named in `EngineIndexes`; one whose column key has an operator class is described as a plain index on that column, the operator class left out. `contrib/driver-pgx` creates one table using every one of them and reads each back from `pg_attribute`, `pg_constraint` and `pg_indexes`. `ColumnStorage`, `ColumnCompression`, `Exclude`, `Unlogged`, `Temporary`, `OnCommit`, `Inherits`, `TableAccessMethod`, `TableStorage` and the partitioning clauses describe nothing.
 
+**A table's comments are declared on its `CREATE TABLE`.** `TableComment(t, text)` and `ColumnComment(col, text)` are clauses like any other, but Postgres has no inline comment, so each is written as a `COMMENT ON` of its own right after the `CREATE TABLE`, before the indexes it carries (`ddl.PositionAfter`), by the same code as `CommentOnTable(t).Is(text)` and `CommentOnColumn(col).Is(text)`; the description carries both as `Comment`, which is how `contrib/migrate` creates them with the table and sets them again when the declaration changes. `TableComment` takes the table because the statement names it, and `Build` refuses another table's, or a column the statement does not define. `contrib/driver-pgx` reads both back on 17 and 18. See [A table's comments](../ddl/README.md#a-tables-comments).
+
 **A trigger can see what the statement changed.** Transition tables are the difference between one call per statement and one per row:
 
 ```go
@@ -797,6 +799,8 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.CommentOnTable` | CommentOnTable starts a comment on a table |
 | `pg.CommentOnColumn` | CommentOnColumn starts a comment on a column |
 | `pg.CommentStatement` | a complete COMMENT ON |
+| `pg.TableComment` | TableComment declares the table's comment where the table is declared, on its CREATE TABLE |
+| `pg.ColumnComment` | ColumnComment declares a column's comment on its table's CREATE TABLE, which writes COMMENT ON COLUMN right after itself, in the same Script (ddl.PositionAfter), and describes the column's Comment as text |
 
 ### JSON and JSONB
 
@@ -1679,6 +1683,6 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.UpdateFrom` | UPDATE .. |
 | `pg.DeleteUsing` | DELETE FROM t USING sources |
 
-980 exported names.
+982 exported names.
 
 <!-- END GENERATED REFERENCE -->

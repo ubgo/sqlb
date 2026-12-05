@@ -84,7 +84,6 @@ var kindsToCome = map[ChangeKind]string{
 	ChangeDropColumn:         "PR 19",
 	ChangeDropIndex:          "PR 19",
 	ChangeDropConstraint:     "PR 19",
-	ChangeComment:            "PR 20",
 	ChangeCreateExtension:    "PR 20",
 	ChangeUpdateExtension:    "PR 20",
 }

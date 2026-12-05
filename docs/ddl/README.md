@@ -13,6 +13,7 @@ It is **authored** DDL, never derived. A builder renders the statement its autho
 - [Setup](#setup)
 - [Creating a table](#creating-a-table)
 - [A table and its indexes](#a-table-and-its-indexes)
+- [A table's comments](#a-tables-comments)
 - [Reading a table's parts](#reading-a-tables-parts)
 - [Column types](#column-types)
 - [Defaults](#defaults)
@@ -130,6 +131,39 @@ CREATE INDEX IF NOT EXISTS "account_recent" ON "account" ("created_at" DESC)
 - **No concurrent index on a repeatable table.** A table that is `IfNotExists` carrying a `Concurrently` index fails `Build` with `pg.ErrConcurrentIfNotExists`: it would render `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, and a concurrent build that fails leaves an invalid index of that name, which every later run then skips without a word (measured on Postgres 17). Build such an index on its own, where a runner can find the invalid index and drop it, or carry it without `Concurrently`.
 
 Executed in each driver module: the table installed twice, the unique index enforced, and the catalogue's indexes compared with the description, on SQLite, Postgres 17 and MySQL 8.4.
+
+## A table's comments
+
+A comment on a table or a column is declared on its `CREATE TABLE`, so the description carries it and a tool that compares the description with a database, `contrib/migrate`, creates it with the table and sets it again when the declaration changes. Each engine writes it its own way, so the clause is the engine's:
+
+```go
+pg.CreateTable(accounts).Column(ddl.Column(accID), ddl.Column(accEmail)).Clause(
+	pg.PrimaryKey(accID),
+	pg.TableComment(accounts, "one row per person who signs in"),
+	pg.ColumnComment(accEmail, "as typed at sign-up"),
+).Build()
+
+mysql.CreateTable(accounts).Column(ddl.Column(accID), ddl.Column(accEmail)).Clause(
+	mysql.PrimaryKey(accID),
+	mysql.TableComment("one row per person who signs in"),
+	mysql.ColumnComment(accEmail, "as typed at sign-up"),
+).Build()
+```
+
+```sql
+CREATE TABLE "account" ("id" BIGINT NOT NULL, "email" TEXT NOT NULL, PRIMARY KEY ("id"))
+COMMENT ON TABLE "account" IS 'one row per person who signs in'
+COMMENT ON COLUMN "account"."email" IS 'as typed at sign-up'
+
+CREATE TABLE `account` (`id` BIGINT NOT NULL, `email` VARCHAR(255) NOT NULL COMMENT 'as typed at sign-up', PRIMARY KEY (`id`)) COMMENT = 'one row per person who signs in'
+```
+
+- **Postgres has no inline comment**, so `pg.TableComment` and `pg.ColumnComment` are clauses at `PositionAfter`: each is a `COMMENT ON` of its own in the same Script, right after the `CREATE TABLE` and before the indexes it carries, spelled by the same code as `pg.CommentOnTable(t).Is(text)` and `pg.CommentOnColumn(col).Is(text)`. `pg.TableComment` takes the table because the statement names it; a table that is not the statement's own fails `Build` with `ErrForeignColumn`, and a column the statement does not define with `ErrUnknownColumn`.
+- **MySQL writes them inline**, a table option and a column attribute, so a MySQL `ADD COLUMN` carries the column's comment too.
+- **SQLite has no comment**, and there is no SQLite clause: a Postgres or MySQL comment clause on a SQLite `CREATE TABLE` does not compile. Measured on 3.50.3: `COMMENT ON` and a `COMMENT` table option are syntax errors, and `"x" INT COMMENT 'c'` is accepted only because SQLite reads `INT COMMENT 'c'` as the column's type name, storing no comment at all. A clause that described a comment the database cannot hold would describe something that never exists.
+- **The text is a literal**, written by the dialect: a quote is doubled, and on Postgres a backslash takes the `E'...'` form. MySQL refuses a backslash, as it does in every literal.
+
+Executed on Postgres 17 and 18 in `contrib/driver-pgx`, where both comments are read back from `obj_description` and `col_description` and through `catalog.Read`, and on MySQL 8.4 in `contrib/migrate`'s engine cases.
 
 ## Reading a table's parts
 
@@ -553,7 +587,7 @@ Every clause and statement type is a struct, so `pg.PrimaryKeyClause{}` compiles
 
 ## Engine clauses
 
-A clause that only one engine has lives in that engine's package, and reaches a statement through a typed position rather than a string. `NewTableClause` places one at a `Position` in `CREATE TABLE`: `PositionModifier` between `CREATE` and `TABLE`, `PositionElement` after the columns inside the parentheses, and `PositionOption` after them. `PositionValues` lists all three.
+A clause that only one engine has lives in that engine's package, and reaches a statement through a typed position rather than a string. `NewTableClause` places one at a `Position` in `CREATE TABLE`: `PositionModifier` between `CREATE` and `TABLE`, `PositionElement` after the columns inside the parentheses, `PositionOption` after them, and `PositionAfter` as a statement of its own, right after the `CREATE TABLE` and before the indexes it carries, for what an engine declares about a table and has no inline form for, Postgres's `COMMENT ON`. A clause at `PositionAfter` writes the whole statement, and is checked and written with columns bare like a clause anywhere else. `PositionValues` lists every position.
 
 ```go
 unlogged := ddl.NewTableClause[postgres.Dialect](ddl.PositionModifier, func(*render.Args) string { return "UNLOGGED" })
@@ -566,7 +600,7 @@ CREATE UNLOGGED TABLE "account" ("id" BIGINT NOT NULL)
 
 A clause whose validity depends on the rest of the table implements `ddl.TableChecker`: `CREATE TABLE` describes itself, as `Describe` does, and passes the description to `CheckTable`, and an error fails `Build`. MySQL's `Partitioning` uses it to require every primary and unique key to include the partition columns and to refuse any foreign key.
 
-The clause is a `TableClause[postgres.Dialect]`, so on a SQLite statement it does not compile. `PositionColumn` is the fourth position, inside one column's definition, and only a `ColumnClause` may use it.
+The clause is a `TableClause[postgres.Dialect]`, so on a SQLite statement it does not compile. `PositionColumn` is one more position, inside one column's definition, and only a `ColumnClause` may use it.
 
 A clause that belongs to one column, an identity or a collation, is made with `NewColumnClause`, which names the column as a `ColumnRef` (any column made by `Col` is one) and says which `ColumnPart` of the definition it fills: `PartAfterType` straight after the type, `PartConstraint` after the default, `PartValueSource` for a constraint that supplies the value and so refuses a default, `PartComputed` for a generated expression, which also writes no `NOT NULL`, and `PartAfterNotNull` immediately after the `NOT NULL` and before the default. `ColumnPartValues` lists all five, and a test renders every one of them in a single column definition, so a part cannot be added without being written.
 
@@ -645,7 +679,7 @@ That only ever affects a caller's own clause, because every order-sensitive clau
 
 A column describes itself through `ColumnDescriber`, which `ColumnDef` implements. Its type is a portable `schema.Type` when it has one, and otherwise the dialect's spelling in `Raw`: a `RawType`, or an engine type such as `pg.Enum`. Nullability comes from the definition, and the default is the literal or expression the dialect writes. A generated column is described nullable whatever its definition says, because the statement writes no `NOT NULL` on one.
 
-An engine clause adds what it knows through one of three interfaces. `Describer` is for a clause with no SQL text to describe: a primary key, a unique or plain index, a foreign key whose `RefTable` is written by `RefTableName` so a `schema.Set` can resolve it, a MySQL table comment. `RenderingDescriber` is for one whose description is SQL text: `ddl.Check`, `pg.Check` and `mysql.Check` add a `schema.Check` with the predicate rendered in the statement's own dialect with columns bare, exactly as `Build` writes it. `ColumnClauseDescriber` is for a column clause, handed the description of the column it names: `pg.Identity` sets `Identity` and, since Postgres makes every identity `NOT NULL`, clears `Nullable`; `pg.GeneratedStored`, `pg.GeneratedVirtual` and the SQLite and MySQL generated columns set `Generated`; `pg.ColumnCollate`, `pg.ColumnCollation`, `sqlite.ColumnCollate` and `mysql.ColumnCollate` set `Collation`; `mysql.AutoIncrement` sets `IdentityByDefault`; `mysql.ColumnComment` sets `Comment`. A clause with nothing to describe, `UNLOGGED`, `STRICT` or a storage parameter, is left out, and a test in `pg` lists every such clause in the three engines with the reason, so a new clause cannot be added without deciding whether a description needs it.
+An engine clause adds what it knows through one of three interfaces. `Describer` is for a clause with no SQL text to describe: a primary key, a unique or plain index, a foreign key whose `RefTable` is written by `RefTableName` so a `schema.Set` can resolve it, a MySQL table comment, and `pg.TableComment` and `pg.ColumnComment`, which set the table's or the column's `Comment`. `RenderingDescriber` is for one whose description is SQL text: `ddl.Check`, `pg.Check` and `mysql.Check` add a `schema.Check` with the predicate rendered in the statement's own dialect with columns bare, exactly as `Build` writes it. `ColumnClauseDescriber` is for a column clause, handed the description of the column it names: `pg.Identity` sets `Identity` and, since Postgres makes every identity `NOT NULL`, clears `Nullable`; `pg.GeneratedStored`, `pg.GeneratedVirtual` and the SQLite and MySQL generated columns set `Generated`; `pg.ColumnCollate`, `pg.ColumnCollation`, `sqlite.ColumnCollate` and `mysql.ColumnCollate` set `Collation`; `mysql.AutoIncrement` sets `IdentityByDefault`; `mysql.ColumnComment` sets `Comment`. A clause with nothing to describe, `UNLOGGED`, `STRICT` or a storage parameter, is left out, and a test in `pg` lists every such clause in the three engines with the reason, so a new clause cannot be added without deciding whether a description needs it.
 
 A separate `CREATE INDEX` describes itself: `Describe()` on `pg.CreateIndex`, `sqlite.CreateIndex` and `mysql.CreateIndex` returns its `schema.Index`, with every key's sort order and a partial index's predicate, so `contrib/vet` verifies both. Give the index to the table with `Index` and the table's `Describe` lists it (see [A table and its indexes](#a-table-and-its-indexes)); nothing has to be appended by hand. An expression key, and a MySQL `FULLTEXT` or `SPATIAL` index, has no place in `schema.Index` and is `ddl.ErrNotDescribable` on its own, and named in a table's `EngineIndexes` rather than its `Indexes`; the access method, `INCLUDE` columns, operator classes, storage parameters, collations and MySQL prefix lengths are not described. A `sqlite.UniqueOn` key with a direction describes its order too; a key given none states no order, as before.
 

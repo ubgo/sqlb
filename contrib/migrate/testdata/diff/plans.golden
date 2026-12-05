@@ -296,3 +296,66 @@ finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": ad
 == a foreign key held NOT VALID (postgres)
 finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": validate constraint (the database holds it NOT VALID) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has
 
+== comments declared on an empty database: created with the table (postgres)
+change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"
+    CREATE TABLE "widgets" ("id" BIGINT NOT NULL, "name" TEXT NOT NULL, PRIMARY KEY ("id"))
+    COMMENT ON TABLE "widgets" IS 'things for sale'
+    COMMENT ON COLUMN "widgets"."name" IS 'shown on the label'
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+
+== comments declared on an empty database: created with the table (sqlite)
+change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"
+    CREATE TABLE "widgets" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, PRIMARY KEY ("id"))
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+
+== comments declared on an empty database: created with the table (mysql)
+change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"
+    CREATE TABLE `widgets` (`id` BIGINT NOT NULL, `name` VARCHAR(100) NOT NULL COMMENT 'shown on the label', PRIMARY KEY (`id`)) COMMENT = 'things for sale'
+    CREATE INDEX `widgets_by_name` ON `widgets` (`name`)
+
+== a column declared with a comment: added with it (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+    COMMENT ON COLUMN "widgets"."color" IS 'as painted'
+
+== a column declared with a comment: added with it (mysql)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks `widgets`
+    ALTER TABLE `widgets` ADD COLUMN `color` VARCHAR(255) COMMENT 'as painted'
+
+== a recorded table whose comments changed: set (postgres)
+change: comment table "widgets" column "name" [additive] "comment: live \"it's old\", declared \"shown on the label\"" locks "widgets"
+    COMMENT ON COLUMN "widgets"."name" IS 'shown on the label'
+change: comment table "widgets" [additive] "comment: live \"old\", declared \"things for sale\"" locks "widgets"
+    COMMENT ON TABLE "widgets" IS 'things for sale'
+
+== a recorded table whose comments changed: set (sqlite)
+(nothing to do)
+
+== a recorded table whose comments changed: set (mysql)
+finding: refused acme/widgets: table "widgets" column "name": comment (comment: live "it's old", declared "shown on the label") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+finding: refused acme/widgets: table "widgets": comment (comment: live "old", declared "things for sale") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== adopting a table without the comments it declares: set, not refused (postgres)
+change: comment table "widgets" column "name" [additive] "comment: live \"\", declared \"shown on the label\"" locks "widgets"
+    COMMENT ON COLUMN "widgets"."name" IS 'shown on the label'
+change: comment table "widgets" [additive] "comment: live \"\", declared \"things for sale\"" locks "widgets"
+    COMMENT ON TABLE "widgets" IS 'things for sale'
+
+== adopting a table without the comments it declares: set, not refused (sqlite)
+(nothing to do)
+
+== adopting a table without the comments it declares: set, not refused (mysql)
+finding: refused acme/widgets: table "widgets" column "name": comment (comment: live "", declared "shown on the label") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+finding: refused acme/widgets: table "widgets": comment (comment: live "", declared "things for sale") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== comments the database has and no definition declares: reported, left in place (postgres)
+finding: acme/widgets: table "widgets" column "name": the database has the comment "also by hand" and no definition declares one; left in place
+finding: acme/widgets: table "widgets": the database has the comment "written by hand" and no definition declares one; left in place
+
+== comments the database has and no definition declares: reported, left in place (sqlite)
+(nothing to do)
+
+== comments the database has and no definition declares: reported, left in place (mysql)
+finding: acme/widgets: table "widgets" column "name": the database has the comment "also by hand" and no definition declares one; left in place
+finding: acme/widgets: table "widgets": the database has the comment "written by hand" and no definition declares one; left in place
+

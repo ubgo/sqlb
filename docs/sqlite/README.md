@@ -22,6 +22,7 @@ It is the one engine package whose SQL is **verified rather than asserted**. `co
 - [Temporary objects, and schemas](#temporary-objects-and-schemas)
 - [Copying a table with CREATE TABLE AS SELECT](#copying-a-table-with-create-table-as-select)
 - [Keys: collation, order and conflict](#keys-collation-order-and-conflict)
+- [No comments](#no-comments)
 - [Refusing a row from a trigger](#refusing-a-row-from-a-trigger)
 - [Virtual tables beyond FTS5](#virtual-tables-beyond-fts5)
 - [PRAGMA: settings and checks](#pragma-settings-and-checks)
@@ -331,6 +332,10 @@ sqlite.References(DocAuthor, AuthorID).Deferrable(sqlite.DeferrableInitiallyDefe
 Only `DeferrableInitiallyDeferred` changes anything — it moves the check to `COMMIT`, so a batch may leave a reference dangling in the middle and repair it before the end. `NotDeferrable` is the default and `DeferrableInitiallyImmediate` means the same thing at run time; they exist because the spelling is recorded in the schema and read back by anything reading `sqlite_schema`. `Deferred()` is the shorthand for the one that matters.
 
 **What a `CREATE TABLE` describes.** `CreateTable(t)....Describe()` returns the `schema.Table` the statement creates (see [Describing a table](../ddl/README.md#describing-a-table)). Beyond the keys and references, `ColumnCollate` sets the column's `Collation` to `BINARY`, `NOCASE` or `RTRIM`; `GeneratedStored` and `GeneratedVirtual` set its `Generated`, the expression as `Build` writes it, and the column is described nullable, because no `NOT NULL` is written on a generated column; a `ddl.Check` is a `schema.Check`; and an expression index the table carries is named in `EngineIndexes`. `AutoincrementKey` describes the primary key and no identity, since SQLite has none: a rowid is assigned with or without it. `NotNullOnConflict`, `Strict`, `WithoutRowID` and `Temporary` describe nothing.
+
+## No comments
+
+SQLite has no table or column comment, so this package has no comment clause, and Postgres's `pg.TableComment` or MySQL's `mysql.ColumnComment` on a SQLite `CREATE TABLE` does not compile. Measured on 3.50.3: `COMMENT ON TABLE` and a `COMMENT` table option are syntax errors, and `"x" INT COMMENT 'c'` after a column's type is accepted only because SQLite reads `INT COMMENT 'c'` as the type's name, which `pragma_table_info` then reports; nothing stores a comment. A clause that only described one would put in the description something the database can never hold. `contrib/migrate` reads no comments on SQLite and so never reports a missing one as drift. Keep a table's explanation in the Go declaration's doc comment.
 
 ## Refusing a row from a trigger
 

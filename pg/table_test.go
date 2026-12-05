@@ -150,3 +150,53 @@ func TestTable_UnloggedAndCascade(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// TestTable_CommentsFollowTheTable pins TableComment and ColumnComment: each
+// is a COMMENT ON of its own right after the CREATE TABLE, before the carried
+// index, spelled exactly as CommentOnTable and CommentOnColumn spell it, the
+// text a literal (a backslash in the E'...' form, a quote doubled), and the
+// description carries both comments.
+func TestTable_CommentsFollowTheTable(t *testing.T) {
+	q := pg.CreateTable(tUsers).Column(ddl.Column(tUserID), ddl.Column(tEmail)).
+		Clause(pg.ColumnComment(tEmail, `login, as typed: 'a\b'`), pg.TableComment(tUsers, "people who sign in")).
+		Index(pg.CreateIndex(pg.Index{Name: "users_email"}, tUsers).OnColumns(tEmail))
+	want := `CREATE TABLE "auth"."users" ("id" BIGINT NOT NULL, "email" TEXT NOT NULL);
+COMMENT ON COLUMN "auth"."users"."email" IS E'login, as typed: ''a\\b''';
+COMMENT ON TABLE "auth"."users" IS 'people who sign in';
+CREATE INDEX "users_email" ON "auth"."users" ("email")`
+	if got := build(t)(q.Build()); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	same := build(t)(pg.CommentOnColumn(tEmail).Is(`login, as typed: 'a\b'`).Build()) + ";\n" +
+		build(t)(pg.CommentOnTable(tUsers).Is("people who sign in").Build())
+	if !strings.Contains(want, same) {
+		t.Errorf("the statements CommentOnColumn and CommentOnTable build are\n%s\nnot what the clauses write", same)
+	}
+	d, err := q.Describe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Comment != "people who sign in" || d.Columns[1].Comment != `login, as typed: 'a\b'` || d.Columns[0].Comment != "" {
+		t.Errorf("described table comment %q, columns %q and %q", d.Comment, d.Columns[0].Comment, d.Columns[1].Comment)
+	}
+}
+
+// TestTable_CommentRefusals pins what a comment clause cannot name: a column
+// the table does not define, a column or a table that is not the
+// statement's own, and a table with no name.
+func TestTable_CommentRefusals(t *testing.T) {
+	base := pg.CreateTable(tUsers).Column(ddl.Column(tUserID))
+	for name, c := range map[string]struct {
+		clause pg.TableClause
+		want   error
+	}{
+		"undefined column":    {pg.ColumnComment(tEmail, "x"), ddl.ErrUnknownColumn},
+		"another table's col": {pg.ColumnComment(tSessID, "x"), ddl.ErrForeignColumn},
+		"another table":       {pg.TableComment(tSessions, "x"), ddl.ErrForeignColumn},
+		"no table name":       {pg.TableComment(sqlb.Table{}, "x"), pg.ErrEmptyName},
+	} {
+		if _, err := base.Clause(c.clause).Build(); !errors.Is(err, c.want) {
+			t.Errorf("%s: got %v, want %v", name, err, c.want)
+		}
+	}
+}
