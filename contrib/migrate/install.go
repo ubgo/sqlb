@@ -21,23 +21,6 @@ type Table interface {
 	Describe() (schema.Table, error)
 }
 
-// Contribution is one package's tables, under the owner name a duplicate is
-// reported against.
-type Contribution struct {
-	Owner  string
-	Tables []Table
-	// Generation is the number of the owner's definitions, 1 or more, raised
-	// by the owner whenever its tables change. The ledger records the
-	// generation every row of the owner was written under, and a release
-	// whose generation is below the highest recorded one is older than the
-	// database: it changes nothing for the owner, so a rolling deploy or a
-	// rollback never moves the schema back (NewerPolicy says when it may
-	// still start). A definition that returns to an earlier shape is a new
-	// generation like any other change. Forgetting to raise it is what
-	// migratetest.Generations catches. Install does not read it.
-	Generation int
-}
-
 // Install orders every contributed CREATE TABLE so each table is created after
 // the tables its foreign keys reference, across contributors that never
 // imported each other, and returns the statements as one Script.
@@ -50,6 +33,11 @@ type Contribution struct {
 // database, installed together. A nil table is ErrNilTable rather than a
 // panic, since a Tables slice built conditionally is where one comes from.
 // No contributions give an empty Script.
+//
+// It reads each contribution's Owner and Tables only. Generation, Engines,
+// Requires, Migrations, Renames and Retired describe a database that already
+// exists and its history, which a fresh install has none of, so they are
+// ignored here rather than refused.
 func Install(contribs ...Contribution) (ddl.Script, error) {
 	byKey := map[string]Table{}
 	set, err := schema.New("")
@@ -92,17 +80,17 @@ func Install(contribs ...Contribution) (ddl.Script, error) {
 // on it panicked.
 var ErrNilTable = errors.New("migrate: a contribution holds a nil table")
 
-// isNil reports whether t is nil or wraps a nil pointer, map, slice, func or
+// isNil reports whether v is nil or wraps a nil pointer, map, slice, func or
 // channel, the kinds whose methods can be called on a nil receiver and then
-// dereference it.
-func isNil(t Table) bool {
-	if t == nil {
+// dereference it: a Table, or the index a RenameIndex is given.
+func isNil(v any) bool {
+	if v == nil {
 		return true
 	}
-	v := reflect.ValueOf(t)
-	switch v.Kind() {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
 	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.Interface:
-		return v.IsNil()
+		return rv.IsNil()
 	}
 	return false
 }

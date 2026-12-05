@@ -404,15 +404,15 @@ func TestCanonicalEncoding_RefusesWhatItCannotTellApart(t *testing.T) {
 		"engine_index": {{Name: "widgets", Columns: col, EngineIndexes: []schema.EngineIndexRef{{Name: "ix"}, {Name: "ix"}}}},
 	}
 	for name, tables := range cases {
-		if _, err := canonicalEncoding(postgres.Dialect{}, tables); !errors.Is(err, errAmbiguousDefinition) {
+		if _, err := canonicalEncoding(postgres.Dialect{}, tables, hints{}); !errors.Is(err, errAmbiguousDefinition) {
 			t.Errorf("two of one %s: err = %v, want errAmbiguousDefinition", name, err)
 		}
 	}
-	if _, err := canonicalEncoding(unnamedDialect{}, minimalDefinition()); !errors.Is(err, errNoEngineName) {
+	if _, err := canonicalEncoding(unnamedDialect{}, minimalDefinition(), hints{}); !errors.Is(err, errNoEngineName) {
 		t.Errorf("a dialect with no name: err = %v, want errNoEngineName", err)
 	}
 	// The same names in different schemas are different tables.
-	if _, err := canonicalEncoding(postgres.Dialect{}, []schema.Table{{Name: "widgets", Columns: col}, {Name: "widgets", Schema: "app", Columns: col}}); err != nil {
+	if _, err := canonicalEncoding(postgres.Dialect{}, []schema.Table{{Name: "widgets", Columns: col}, {Name: "widgets", Schema: "app", Columns: col}}, hints{}); err != nil {
 		t.Errorf("one name in two schemas: %v", err)
 	}
 }
@@ -466,7 +466,7 @@ func namedDefinition() []schema.Table {
 
 func mustEncode(t *testing.T, d render.Dialect, tables []schema.Table) string {
 	t.Helper()
-	enc, err := canonicalEncoding(d, tables)
+	enc, err := canonicalEncoding(d, tables, hints{})
 	if err != nil {
 		t.Fatal(err)
 	}

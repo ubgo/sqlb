@@ -188,12 +188,14 @@ func (r AppliedMigration) breaking() bool {
 // still sees every difference against it (decision A5).
 
 // StateChecksum is the checksum of the owner's state in dialect d: the
-// canonical encoding of every table's Describe, in the engine d names, as the
-// owner's state row records it. It changes exactly when what the tables
-// define changes, and not with their order or with how a sqlb release renders
-// them, which is what makes it the record migratetest.Generations keeps
-// beside each generation. A nil table, a table whose Describe fails, two
-// tables of one name and a dialect that names no engine are errors.
+// canonical encoding of every table's Describe and of the owner's Renames and
+// Retired hints, in the engine d names, as the owner's state row records it.
+// It changes exactly when what the tables define or the hints say changes,
+// and not with their order or with how a sqlb release renders them, which is
+// what makes it the record migratetest.Generations keeps beside each
+// generation. A nil table, a table whose Describe fails, two tables of one
+// name, a hint naming no object the owner declares and a dialect that names
+// no engine are errors.
 func (c Contribution) StateChecksum(d render.Dialect) (string, error) {
 	state, err := ownerState(d, c)
 	if err != nil {
@@ -202,7 +204,7 @@ func (c Contribution) StateChecksum(d render.Dialect) (string, error) {
 	return checksumD1(state), nil
 }
 
-// ownerState is the canonical encoding of c's tables in dialect d.
+// ownerState is the canonical encoding of c's tables and hints in dialect d.
 func ownerState(d render.Dialect, c Contribution) (string, error) {
 	tables := make([]schema.Table, 0, len(c.Tables))
 	for i, t := range c.Tables {
@@ -215,7 +217,11 @@ func ownerState(d render.Dialect, c Contribution) (string, error) {
 		}
 		tables = append(tables, desc)
 	}
-	state, err := canonicalEncoding(d, tables)
+	h, err := newHints(tables, c.Renames, c.Retired)
+	if err != nil {
+		return "", fmt.Errorf("%w (owner %s)", err, c.Owner)
+	}
+	state, err := canonicalEncoding(d, tables, h)
 	if err != nil {
 		return "", fmt.Errorf("%w (owner %s)", err, c.Owner)
 	}

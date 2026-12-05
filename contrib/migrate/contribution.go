@@ -1,0 +1,219 @@
+package migrate
+
+import (
+	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/render"
+)
+
+// A contribution is what a library hands the application: its tables, under
+// the owner name the ledger records them by, and what the definitions alone
+// cannot say, which engines they are written for, which extensions they
+// need, which hand-written migrations still run beside them, and the history
+// a plan cannot guess (a rename, a retirement). The library only returns it;
+// the application passes every contribution to one call, so two runs never
+// judge one owner against different sets.
+
+// Contribution is one package's tables and their history, under the owner name
+// every ledger row, refusal and duplicate is reported against.
+//
+// Install reads Owner and Tables and nothing else: it orders CREATE TABLE
+// statements for a fresh database, where there is no ledger, no history and
+// no engine to choose. Every other field is for the run that compares the
+// definitions with a live database, and validation checks them all before
+// that run uses a connection.
+type Contribution struct {
+	// Owner names the contribution: "ubgo/auth", "acme/orders". A library
+	// that supports a prefix or a schema writes it into the owner as
+	// "@<instance>" (ubgo/workflow/sqlstore@tenant_b), so two copies in one
+	// database never share ledger rows. Validation refuses an empty owner,
+	// the owner "app", which the run writes the application's own rows
+	// under, and an owner two contributions share.
+	Owner string
+	// Tables are the owner's table definitions, each a CREATE TABLE builder
+	// such as pg.CreateTable(t)...: the statement a fresh database runs and
+	// the description every comparison reads.
+	Tables []Table
+	// Generation is the number of the owner's definitions, 1 or more, raised
+	// by the owner whenever its tables change. The ledger records the
+	// generation every row of the owner was written under, and a release
+	// whose generation is below the highest recorded one is older than the
+	// database: it changes nothing for the owner, so a rolling deploy or a
+	// rollback never moves the schema back (NewerPolicy says when it may
+	// still start). A definition that returns to an earlier shape is a new
+	// generation like any other change. Forgetting to raise it is what
+	// migratetest.Generations catches.
+	Generation int
+	// Engines lists the engines the owner's tables are written for; empty
+	// means every engine. Validation refuses an engine outside the closed set
+	// and a run against an engine the list leaves out, naming the owner: the
+	// tables would otherwise be missing, and every owner whose foreign keys
+	// reach them would fail later, further from the cause.
+	Engines []Engine
+	// Requires names the database extensions the owner's tables need,
+	// "vector" or "pg_trgm". The application declares each extension once,
+	// with its schema and version, and the run checks every required name
+	// against that declaration, so two libraries can never ask for one
+	// extension in two schemas and a library never installs one itself.
+	// Neither validation nor the canonical encoding reads it.
+	Requires []string
+	// Migrations are the owner's hand-written migrations, run before its
+	// definitions, in their order, and recorded in the same ledger as
+	// Ledger.Apply records them: the bridge for a library moving from
+	// numbered migrations to definitions. A migration's Owner is empty,
+	// meaning this contribution's owner, or equal to it; validation refuses
+	// any other, because a contribution recording rows for an owner it is
+	// not would interleave two owners' migrations with neither knowing.
+	Migrations []Migration
+	// Renames say which declared objects had another name. A plan never
+	// guesses a rename: without the hint a column missing from the
+	// definitions and a new one present are a drop and an add. Validation
+	// refuses a hint whose new name the owner does not declare or whose old
+	// name it still declares. The hints are part of the owner's state, so
+	// adding one is a change of definitions and needs a new Generation.
+	Renames []Rename
+	// Retired names objects the owner declared once and no longer declares,
+	// which a run may drop only when the application allows it; an object
+	// that is simply missing from the definitions is never dropped.
+	// Validation refuses a retired object that is still declared, and a
+	// foreign key of any owner that references a retired table. Like
+	// Renames, the list is part of the owner's state.
+	Retired []Retirement
+}
+
+// Engine names a database engine a contribution's tables can be written for.
+// It is a closed set, the three engines the ledger runs on, and its values are
+// the engine names render.DialectName reports, so a contribution's list
+// compares directly with the dialect of a run. Validation refuses any other
+// value, since a misspelt engine would otherwise exclude every engine.
+type Engine string
+
+// EnginePostgres is Postgres, render.DialectPostgres.
+const EnginePostgres Engine = render.DialectPostgres
+
+// EngineSQLite is SQLite, render.DialectSQLite.
+const EngineSQLite Engine = render.DialectSQLite
+
+// EngineMySQL is MySQL, render.DialectMySQL.
+const EngineMySQL Engine = render.DialectMySQL
+
+// known reports whether e is one of the three engines.
+func (e Engine) known() bool {
+	return e == EnginePostgres || e == EngineSQLite || e == EngineMySQL
+}
+
+// objectKind is the kind of object a hint is about. Its zero value is no
+// kind: a Rename or Retirement written as a literal rather than made by a
+// constructor, which validation and the encoding refuse.
+type objectKind uint8
+
+const (
+	kindTable objectKind = iota + 1
+	kindColumn
+	kindIndex
+	kindConstraint
+)
+
+// word is the kind's word in an object path.
+func (k objectKind) word() string {
+	switch k {
+	case kindTable:
+		return "table"
+	case kindColumn:
+		return "column"
+	case kindIndex:
+		return "index"
+	case kindConstraint:
+		return "constraint"
+	}
+	return ""
+}
+
+// Rename is a hint that a declared object was called something else before,
+// so a run renames the live object instead of adding a new one beside it.
+// Make it with RenameTable, RenameColumn, RenameIndex or RenameConstraint,
+// which take the declared object itself, so the new name cannot be misspelt;
+// the zero value names no object and is refused. A rename is breaking: a
+// release from before it still reads the old name.
+type Rename struct {
+	kind objectKind
+	// table is the declared table the object is on, or the renamed table.
+	table sqlb.Table
+	// to is the declared name; from is the name the object had.
+	to, from string
+}
+
+// RenameTable says the declared table to was called from, in the same schema.
+func RenameTable(to sqlb.Table, from string) Rename {
+	return Rename{kind: kindTable, table: to, to: to.Name, from: from}
+}
+
+// RenameColumn says the declared column to was called from, on the same
+// table. It takes the column the queries use, sqlb.Col[T](t, "title"), so the
+// hint names the table and the new name through the one value that declares
+// them.
+func RenameColumn[T any](to sqlb.Expr[T], from string) Rename {
+	return Rename{kind: kindColumn, table: to.Table(), to: to.Name(), from: from}
+}
+
+// NamedIndex is an index that knows its name and its table, as every engine's
+// CREATE INDEX builder does (pg.CreateIndex(...), carried by its CREATE
+// TABLE). RenameIndex takes it so the hint names the declared index value
+// rather than a second spelling of its name.
+type NamedIndex interface {
+	// IndexName is the index's name.
+	IndexName() string
+	// TableNamer's ClauseTable is the table the index is on.
+	ddl.TableNamer
+}
+
+// RenameIndex says the declared index to was called from, on the same table.
+// A nil index makes the zero Rename, which validation refuses.
+func RenameIndex(to NamedIndex, from string) Rename {
+	if isNil(to) {
+		return Rename{}
+	}
+	return Rename{kind: kindIndex, table: to.ClauseTable(), to: to.IndexName(), from: from}
+}
+
+// RenameConstraint says the declared constraint to, a named check, foreign
+// key or unique constraint, was called from, on the same table.
+func RenameConstraint(to ddl.TableConstraint, from string) Rename {
+	return Rename{kind: kindConstraint, table: to.Table, to: to.Name, from: from}
+}
+
+// Retirement is a hint that the owner declared an object once and declares it
+// no longer, so a run may drop it when the application allows drops; without
+// it a missing object is reported and left in place. Make it with
+// RetireTable, RetireColumn, RetireIndex or RetireConstraint; the zero value
+// names no object and is refused.
+type Retirement struct {
+	kind objectKind
+	// table is the retired table, or the declared table the object was on.
+	table sqlb.Table
+	// name is the retired object's name.
+	name string
+}
+
+// RetireTable says the owner no longer declares table t, which keeps its
+// schema and name so the hint can still name it.
+func RetireTable(t sqlb.Table) Retirement {
+	return Retirement{kind: kindTable, table: t, name: t.Name}
+}
+
+// RetireColumn says the owner's table t no longer declares the column name.
+func RetireColumn(t sqlb.Table, name string) Retirement {
+	return Retirement{kind: kindColumn, table: t, name: name}
+}
+
+// RetireIndex says the owner's table t no longer declares the index name.
+func RetireIndex(t sqlb.Table, name string) Retirement {
+	return Retirement{kind: kindIndex, table: t, name: name}
+}
+
+// RetireConstraint says the owner's table no longer declares the constraint
+// c, a check, foreign key or unique constraint; its TableConstraint value
+// names the table and the constraint as it did when it was declared.
+func RetireConstraint(c ddl.TableConstraint) Retirement {
+	return Retirement{kind: kindConstraint, table: c.Table, name: c.Name}
+}
