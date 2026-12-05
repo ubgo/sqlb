@@ -1,0 +1,228 @@
+package catalog
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
+)
+
+// A Postgres type has several spellings, int4, int and integer among them,
+// and carries its length or precision in a modifier, varchar(20) or
+// numeric(10, 2), which data_type leaves out and format_type writes. A
+// declaration may use any spelling: a portable type writes the one
+// schema.EngineType holds and ddl.RawType the author's own. So a declared
+// spelling is compared with the live one by parsing both against one closed
+// table, pgTypeNames, into the name format_type prints, the modifier and
+// whether it is an array; a spelling the table does not hold, an enum, a
+// domain or an extension's type, is compared as text, which is how
+// format_type prints it when it is visible on the search path. Nothing is
+// left uncompared: a type the table does not know is the same type only
+// when it is spelled the same, and a raw spelling is a type like any other.
+
+// TypeWidening is whether changing a column from its live type to its
+// declared type keeps every value the column holds, and at what cost. A
+// migration makes such a change without asking, because no row can fail it
+// and code written for the old type still reads the new one; any other type
+// change narrows or converts, and needs the caller's allowance and a check
+// of the values first.
+type TypeWidening int
+
+// The answers [Widening] gives.
+const (
+	// NotWidening: the change is not one this package knows keeps every
+	// value, a narrowing or a conversion, or the engine has no widening
+	// table. It is also the answer for two types that are the same.
+	NotWidening TypeWidening = iota
+	// WidensInPlace: every value is kept and the engine changes only its
+	// catalogue, rewriting no row: a longer varchar, varchar to text, a
+	// numeric of greater precision and the same scale, or an unconstrained
+	// numeric. Measured on Postgres 17 and 18 by the table's file node,
+	// which does not move.
+	WidensInPlace
+	// WidensWithRewrite: every value is kept, but the engine rewrites every
+	// row, holding the table's strongest lock throughout: a smallint or
+	// integer made wider, whose stored width changes. Measured the same way,
+	// the file node moves.
+	WidensWithRewrite
+)
+
+// Widening judges a declared column's type against the live column's, on the
+// engine named by engine (a render.DialectName value): whether changing the
+// live type to the declared one keeps every value, against a closed table of
+// widenings that is Postgres's alone, the one engine a migration changes a
+// type on. Both types are parsed as [CompareType] parses them; a type the
+// table does not know, an array, or a pair of types that are already the same
+// is NotWidening.
+func Widening(engine string, declared schema.Column, live Column) TypeWidening {
+	if engine != render.DialectPostgres {
+		return NotWidening
+	}
+	spelling, ok := declaredSpelling(engine, declared)
+	if !ok {
+		return NotWidening
+	}
+	from, to := parsePgType(liveSpelling(live)), parsePgType(spelling)
+	if !from.known || !to.known || from.array || to.array {
+		return NotWidening
+	}
+	switch {
+	case intWidth[from.name] > 0 && intWidth[to.name] > intWidth[from.name]:
+		return WidensWithRewrite
+	case from.name == pgVarchar && to.name == pgText:
+		return WidensInPlace
+	case from.name == pgVarchar && to.name == pgVarchar:
+		if from.mods != nil && (to.mods == nil || to.mods[0] > from.mods[0]) {
+			return WidensInPlace
+		}
+	case from.name == pgNumeric && to.name == pgNumeric:
+		if from.mods != nil && (to.mods == nil || to.mods[1] == from.mods[1] && to.mods[0] > from.mods[0]) {
+			return WidensInPlace
+		}
+	}
+	return NotWidening
+}
+
+// The names of the types the widening table speaks of, as format_type
+// prints them.
+const (
+	pgVarchar = "character varying"
+	pgText    = "text"
+	pgNumeric = "numeric"
+)
+
+// intWidth orders the integer types by width; a type that is not one has
+// none.
+var intWidth = map[string]int{"smallint": 2, "integer": 4, "bigint": 8}
+
+// pgTypeNames maps every spelling of a built-in type this package knows,
+// lower-cased with its modifier and array marker removed, to the name
+// format_type prints for it. It is closed: a spelling outside it is compared
+// as text. The serial types are the integer they create, because format_type
+// reports the column's type and the sequence is its default.
+var pgTypeNames = map[string]string{
+	"smallint": "smallint", "int2": "smallint", "smallserial": "smallint", "serial2": "smallint",
+	"integer": "integer", "int": "integer", "int4": "integer", "serial": "integer", "serial4": "integer",
+	"bigint": "bigint", "int8": "bigint", "bigserial": "bigint", "serial8": "bigint",
+	"real": "real", "float4": "real",
+	"double precision": "double precision", "float8": "double precision",
+	"numeric": pgNumeric, "decimal": pgNumeric,
+	"boolean": "boolean", "bool": "boolean",
+	"text":              pgText,
+	"character varying": pgVarchar, "varchar": pgVarchar,
+	"character": "character", "char": "character",
+	"bytea": "bytea", "uuid": "uuid", "json": "json", "jsonb": "jsonb", "date": "date",
+	"timestamp": "timestamp without time zone", "timestamp without time zone": "timestamp without time zone",
+	"timestamptz": "timestamp with time zone", "timestamp with time zone": "timestamp with time zone",
+	"time": "time without time zone", "time without time zone": "time without time zone",
+	"timetz": "time with time zone", "time with time zone": "time with time zone",
+	"interval": "interval",
+	"bit":      "bit", "bit varying": "bit varying", "varbit": "bit varying",
+	"inet": "inet", "cidr": "cidr", "macaddr": "macaddr", "macaddr8": "macaddr8", "money": "money",
+	"xml": "xml", "tsvector": "tsvector", "tsquery": "tsquery",
+}
+
+// pgFloat is float, whose precision picks real or double precision
+// (https://www.postgresql.org/docs/current/datatype-numeric.html#DATATYPE-FLOAT).
+const pgFloat = "float"
+
+// pgType is a Postgres type spelling, parsed.
+type pgType struct {
+	// known is whether the spelling is in pgTypeNames; the fields below are
+	// set only when it is.
+	known bool
+	// name is the type as format_type prints it, without its modifier.
+	name string
+	// mods is the modifier, nil for none: a length, a precision, or a
+	// numeric's precision and scale, with the default a type gives an
+	// omitted one written in, character's length 1 and numeric's scale 0.
+	mods []int
+	// array is whether it is an array of name, of any number of
+	// dimensions, which Postgres does not enforce and format_type prints as
+	// one [].
+	array bool
+	// text is the spelling lower-cased without spaces, which is what a type
+	// the table does not hold is compared by.
+	text string
+}
+
+// sameAs reports whether two parsed spellings name the same type.
+func (t pgType) sameAs(u pgType) bool {
+	if t.known && u.known {
+		return t.name == u.name && t.array == u.array && slices.Equal(t.mods, u.mods)
+	}
+	return t.text == u.text
+}
+
+// parsePgType parses one Postgres type spelling, as a declaration writes it
+// or format_type prints it.
+func parsePgType(spelling string) pgType {
+	s := strings.ToLower(strings.TrimSpace(spelling))
+	t := pgType{text: normaliseType(s)}
+	for strings.HasSuffix(s, "]") {
+		open := strings.LastIndex(s, "[")
+		if open < 0 {
+			return t
+		}
+		s, t.array = strings.TrimSpace(s[:open]), true
+	}
+	var mods []int
+	if open := strings.Index(s, "("); open >= 0 {
+		end := strings.Index(s[open:], ")")
+		if end < 0 {
+			return t
+		}
+		for m := range strings.SplitSeq(s[open+1:open+end], ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(m))
+			if err != nil {
+				return t
+			}
+			mods = append(mods, n)
+		}
+		s = s[:open] + " " + s[open+end+1:]
+	}
+	words := strings.Join(strings.Fields(s), " ")
+	name, ok := pgTypeNames[words]
+	switch {
+	case words == pgFloat && len(mods) <= 1:
+		name = "double precision"
+		if len(mods) == 1 && mods[0] <= 24 {
+			name = "real"
+		}
+		mods = nil
+	case !ok:
+		return t
+	case name == "character" || name == "bit":
+		if mods == nil {
+			mods = []int{1}
+		}
+	case name == pgNumeric && len(mods) == 1:
+		mods = append(mods, 0)
+	}
+	t.known, t.name, t.mods = true, name, mods
+	return t
+}
+
+// declaredSpelling is the spelling a described column's DDL writes on the
+// engine: its Raw spelling, or its portable type's from schema.EngineType,
+// and whether it has one.
+func declaredSpelling(engine string, c schema.Column) (string, bool) {
+	if c.Raw != "" {
+		return c.Raw, true
+	}
+	if c.Type == "" {
+		return "", false
+	}
+	return schema.EngineType(engine, c.Type)
+}
+
+// liveSpelling is a live Postgres column's type with its modifier, its
+// ColumnType, or its data_type for a Column read without one.
+func liveSpelling(live Column) string {
+	if live.ColumnType != "" {
+		return live.ColumnType
+	}
+	return live.Type
+}

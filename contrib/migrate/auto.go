@@ -73,6 +73,16 @@ type Config struct {
 	// change that waits longer fails fast with ErrLockTimeout, rather than
 	// queueing every other query on the table behind its own wait.
 	LockTimeout time.Duration
+	// AllowTypeChange lets a Postgres run change a column's type in a way
+	// that is not a widening: a narrowing, varchar(40) to varchar(20), or a
+	// conversion, text to integer. Each such change first locks the table,
+	// then refuses with ErrValueDoesNotConvert, naming a value, unless every
+	// value the column holds converts, and converts through the values' text
+	// as that check did; it is breaking, so an older release refuses to
+	// start on it. Without it such a change is refused when planned. A
+	// widening (a longer varchar, varchar to text, a wider integer, a numeric
+	// of greater precision) needs no allowance, because no value can fail it.
+	AllowTypeChange bool
 	// Newer is what the run does at an owner for which the database is newer
 	// than this release; the zero value is NewerRefuseBreaking. A value
 	// outside the three policies is refused before anything is read.

@@ -65,7 +65,7 @@ On a `*sql.Tx` the read sees what that transaction sees, which is what a migrati
 
 ## What a snapshot holds
 
-- **Columns** in the table's own order. `Type` is the engine's spelling, lower-cased: `information_schema.columns.data_type` on Postgres and MySQL, the declared type on SQLite. `ColumnType` is MySQL's `column_type`, `varchar(255)` where `Type` is `varchar`, and empty elsewhere.
+- **Columns** in the table's own order. `Type` is the engine's spelling, lower-cased: `information_schema.columns.data_type` on Postgres and MySQL, the declared type on SQLite. `ColumnType` is the type with its length, precision and array marker: Postgres's `format_type`, `character varying(20)` or `integer[]` where `Type` is `character varying` or `array`, and MySQL's `column_type`, `varchar(255)` where `Type` is `varchar`; it is empty on SQLite, whose `Type` is the declaration and already carries it.
 - **Defaults** as SQL text, `nil` for none. Postgres and SQLite report SQL already; MySQL reports a literal's value unquoted, so it is quoted here (`it's` reads as `'it''s'`), and an expression default (`DEFAULT_GENERATED`) is kept as MySQL prints it. Compare them by meaning, with [`CompareDefault`](#comparing-a-default), never as strings.
 - **Nullability**, the engine's. SQLite lets a primary-key column hold NULL unless it is declared NOT NULL, the table is `STRICT` or `WITHOUT ROWID`, or the key is the rowid itself, so a `TEXT PRIMARY KEY` and an `INTEGER PRIMARY KEY DESC` read as nullable. Postgres and MySQL make every key column NOT NULL.
 - **The primary key** as its columns in key order, `nil` for none.
@@ -165,6 +165,11 @@ case catalog.TypeDiffers:
 	// the column is not the type its DDL creates
 case catalog.TypeSame, catalog.TypeNotCompared:
 }
+switch catalog.Widening(engine, declared, live) {
+case catalog.WidensInPlace: // a longer varchar: only the catalogue changes
+case catalog.WidensWithRewrite: // integer to bigint: every row is rewritten
+case catalog.NotWidening: // a narrowing or a conversion; values may not fit
+}
 wantKeys, haveKeys := catalog.OrderDifference(declaredIndex, liveIndex) // nil, nil when nothing differs
 sameTable := catalog.SameReference(fk.RefTable, liveFK.RefTable, snap.DefaultSchema)
 sameAction := catalog.NormalAction(fk.OnDelete) == liveFK.OnDelete
@@ -172,7 +177,8 @@ sameAction := catalog.NormalAction(fk.OnDelete) == liveFK.OnDelete
 
 The parts of a declared table that are names and spellings rather than expressions are compared here, so `contrib/vet`, which reports a difference, and `contrib/migrate`, which must tell an object it may adopt from one whose shape differs, give the same answer.
 
-- `CompareType` returns a `TypeVerdict`. It is strict, because the question is whether the column is the type the DDL created: a `timestamp` is not a `timestamptz` and a `json` is not a `jsonb`. Postgres's type is read from `data_type`, MySQL's from `column_type` (where `BOOLEAN` is `tinyint(1)`), SQLite's from the declared type, compared without case or spaces. `TypeSame` and `TypeDiffers` are the answers; `TypeNotCompared` is a declaration with a raw engine spelling, whose length or precision is not read, or none at all, and an engine with no spelling table, and is never a difference.
+- `CompareType` returns a `TypeVerdict` for a declared type, portable or a raw spelling. It is strict, because the question is whether the column is the type the DDL created: a `timestamp` is not a `timestamptz`, a `json` is not a `jsonb`, a `varchar(20)` is not a `varchar(40)` and an unconstrained `numeric` is not a `numeric(10,2)`. On Postgres the declared spelling and the catalogue's `format_type` (in `Column.ColumnType`, which carries the length, precision and array marker `data_type` leaves out) are parsed against one closed table of built-in types and their aliases, so `int4` is `integer`, `VARCHAR(20)` is `character varying(20)`, `numeric(10)` is `numeric(10,0)` and `int[]` is `integer[]`; a type outside the table, an enum or an extension's type, is the same only when it is spelled as `format_type` prints it, compared without case or spaces. A raw spelling is compared like a portable one, so an `integer` declared over a live `bigint` differs. MySQL compares with `column_type` (where `BOOLEAN` is `tinyint(1)`), and SQLite with the declared type it keeps. `TypeSame` and `TypeDiffers` are the answers; `TypeNotCompared` is a declaration with no type, an engine with no spelling table, or a MySQL raw spelling that is not the one `column_type` prints, for which there is no MySQL spelling table yet, and is never a difference.
+- `Widening` says whether changing a column from its live type to the declared one keeps every value, as a `TypeWidening`, from a closed table that is Postgres's alone: `WidensInPlace` for a longer `varchar`, `varchar` to `text`, or a `numeric` of greater precision and the same scale or unconstrained, which change only the catalogue; `WidensWithRewrite` for a wider integer (`smallint` or `integer` to a wider one), which rewrites every row; `NotWidening` for anything else, a narrowing, a conversion, an array, a type outside the table or the same type. Each widening is executed on Postgres 17 and 18 and its cost read from the table's file node, which a rewrite moves.
 - `OrderDifference` compares an index's key orders when the declaration states them, an unstated direction being ascending and an unstated `NULLS` placement Postgres's default for the direction; the placement is judged only where the catalogue reports one. It returns each differing key as declared and as the database has it (`name DESC NULLS LAST`).
 - `SameReference` tells whether a declared foreign key's referenced table, bare or qualified, is the one the catalogue reports as `schema.table`, a bare name meaning the connection's default schema.
 - `NormalAction` spells a referential action as the catalogues do, upper case, with an unstated one as `NO ACTION`, so actions compare by equality.

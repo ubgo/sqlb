@@ -39,7 +39,9 @@ type engineQueries struct {
 // encode a parameter as information_schema's sql_identifier or as name.
 //
 // The columns query joins pg_attribute for what information_schema does not
-// say plainly: attidentity ('a' ALWAYS, 'd' BY DEFAULT), attgenerated ('s'
+// say plainly: the type with its length, precision and array marker,
+// format_type(atttypid, atttypmod), where data_type says only "character
+// varying" or "ARRAY"; attidentity ('a' ALWAYS, 'd' BY DEFAULT), attgenerated ('s'
 // stored, 'v' virtual on Postgres 18) with the expression from pg_attrdef,
 // the collation by attcollation, qualified, with pg_collation_is_visible,
 // and the comments. information_schema's collation_name is NULL for a column
@@ -55,7 +57,7 @@ var postgresQueries = engineQueries{
 		FROM information_schema.columns
 		WHERE table_schema <> 'information_schema' AND left(table_schema, 3) <> 'pg_'
 		ORDER BY 1, 2`,
-	columns: `SELECT c.table_schema, c.table_name, c.column_name, lower(c.data_type), c.is_nullable = 'YES', c.column_default, '', '',
+	columns: `SELECT c.table_schema, c.table_name, c.column_name, lower(c.data_type), c.is_nullable = 'YES', c.column_default, '', format_type(a.atttypid, a.atttypmod),
 			COALESCE(col_description(t.oid, a.attnum), ''), a.attidentity::text, a.attgenerated::text,
 			CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) END,
 			COALESCE(cn.nspname::text, ''), COALESCE(co.collname::text, ''), COALESCE(pg_collation_is_visible(co.oid), false),

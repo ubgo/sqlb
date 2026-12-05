@@ -277,7 +277,7 @@ func (p *planner) compareColumns(t ownedTable, lt catalog.Table) {
 			continue
 		}
 		matched[c.Name] = true
-		p.compareColumn(t.desc, c, lc, cp)
+		p.compareColumn(t, lt, c, lc, cp)
 	}
 	retired := p.h.retired[tp+" column"]
 	for _, c := range lt.Columns {
@@ -304,15 +304,33 @@ func (p *planner) liveOldName(path string, present map[string]catalog.Column) (s
 	return "", false
 }
 
-// compareColumn compares one declared column with the live one of its name.
-// A change of identity, generated expression or collation is refused
-// whether or not the owner declared the column before: no engine changes one
-// in place, and dropping and adding the column is not a change a plan makes.
-func (p *planner) compareColumn(t schema.Table, c schema.Column, lc catalog.Column, cp string) {
-	if catalog.CompareType(p.engine, c, lc) == catalog.TypeDiffers {
-		p.differs(cp, ChangeAlterType, fmt.Sprintf("type: live %s, declared %s", liveType(p.engine, lc), declaredType(p.engine, c)))
+// compareColumn compares one declared column of t with the live one of its
+// name, of lt. A type is compared whether it is portable or a raw spelling; a
+// different one is refused when the owner adopts the column and changed
+// (alterType) when it declared it before, and one the catalogue cannot
+// compare is reported. A change of identity, generated
+// expression or collation is refused whether or not the owner declared the
+// column before: no engine changes one in place, and dropping and adding the
+// column is not a change a plan makes.
+func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
+	switch catalog.CompareType(p.engine, c, lc) {
+	case catalog.TypeDiffers:
+		what := fmt.Sprintf("type: live %s, declared %s", liveType(lc), declaredType(p.engine, c))
+		if p.prev.declares(cp) && changeEngines[ChangeAlterType].on(p.engine) == supportRuns {
+			p.alterType(t, c, lc, lt, cp, what)
+		} else {
+			p.differs(cp, ChangeAlterType, what)
+		}
+	case catalog.TypeNotCompared:
+		// Only a MySQL raw spelling column_type prints otherwise reaches
+		// here. It is reported on every run, not only on adoption, so a
+		// later change of the spelling is never passed in silence.
+		if c.Raw != "" {
+			p.report(cp, fmt.Sprintf("its type is not compared (%s compares a raw type only as the catalogue prints it): live %s, declared %s; declare it as the database prints it to have it compared", p.engine, liveType(lc), c.Raw))
+		}
+	case catalog.TypeSame:
 	}
-	if nullable := declaredNullable(p.engine, t, c); nullable != lc.Nullable {
+	if nullable := declaredNullable(p.engine, t.desc, c); nullable != lc.Nullable {
 		k, what := ChangeSetNotNull, "nullability: live NULL, declared NOT NULL"
 		if nullable {
 			k, what = ChangeDropNotNull, "nullability: live NOT NULL, declared NULL"
@@ -352,9 +370,11 @@ func declaredNullable(engine string, t schema.Table, c schema.Column) bool {
 	return c.Nullable
 }
 
-// liveType is the live column's type as a message names it.
-func liveType(engine string, lc catalog.Column) string {
-	if engine == render.DialectMySQL && lc.ColumnType != "" {
+// liveType is the live column's type as a message names it: with its length
+// and precision where the catalogue reads them (Postgres, MySQL), otherwise
+// the declared type SQLite keeps.
+func liveType(lc catalog.Column) string {
+	if lc.ColumnType != "" {
 		return lc.ColumnType
 	}
 	return lc.Type

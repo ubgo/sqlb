@@ -115,13 +115,46 @@ finding: refused acme/widgets: table "widgets" column "id": adopting it, the dat
 finding: refused acme/widgets: table "widgets" column "id": adopting it, the database's differs: type: live text, declared bigint; declare it as the database has it, or change the database first
 
 == a recorded column whose type changed (postgres)
-finding: refused acme/widgets: table "widgets" column "id": alter type (type: live text, declared bigint) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has
+finding: refused acme/widgets: table "widgets" column "id": type: live text, declared bigint; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change
 
 == a recorded column whose type changed (sqlite)
 finding: refused acme/widgets: table "widgets" column "id": alter type (type: live text, declared integer) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
 
 == a recorded column whose type changed (mysql)
 finding: refused acme/widgets: table "widgets" column "id": alter type (type: live text, declared bigint) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a raw type adopted: compared by meaning, an integer over a bigint refused (postgres)
+finding: refused acme/widgets: table "widgets" column "qty": adopting it, the database's differs: type: live bigint, declared integer; declare it as the database has it, or change the database first
+
+== a raw type MySQL prints in another spelling: not compared, reported (mysql)
+finding: acme/widgets: table "widgets" column "qty": its type is not compared (mysql compares a raw type only as the catalogue prints it): live int, declared INTEGER; declare it as the database prints it to have it compared
+
+== recorded columns widened: a wider integer rewrites, a longer varchar, varchar to text and a wider numeric in place (postgres)
+change: alter type table "widgets" column "name" [additive] "alter type, widens in place; type: live character varying(20), declared text" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "name" SET DATA TYPE TEXT
+change: alter type table "widgets" column "qty" [additive, rewrites] "alter type, widens, rewrites the table: every row is written again at the wider size; type: live integer, declared bigint" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "qty" SET DATA TYPE BIGINT
+change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET DATA TYPE varchar(40)
+change: alter type table "widgets" column "weight" [additive] "alter type, widens in place; type: live numeric(10,2), declared numeric(12,2)" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "weight" SET DATA TYPE numeric(12,2)
+
+== a recorded raw column narrowed: refused without AllowTypeChange (postgres)
+finding: refused acme/widgets: table "widgets" column "qty": type: live bigint, declared integer; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change
+
+== a recorded raw column narrowed under AllowTypeChange: converted, checked, breaking (postgres)
+change: alter type table "widgets" column "qty" [breaking, rewrites] "alter type, converts every value, rewrites the table: allowed by AllowTypeChange, each value checked first; type: live bigint, declared integer" locks "widgets" (data check)
+    ALTER TABLE "widgets" ALTER COLUMN "qty" SET DATA TYPE integer USING CAST(CAST("qty" AS text) AS integer)
+
+== a type change that would drop the column's collation: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "sku": type: live character varying(20), declared varchar(40); the column has the collation pg_catalog.C and the definition declares none, and changing its type without one gives it the type's default: declare it with pg.ColumnCollate
+
+== a type change keeps a declared collation (postgres)
+change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET DATA TYPE varchar(40) COLLATE "C"
+
+== a type change on a column a view uses: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "qty": type: live integer, declared bigint; Postgres refuses to change the type of a column a view uses (public.widget_totals): change it by hand, dropping and creating the view around it
 
 == a recorded column whose nullability and default changed (postgres)
 finding: refused acme/widgets: table "widgets" column "sku": set not null (nullability: live NULL, declared NOT NULL) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has

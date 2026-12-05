@@ -43,6 +43,7 @@ const (
 	pgChecksCase  = "TestCatalog_PostgresReadsChecksAndNotValidConstraints"
 	pgDependsCase = "TestCatalog_PostgresReadsDependents"
 	pgExtsCase    = "TestCatalog_PostgresReadsExtensions"
+	pgTypes       = "TestCatalog_PostgresReadsTypesWithTheirModifiers"
 	myOwnSchema   = "TestCatalog_MySQLReadsATableInItsOwnSchema"
 	myFacts       = "TestCatalog_MySQLReadsColumnFactsChecksAndComments"
 	ltNamed       = "TestCatalog_SQLiteReadsOnlyTheNamedTables"
@@ -51,7 +52,7 @@ const (
 
 // The reasons an engine has no case for a field.
 var (
-	noColumnType   = none("ColumnType is MySQL's column_type; the other engines' Type already carries the length")
+	noColumnType   = none("SQLite's Type is the declaration, which already carries the length")
 	noVisibility   = none("only Postgres finds a collation through a search path")
 	noValidity     = none("only Postgres has an index left invalid by a failed build or a NOT VALID constraint")
 	noExtensions   = none("only Postgres has extensions")
@@ -89,7 +90,7 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Dependent.Name":          {"postgres": by(pgDependsCase), "mysql": mysqlDepPhase2, "sqlite": sqlitePhase2},
 	"Column.Name":             {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Column.Type":             {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Column.ColumnType":       {"postgres": noColumnType, "mysql": by(myOwnSchema), "sqlite": noColumnType},
+	"Column.ColumnType":       {"postgres": by(pgTypes), "mysql": by(myOwnSchema), "sqlite": noColumnType},
 	"Column.Nullable":         {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": by(ltNullability)},
 	"Column.Default":          {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Column.Comment":          {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": noComments},

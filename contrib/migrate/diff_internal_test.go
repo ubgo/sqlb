@@ -184,7 +184,9 @@ func recordedOf(t *testing.T, d render.Dialect, c Contribution) recordedState {
 type diffCase struct {
 	name    string
 	engines []string
-	build   func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState)
+	// allowTypeChange is the run's Config.AllowTypeChange.
+	allowTypeChange bool
+	build           func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState)
 }
 
 // snapshot is a snapshot of the given tables in the fixture's default schema.
@@ -203,6 +205,19 @@ func widgetsOwner(tables ...Table) Contribution {
 
 // noCanon is a canonicalise that answered nothing.
 var noCanon = canonical{}
+
+// postgresOnly names the Postgres fixture alone, for the cases of a change only
+// Postgres makes in phase 1.
+var postgresOnly = []string{render.DialectPostgres}
+
+// narrowedQty is widgets with qty declared integer, which the owner recorded,
+// over a live bigint: a narrowing.
+func narrowedQty(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+	c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wQty).As(ddl.RawType[int64]("integer"))}))
+	lt := liveOf(t, f, c.Tables[0])
+	lt.Columns[2].Type, lt.Columns[2].ColumnType = "bigint", "bigint"
+	return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+}
 
 // diffCases are the definition pairs, one per row of the planner's table of
 // changes this release writes or refuses.
@@ -271,6 +286,49 @@ var diffCases = []diffCase{
 		c := widgetsOwner(f.widgets(nil))
 		lt := liveOf(t, f, c.Tables[0])
 		lt.Columns[0].Type, lt.Columns[0].ColumnType = "text", "text"
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a raw type adopted: compared by meaning, an integer over a bigint refused", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wQty).As(ddl.RawType[int64]("integer")), ddl.Column(wSku).As(ddl.RawType[string]("VARCHAR(20)"))}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[2].Type, lt.Columns[2].ColumnType = "bigint", "bigint"
+		lt.Columns[3].Type, lt.Columns[3].ColumnType = "character varying", "character varying(20)"
+		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "a raw type MySQL prints in another spelling: not compared, reported", engines: []string{render.DialectMySQL}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wQty).As(ddl.RawType[int64]("INTEGER"))}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[2].Type, lt.Columns[2].ColumnType = "int", "int"
+		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "recorded columns widened: a wider integer rewrites, a longer varchar, varchar to text and a wider numeric in place", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wQty), ddl.Column(wSku).As(ddl.RawType[string]("varchar(40)")), ddl.Column(wWeight).As(ddl.RawType[float64]("numeric(12,2)"))}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[1].Type, lt.Columns[1].ColumnType, lt.Columns[1].Collation = "character varying", "character varying(20)", "pg_catalog.default"
+		lt.Columns[2].Type, lt.Columns[2].ColumnType = "integer", "integer"
+		lt.Columns[3].Type, lt.Columns[3].ColumnType, lt.Columns[3].Collation = "character varying", "character varying(20)", "pg_catalog.default"
+		lt.Columns[4].Type, lt.Columns[4].ColumnType = "numeric", "numeric(10,2)"
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a recorded raw column narrowed: refused without AllowTypeChange", engines: postgresOnly, build: narrowedQty},
+	{name: "a recorded raw column narrowed under AllowTypeChange: converted, checked, breaking", engines: postgresOnly, allowTypeChange: true, build: narrowedQty},
+	{name: "a type change that would drop the column's collation: refused", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wSku).As(ddl.RawType[string]("varchar(40)"))}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[2].Type, lt.Columns[2].ColumnType, lt.Columns[2].Collation = "character varying", "character varying(20)", "pg_catalog.C"
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a type change keeps a declared collation", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wSku).As(ddl.RawType[string]("varchar(40)"))}, pg.ColumnCollate(wSku, "C")))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[2].Type, lt.Columns[2].ColumnType, lt.Columns[2].Collation, lt.Columns[2].CollationVisible = "character varying", "character varying(20)", "pg_catalog.C", true
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a type change on a column a view uses: refused", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wQty)}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[2].Type, lt.Columns[2].ColumnType = "integer", "integer"
+		lt.Dependents = []catalog.Dependent{{Column: "qty", Kind: catalog.DependentView, Table: "public.widget_totals", Name: "widget_totals"}}
 		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
 	}},
 	{name: "a recorded column whose nullability and default changed", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
@@ -495,7 +553,7 @@ func allPlans(t *testing.T) string {
 				continue
 			}
 			c, live, canon, prev := dc.build(t, f)
-			changes, findings := diff(ownedOf(t, c), live, canon, prev, Config{Dialect: f.d})
+			changes, findings := diff(ownedOf(t, c), live, canon, prev, Config{Dialect: f.d, AllowTypeChange: dc.allowTypeChange})
 			b.WriteString("== " + dc.name + " (" + f.engine + ")\n")
 			b.WriteString(planText(changes, findings))
 			b.WriteString("\n")

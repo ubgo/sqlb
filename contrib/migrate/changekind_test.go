@@ -72,7 +72,6 @@ var kindsToCome = map[ChangeKind]string{
 	ChangeDropDefault:        "PR 15",
 	ChangeSetNotNull:         "PR 15",
 	ChangeDropNotNull:        "PR 15",
-	ChangeAlterType:          "PR 16",
 	ChangeAddForeignKey:      "PR 17",
 	ChangeAddCheck:           "PR 17",
 	ChangeReplaceCheck:       "PR 17",
