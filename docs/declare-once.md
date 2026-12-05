@@ -173,7 +173,7 @@ Databases already exist that the old module created with `CREATE TABLE IF NOT EX
 
 ## Moving an existing migration history onto the ledger
 
-This section moves a history onto a `Ledger` that keeps running numbered migrations. A module switching to auto mode instead copies its old ledger table into the central ledger with `migrate.AdoptLedger` and a `LegacyLedger` naming the table, as [A ledger table of the module's own](./moving-from-numbered-migrations.md#a-ledger-table-of-the-modules-own) shows.
+This section moves a history onto a `Ledger` that keeps running numbered migrations. A module switching to auto mode instead names its old ledger table in `migrate.Config.Legacy`, and `migrate.Auto` copies its rows into the central ledger, as [A ledger table of the module's own](./moving-from-numbered-migrations.md#a-ledger-table-of-the-modules-own) shows.
 
 Step 5 fits a schema the old module created in one step. A module that already has a ledger of its own is different: its users' databases hold a history of numbered migrations, some from the module and some contributed by plugins under their own owners, and most of them `ALTER TABLE ... ADD COLUMN`, which has no `IF NOT EXISTS` on SQLite or MySQL. Folding that history into one idempotent 0001 is not possible, and running it again fails. The ledger adopts it instead:
 

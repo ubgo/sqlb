@@ -108,9 +108,9 @@ func randomHex(n int) string {
 // FromScript builds the database an older release of a library left behind:
 // it runs that release's numbered migrations, ms, through l, the Ledger that
 // release ran them with, as its Ledger.Apply did, so the tables and the
-// ledger rows are what a deployed application has. A test then adopts the
-// ledger with migrate.AdoptLedger and runs migrate.Auto with the new
-// release's contribution, which must apply nothing. It fails the test when a
+// ledger rows are what a deployed application has. A test then runs
+// migrate.Auto with the new release's contribution and the old ledger in
+// Config.Legacy, which must adopt the rows and apply nothing. It fails the test when a
 // migration fails, and when ms were not all applied, which means the database
 // was not fresh and the test is not testing what it claims.
 func FromScript(t testing.TB, db *sql.DB, l migrate.Ledger, ms ...migrate.Migration) {

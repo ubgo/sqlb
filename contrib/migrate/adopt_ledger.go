@@ -17,13 +17,21 @@ import (
 // table itself, written by Ledger.Apply under the owner, or in a table of a
 // library's own. Once the application declares its tables and stops listing
 // the migrations, Auto would judge every one of those rows a migration a
-// newer release ran and refuse to start (ErrUnknownMigration). AdoptLedger
-// turns them into baseline rows, which record that the migration ran and are
-// never judged unknown, so the definitions take over from the history
-// without anything running again (spec 10.6, decision A9).
+// newer release ran and refuse to start (ErrUnknownMigration). Adopting turns
+// them into baseline rows, which record that the migration ran and are never
+// judged unknown, so the definitions take over from the history without
+// anything running again (spec 10.6, decision A9).
+//
+// The application names its old ledgers once, in Config.Legacy, and every
+// call reads them there. Planning (PlanDB, Check, Inspect, a dry run) counts
+// the rows they would adopt as baseline already and writes nothing, so a
+// status gate run before the first migration passes on the database the
+// numbered migrations made; Inspect lists those rows, which is the
+// adoption's dry run. Auto adopts them, owner by owner, before it changes
+// anything else for the owner. AdoptLedger is the same adoption alone.
 
-// LegacyLedger is one ledger AdoptLedger takes rows from, and the owner it
-// records them under.
+// LegacyLedger is one old ledger whose rows are adopted, and the owner they
+// are recorded under: an entry of Config.Legacy.
 type LegacyLedger struct {
 	// Table is the ledger table the rows are read from, a table
 	// Ledger.Apply wrote or one with the same four columns, owner, name,
@@ -85,14 +93,15 @@ const (
 	adoptedFromTable = "adopted from "
 )
 
-// AdoptLedger records the migrations an application's old ledgers say ran as
-// baseline rows of the central ledger cfg names, so that a release which
-// declares its tables and no longer lists those migrations starts on the
-// database: a baseline row counts as applied for a migration of the same name
-// and is never judged unknown, by Auto or by a Ledger made with
-// RefuseUnknown. It returns every row it recorded, in the order of from,
-// and an empty list when there was nothing left to adopt, so the
-// application's start path calls it on every start, before Auto.
+// AdoptLedger records the migrations the old ledgers in cfg.Legacy say ran as
+// baseline rows of the central ledger cfg names, the adoption Auto makes
+// owner by owner before it changes anything, made here alone and for every
+// LegacyLedger at once: for a release job that adopts as a step of its own,
+// or a test that adopts before it compares. A baseline row counts as applied
+// for a migration of the same name and is never judged unknown, by Auto or
+// by a Ledger made with RefuseUnknown. It returns every row it recorded, in
+// the order of cfg.Legacy, and an empty list when there was nothing left to
+// adopt, so calling it again is harmless.
 //
 // A LegacyLedger with a Table copies that table's rows, each through
 // Translate, with their owner, name, checksum and applied_at, as baseline
@@ -109,7 +118,7 @@ const (
 // ledger is brought to its current shape, so two processes adopting at once
 // record each row once, and a run of Auto never sees half an adoption. Each
 // LegacyLedger is validated before a connection is used.
-func AdoptLedger(ctx context.Context, db *sql.DB, cfg Config, from ...LegacyLedger) ([]AdoptedRow, error) {
+func AdoptLedger(ctx context.Context, db *sql.DB, cfg Config) ([]AdoptedRow, error) {
 	if db == nil {
 		return nil, errNoDatabase
 	}
@@ -117,7 +126,7 @@ func AdoptLedger(ctx context.Context, db *sql.DB, cfg Config, from ...LegacyLedg
 	if err != nil {
 		return nil, err
 	}
-	for _, f := range from {
+	for _, f := range cfg.Legacy {
 		if err := f.valid(l.table.Name); err != nil {
 			return nil, err
 		}
@@ -133,11 +142,34 @@ func AdoptLedger(ctx context.Context, db *sql.DB, cfg Config, from ...LegacyLedg
 		if err := l.upgrade(ctx, conn); err != nil {
 			return err
 		}
-		return l.inTxUnderLock(ctx, conn, func(tx txn) error {
-			var err error
-			adopted, err = l.adoptLegacy(ctx, tx, from, r.appliedBy)
+		adopted, err = l.adoptInTx(ctx, conn, cfg.Legacy, r.appliedBy)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return adopted, nil
+}
+
+// adoptInTx records what from would adopt, judged against the ledger as it is
+// under the lock, in one transaction on conn: what AdoptLedger does for every
+// LegacyLedger and Auto for one owner's. The ledger table must already have
+// its current shape.
+func (l Ledger) adoptInTx(ctx context.Context, conn *sql.Conn, from []LegacyLedger, appliedBy string) ([]AdoptedRow, error) {
+	adopted := []AdoptedRow{}
+	err := l.inTxUnderLock(ctx, conn, func(tx txn) error {
+		rows, err := l.rows(ctx, tx)
+		if err != nil {
 			return err
-		})
+		}
+		sources, err := l.readLegacy(ctx, tx, from)
+		if err != nil {
+			return err
+		}
+		if adopted, err = adoption(rows, sources); err != nil {
+			return err
+		}
+		return l.recordAdoption(ctx, tx, rows, adopted, appliedBy)
 	})
 	if err != nil {
 		return nil, err
@@ -179,105 +211,141 @@ func (l Ledger) inTxUnderLock(ctx context.Context, conn *sql.Conn, fn func(tx tx
 	return tx.Commit()
 }
 
-// adoptLegacy is AdoptLedger's work inside its transaction: the central ledger
-// read once, then each LegacyLedger in order, every row recorded or
-// converted judged against what the ledger holds by then.
-func (l Ledger) adoptLegacy(ctx context.Context, tx txn, from []LegacyLedger, appliedBy string) ([]AdoptedRow, error) {
-	rows, err := l.rows(ctx, tx)
-	if err != nil {
-		return nil, err
+// legacySource is one LegacyLedger with the rows its Table held when it was
+// read: none in place, where the rows are the central ledger's own, and none
+// for a table that is not there.
+type legacySource struct {
+	f    LegacyLedger
+	rows []LegacyRow
+}
+
+// readLegacy reads the rows of each LegacyLedger's Table on q, in the order
+// of from: everything adoption needs from the database besides the central
+// ledger, read in the caller's transaction so the two are one moment.
+func (l Ledger) readLegacy(ctx context.Context, q execQuerier, from []LegacyLedger) ([]legacySource, error) {
+	out := make([]legacySource, 0, len(from))
+	for _, f := range from {
+		s := legacySource{f: f}
+		if f.Table != "" {
+			source := Ledger{dialect: l.dialect, table: sqlb.Table{Name: f.Table}}
+			there, err := source.exists(ctx, q)
+			if err != nil {
+				return nil, err
+			}
+			if there {
+				if s.rows, err = source.legacyRows(ctx, q); err != nil {
+					return nil, err
+				}
+			}
+		}
+		out = append(out, s)
 	}
+	return out, nil
+}
+
+// adoption is what adopting sources would record, judged against rows, the
+// central ledger's every row, in the order of sources: each in-place source's
+// owner's migration rows, oldest first, and each table's rows of its owner,
+// by when they ran. A row converted or copied joins what the ledger holds, so
+// a row two sources both hold is judged against the first one's. It reads
+// nothing and writes nothing: planning calls it to count the rows as baseline
+// before they are, and adoptInTx to know what to record. Its error is a
+// refusal of the adoption, ErrChecksumMismatch, a Translate's error or a row
+// the ledger cannot hold, and nothing of it may be recorded.
+func adoption(rows []AppliedMigration, sources []legacySource) ([]AdoptedRow, error) {
 	held := make(map[[2]string]AppliedMigration, len(rows))
-	seq := int64(0)
 	for _, r := range rows {
 		held[[2]string{r.Owner, r.Name}] = r
-		seq = max(seq, r.Seq)
 	}
 	out := []AdoptedRow{}
-	for _, f := range from {
-		var got []AdoptedRow
-		if f.Table == "" {
-			got, err = l.convertInPlace(ctx, tx, f.Owner, rows)
-		} else {
-			got, err = l.copyFrom(ctx, tx, f, held, &seq, appliedBy)
-		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, got...)
-	}
-	return out, nil
-}
-
-// convertInPlace turns owner's migration rows in rows, the central ledger as
-// the transaction read it, into baseline rows, oldest first. Only the kind
-// and the detail change: the name, checksum, applied_at, seq and generation
-// stay, so the ledger's order and every reader of the four original columns
-// are unaffected. A row that is already a baseline is left as it is.
-func (l Ledger) convertInPlace(ctx context.Context, tx txn, owner string, rows []AppliedMigration) ([]AdoptedRow, error) {
-	d := l.dialect
-	update := "UPDATE " + l.table.Qualified(d) + " SET " + d.QuoteIdent(colKind) + " = " + d.Placeholder(1) + ", " + d.QuoteIdent(colDetail) + " = " + d.Placeholder(2) +
-		" WHERE " + d.QuoteIdent(colOwner) + " = " + d.Placeholder(3) + " AND " + d.QuoteIdent(colName) + " = " + d.Placeholder(4)
-	var out []AdoptedRow
-	for _, r := range rows {
-		if r.Owner != owner || r.Kind != RowMigration {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, update, string(RowBaseline), adoptedInPlace, r.Owner, r.Name); err != nil {
-			return nil, fmt.Errorf("migrate: adopting %s/%s in place in the ledger %s: %w", r.Owner, r.Name, l.table.Name, err)
-		}
-		out = append(out, AdoptedRow{Owner: r.Owner, Name: r.Name, Checksum: r.Checksum, AppliedAt: r.AppliedAt})
-	}
-	return out, nil
-}
-
-// copyFrom records f.Table's rows of f.Owner, through f.Translate, as
-// baseline rows at the sequence numbers after *seq, oldest first, and moves
-// *seq on. held is every row the central ledger holds, which the copied rows
-// join, so a row two sources both hold is judged against the first one's.
-func (l Ledger) copyFrom(ctx context.Context, tx txn, f LegacyLedger, held map[[2]string]AppliedMigration, seq *int64, appliedBy string) ([]AdoptedRow, error) {
-	source := Ledger{dialect: l.dialect, table: sqlb.Table{Name: f.Table}}
-	there, err := source.exists(ctx, tx)
-	if err != nil || !there {
-		return nil, err
-	}
-	legacy, err := source.legacyRows(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	var out []AdoptedRow
-	for _, row := range legacy {
-		a, ok, err := f.adoptable(row)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		k := [2]string{a.Owner, a.Name}
-		if prev, there := held[k]; there {
-			if prev.Checksum != a.Checksum {
-				return nil, fmt.Errorf("%w: %s/%s: the ledger %s records checksum %s and %s holds %s; nothing was adopted",
-					ErrChecksumMismatch, a.Owner, a.Name, l.table.Name, prev.Checksum, f.Table, a.Checksum)
+	for _, s := range sources {
+		if s.f.Table == "" {
+			for _, r := range rows {
+				k := [2]string{r.Owner, r.Name}
+				if r.Owner != s.f.Owner || held[k].Kind != RowMigration {
+					continue
+				}
+				r.Kind = RowBaseline
+				held[k] = r
+				out = append(out, AdoptedRow{Owner: r.Owner, Name: r.Name, Checksum: r.Checksum, AppliedAt: r.AppliedAt})
 			}
 			continue
 		}
-		held[k] = AppliedMigration{Owner: a.Owner, Name: a.Name, Checksum: a.Checksum, AppliedAt: a.AppliedAt, Kind: RowBaseline}
-		out = append(out, a)
-	}
-	slices.SortStableFunc(out, func(x, y AdoptedRow) int {
-		if c := x.AppliedAt.Compare(y.AppliedAt); c != 0 {
-			return c
+		var copied []AdoptedRow
+		for _, row := range s.rows {
+			a, ok, err := s.f.adoptable(row)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			k := [2]string{a.Owner, a.Name}
+			if prev, there := held[k]; there {
+				if prev.Checksum != a.Checksum {
+					return nil, fmt.Errorf("%w: %s/%s: the central ledger records checksum %s and %s holds %s; nothing was adopted",
+						ErrChecksumMismatch, a.Owner, a.Name, prev.Checksum, s.f.Table, a.Checksum)
+				}
+				continue
+			}
+			held[k] = AppliedMigration{Owner: a.Owner, Name: a.Name, Checksum: a.Checksum, AppliedAt: a.AppliedAt, Kind: RowBaseline}
+			copied = append(copied, a)
 		}
-		return strings.Compare(x.Name, y.Name)
-	})
-	for _, a := range out {
-		*seq++
-		if err := l.recordBaseline(ctx, tx, a, *seq, appliedBy); err != nil {
-			return nil, err
-		}
+		slices.SortStableFunc(copied, func(x, y AdoptedRow) int {
+			if c := x.AppliedAt.Compare(y.AppliedAt); c != 0 {
+				return c
+			}
+			return strings.Compare(x.Name, y.Name)
+		})
+		out = append(out, copied...)
 	}
 	return out, nil
+}
+
+// asAdopted is rows as they read once adopted is recorded: each row converted
+// in place a baseline, and each copied row a baseline row after them. What a
+// plan judges the owner's history by while the adoption is still to be made.
+func asAdopted(rows []AppliedMigration, adopted []AdoptedRow) []AppliedMigration {
+	inPlace := map[[2]string]bool{}
+	out := slices.Clone(rows)
+	for _, a := range adopted {
+		if a.From == "" {
+			inPlace[[2]string{a.Owner, a.Name}] = true
+			continue
+		}
+		out = append(out, AppliedMigration{Owner: a.Owner, Name: a.Name, Checksum: a.Checksum, AppliedAt: a.AppliedAt, Kind: RowBaseline, Detail: adoptedFromTable + a.From})
+	}
+	for i := range out[:len(rows)] {
+		if inPlace[[2]string{out[i].Owner, out[i].Name}] {
+			out[i].Kind, out[i].Detail = RowBaseline, adoptedInPlace
+		}
+	}
+	return out
+}
+
+// recordAdoption writes adopted, as adoption judged it against rows, in tx:
+// a row converted in place changes only its kind and detail, so its name,
+// checksum, applied_at, seq and generation stay and the ledger's order and
+// every reader of the four original columns are unaffected; a copied row is
+// inserted at the next sequence number.
+func (l Ledger) recordAdoption(ctx context.Context, tx txn, rows []AppliedMigration, adopted []AdoptedRow, appliedBy string) error {
+	d := l.dialect
+	update := "UPDATE " + l.table.Qualified(d) + " SET " + d.QuoteIdent(colKind) + " = " + d.Placeholder(1) + ", " + d.QuoteIdent(colDetail) + " = " + d.Placeholder(2) +
+		" WHERE " + d.QuoteIdent(colOwner) + " = " + d.Placeholder(3) + " AND " + d.QuoteIdent(colName) + " = " + d.Placeholder(4)
+	seq := fingerprintOf(rows).seq
+	for _, a := range adopted {
+		if a.From != "" {
+			seq++
+			if err := l.recordBaseline(ctx, tx, a, seq, appliedBy); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, update, string(RowBaseline), adoptedInPlace, a.Owner, a.Name); err != nil {
+			return fmt.Errorf("migrate: adopting %s/%s in place in the ledger %s: %w", a.Owner, a.Name, l.table.Name, err)
+		}
+	}
+	return nil
 }
 
 // adoptable is row as f records it, and whether f records it at all: through
