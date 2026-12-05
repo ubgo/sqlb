@@ -256,7 +256,7 @@ exit 2
 acme/widgets generation 3, recorded 2
   applied: 4 rows
   refused: table "cli_widgets" column "sku": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
-  left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place
+  left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place; if it is the declared column "sku" under its old name, say so with RenameColumn(<the column>, "legacy_note"), or the column is added empty beside it
   apply would stop here: migrate: refused, nothing changed for acme/widgets
 acme/orders generation 1, recorded 1
   applied: 2 rows
@@ -264,13 +264,13 @@ acme/orders generation 1, recorded 1
 $ migrate drift
 exit 2
 acme/widgets: refused: table "cli_widgets" column "sku": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
-acme/widgets: left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place
+acme/widgets: left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place; if it is the declared column "sku" under its old name, say so with RenameColumn(<the column>, "legacy_note"), or the column is added empty beside it
 
 $ migrate apply
 exit 2
 applied nothing
 acme/widgets: refused: table "cli_widgets" column "sku": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
-acme/widgets: left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place
+acme/widgets: left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place; if it is the declared column "sku" under its old name, say so with RenameColumn(<the column>, "legacy_note"), or the column is added empty beside it
 stderr: migrate: refused, nothing changed for acme/widgets:
 stderr:   table "cli_widgets" column "sku": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
 

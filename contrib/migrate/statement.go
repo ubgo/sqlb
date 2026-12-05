@@ -46,6 +46,9 @@ type Statement struct {
 	// doneBy names the hand-written migrations, any one of which already
 	// did a Once statement's work: set by DoneBy, nil otherwise.
 	doneBy []string
+	// idempotent is true when the author of a Once statement stated that
+	// running it twice does no harm: set by Idempotent.
+	idempotent bool
 }
 
 // statementKind is how a statement decides whether to run. Its zero value is
@@ -68,6 +71,12 @@ const (
 // a new name to run it again"), because a sqlb release that renders a builder
 // differently must not stop every application that ran one. To run changed
 // work, give it a new name.
+//
+// On MySQL, which commits DDL implicitly, a script other than Write runs
+// alone and its row is written after it, so a process that dies between the
+// two runs the statement again on the next start. Validation therefore
+// refuses a Once with such a script for an owner that runs on MySQL unless
+// it is marked Idempotent.
 func Once(name string, scripts ...EngineScript) Statement {
 	return Statement{kind: runOnce, name: name, scripts: scripts}
 }
@@ -93,6 +102,29 @@ func (s Statement) DoneBy(migration string, more ...string) Statement {
 	return s
 }
 
+// Idempotent is the Once statement s, its author stating that running it a
+// second time does no harm. That is what MySQL needs of a Once statement with
+// any script but Write: it commits DDL, and runs Raw text, outside the
+// change's transaction, writing the ledger row afterwards, so a crash between
+// the two runs the statement again on the next start. A statement is
+// repeatable when each part either finds its work done or does it again to
+// the same end: CREATE ... IF NOT EXISTS, an IfNotExists builder (a SkipIf
+// guard on MySQL), CREATE OR REPLACE, DROP ... IF EXISTS before a CREATE, an
+// UPDATE whose WHERE finds only the rows still to change. Nothing in a script
+// says this reliably: the guard is SQL text, and a Portable script shows it
+// only in a MySQL rendering a run on another engine never makes. So the
+// author says it, at the call site a reviewer reads, and validation takes it
+// as said. It changes neither when the statement runs nor its text, so it is
+// not part of the owner's state; on Postgres and SQLite, where the statement
+// commits with its row, it changes nothing. Validation refuses it on an
+// OnChange statement, which must be idempotent already, and on a step, which
+// runs in one transaction with its row on every engine. It returns a derived
+// statement and leaves s as it was.
+func (s Statement) Idempotent() Statement {
+	s.idempotent = true
+	return s
+}
+
 // OnChange is a statement that runs again whenever its rendered text
 // differs from the text the ledger recorded: a definition the database must
 // keep equal to the code, CREATE OR REPLACE FUNCTION or VIEW. It must be
@@ -107,8 +139,9 @@ func OnChange(name string, scripts ...EngineScript) Statement {
 // migration lock, so what the step writes commits with its ledger row or not
 // at all; on MySQL too, where a step runs in one InnoDB transaction. A step
 // may read and write rows; it may not change the schema, which only the
-// definitions and statements do. An error rolls the step back, and the run
-// stops with it.
+// definitions and statements do, and on MySQL a schema change would also
+// commit the transaction before its row. An error rolls the step back, and
+// the run stops with it.
 type StepFunc func(ctx context.Context, tx sqlb.DBTX) error
 
 // Step is a Go step, for work SQL cannot say. It runs once per name and
@@ -217,8 +250,11 @@ func Write(w WriteStatement) EngineScript {
 }
 
 // Raw is the escape hatch: sql for engine e, run as written inside the
-// change's transaction. It is for what no builder renders yet; prefer a
-// builder, whose flags say when a statement cannot run in a transaction.
+// change's transaction, except on MySQL, where the change runs alone with its
+// row written after it, since text can hold DDL, which MySQL commits
+// implicitly; a Once statement with a MySQL Raw script must therefore be
+// Idempotent. It is for what no builder renders yet; prefer a builder, whose
+// flags say when a statement cannot run in a transaction, and Write for rows.
 // Empty sql makes the zero script, which validation refuses.
 func Raw(e Engine, sql RawSQL) EngineScript {
 	if sql == "" {
@@ -231,6 +267,18 @@ func Raw(e Engine, sql RawSQL) EngineScript {
 // applies reports whether the script runs on engine, a render.DialectName.
 func (s EngineScript) applies(engine string) bool {
 	return s.build != nil && (s.every || string(s.engine) == engine)
+}
+
+// aloneOnMySQL is the number, from 1, of the first of s's scripts that runs
+// on MySQL and is not Write: one MySQL runs alone, its ledger row written
+// after it. Zero when there is none, as for a step.
+func (s Statement) aloneOnMySQL() int {
+	for i, sc := range s.scripts {
+		if sc.applies(string(EngineMySQL)) && !sc.rows {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 // path names the statement in a finding, a refusal and a change, as the
