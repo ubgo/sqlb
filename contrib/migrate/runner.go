@@ -41,7 +41,11 @@ import (
 //     lock_timeout for the session, the check and the statements, then the
 //     row in a transaction of its own, then lock_timeout reset and the lock
 //     released. A failure in the statements leaves no row, so the next start
-//     runs the change again.
+//     runs the change again, and so does a process that dies after the
+//     statements and before the row: the planner finds a definition's change
+//     done in the catalogue, and a Once statement runs again, which is why
+//     validation refuses one on MySQL that its author did not mark
+//     Idempotent.
 //
 // Nothing here waits inside a statement or an open transaction for the
 // migration lock: every Postgres wait is retryLock's series of single tries

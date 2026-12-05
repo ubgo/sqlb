@@ -87,7 +87,8 @@ func validSet() []Contribution {
 			Renames:    []Rename{RenameConstraint(ddl.TableConstraint{Table: ordersT, Name: "orders_id_ok"}, "orders_id_check")},
 			Retired:    []Retirement{RetireIndex(ordersT, "orders_by_day"), RetireConstraint(ddl.TableConstraint{Table: ordersT, Name: "orders_old_ck"})},
 			Statements: []Statement{
-				Once("seed_orders", Raw(EnginePostgres, "INSERT PG"), Raw(EngineSQLite, "INSERT LITE"), Raw(EngineMySQL, "INSERT MY")),
+				Once("seed_orders", Raw(EnginePostgres, "INSERT PG"), Raw(EngineSQLite, "INSERT LITE"), Raw(EngineMySQL, "INSERT MY")).Idempotent(),
+				Once("backfill_orders", backfillTitles()),
 				OnChange("orders_view", Portable(sqlText("CREATE VIEW EVERY"))),
 			},
 		},
@@ -220,12 +221,14 @@ func refusalCases() []refusalCase {
 			return d
 		}), owner: "acme/orders", object: `table "orders": builds an index CONCURRENTLY`},
 		{name: "a zero statement", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Statement{}) }), owner: "acme/widgets", object: "a Statement not made by"},
-		{name: "a statement with no name", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, Once("", Portable(sqlText("X")))) }), owner: "acme/orders", object: `statement "": a statement needs a name`},
+		{name: "a statement with no name", rule: "statements", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("", Portable(sqlText("X"))).Idempotent())
+		}), owner: "acme/orders", object: `statement "": a statement needs a name`},
 		{name: "a name with a slash", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, Step("labels/v2", 1, noStep)) }), owner: "acme/orders", object: `step "labels/v2": its name holds "/"`},
 		{name: "a name twice", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Step("widgets_view", 1, noStep)) }), owner: "acme/widgets", object: `step "widgets_view": another statement or step`},
 		{name: "a statement with no script", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, OnChange("empty")) }), owner: "acme/orders", object: `statement "empty": it has no script`},
 		{name: "a script from a nil builder", rule: "statements", change: set(1, func(c *Contribution) {
-			c.Statements = append(c.Statements, Once("half", Portable(sqlText("X")), Postgres(nil)))
+			c.Statements = append(c.Statements, Once("half", Portable(sqlText("X")), Postgres(nil)).Idempotent())
 		}), owner: "acme/orders", object: `statement "half": script 2 was not made by`},
 		{name: "empty raw text", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, Once("blank", Raw(EnginePostgres, ""))) }), owner: "acme/orders", object: `statement "blank": script 1 was not made by`},
 		{name: "a step at version 0", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Step("zero", 0, noStep)) }), owner: "acme/widgets", object: `step "zero": its version is 0`},
@@ -237,7 +240,7 @@ func refusalCases() []refusalCase {
 			c.Statements = append(c.Statements, Once("two_of_three", Raw(EnginePostgres, "A"), Raw(EngineSQLite, "B")))
 		}), owner: "acme/orders", object: `statement "two_of_three": it has no script for mysql`},
 		{name: "a raw script for an unknown engine", rule: "statement engines", change: set(1, func(c *Contribution) {
-			c.Statements = append(c.Statements, Once("misspelt", Portable(sqlText("X")), Raw("postgresql", "Y")))
+			c.Statements = append(c.Statements, Once("misspelt", Portable(sqlText("X")), Raw("postgresql", "Y")).Idempotent())
 		}), owner: "acme/orders", object: `statement "misspelt": script 2 is for engine "postgresql"`},
 		{name: "done by on an OnChange", rule: "done by", cfg: legacyRun, change: set(1, func(c *Contribution) {
 			c.Statements = append(c.Statements, OnChange("orders_fn", Portable(sqlText("CREATE FUNCTION"))).DoneBy("0002_backfill"))
@@ -251,12 +254,21 @@ func refusalCases() []refusalCase {
 		{name: "done by one migration twice", rule: "done by", cfg: legacyRun, change: set(0, func(c *Contribution) {
 			c.Statements = append(c.Statements, Once("fill_tags", Portable(sqlText("UPDATE"))).DoneBy("0012_fill_tags").DoneBy("0012_fill_tags"))
 		}), owner: "acme/widgets", object: `statement "fill_tags": DoneBy names migration "0012_fill_tags" twice`},
+		{name: "a once statement MySQL runs alone, not marked idempotent", rule: "idempotent", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("orders_by_day", Portable(sqlText("CREATE INDEX"))))
+		}), owner: "acme/orders", object: `statement "orders_by_day": on MySQL, which commits DDL implicitly, its script 1 runs outside the change's transaction`},
+		{name: "idempotent on an OnChange", rule: "idempotent", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, OnChange("orders_fn", Portable(sqlText("CREATE FUNCTION"))).Idempotent())
+		}), owner: "acme/orders", object: `statement "orders_fn": Idempotent is for a Once statement`},
+		{name: "idempotent on a step", rule: "idempotent", change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Step("fill_tags", 1, noStep).Idempotent())
+		}), owner: "acme/widgets", object: `step "fill_tags": Idempotent is for a Once statement`},
 		{name: "a required extension nobody declares", rule: "requires", change: set(1, func(c *Contribution) { c.Requires = []string{"vector"} }),
 			owner: "acme/orders", object: `extension "vector": required, and the application does not declare it in Config.Extensions`},
 		{name: "a required extension beside a declared one", rule: "requires", cfg: Config{Dialect: postgres.Dialect{}, Extensions: []Extension{{Name: "pg_trgm"}}},
 			change: set(0, func(c *Contribution) { c.Requires = []string{"pg_trgm", "citext"} }), owner: "acme/widgets", object: `extension "citext": required`},
 		{name: "done by a migration the owner never had", rule: "done by", change: set(1, func(c *Contribution) {
-			c.Statements = append(c.Statements, Once("fill_orders", Portable(sqlText("UPDATE"))).DoneBy("0002_backfill", "0003_fill_orders"))
+			c.Statements = append(c.Statements, Once("fill_orders", Portable(sqlText("UPDATE"))).DoneBy("0002_backfill", "0003_fill_orders").Idempotent())
 		}), owner: "acme/orders", object: `statement "fill_orders": DoneBy names migration "0003_fill_orders", which the owner never had`},
 	}
 }

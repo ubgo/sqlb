@@ -147,6 +147,7 @@ var rules = []struct {
 	{"statements", checkStatements},
 	{"statement engines", checkStatementEngines},
 	{"done by", checkDoneBy},
+	{"idempotent", checkIdempotent},
 	{"requires", checkRequires},
 }
 
@@ -738,6 +739,40 @@ func checkDoneBy(v *validation) []refusal {
 					refuse(fmt.Sprintf("DoneBy names migration %q, which the owner never had: Contribution.Migrations lists none of that name and Config.Legacy names no old ledger of the owner's", m))
 				}
 				seen[m] = true
+			}
+		}
+	}
+	return out
+}
+
+// checkIdempotent refuses, for an owner that runs on MySQL, a Once statement
+// with a script MySQL runs alone, any but Write, that its author did not mark
+// Idempotent; and Idempotent on an OnChange statement or a step. MySQL
+// commits DDL implicitly, so such a script runs outside the change's
+// transaction and its ledger row is written after it (runner.go): a process
+// that dies between the two leaves the work done and no row, and the next
+// start runs the statement again, which a statement that cannot run twice
+// fails, or does its work twice. The rule reads which scripts apply to MySQL,
+// never their text, so it gives the same answer whatever engine the run is
+// on, and a library tested on Postgres or SQLite finds out there, as
+// checkStatementEngines does. A statement checkStatements refuses for its
+// shape is left to it.
+func checkIdempotent(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		onMySQL := len(o.c.Engines) == 0 || slices.Contains(o.c.Engines, EngineMySQL)
+		for _, st := range o.statements {
+			s := st.s
+			refuse := func(reason string) { out = append(out, refusal{owner: o.label, object: s.path(), reason: reason}) }
+			switch {
+			case s.kind == 0:
+				// Not made by a constructor: checkStatements refuses it.
+			case s.idempotent && s.kind != runOnce:
+				refuse("Idempotent is for a Once statement: an OnChange statement must be idempotent already, since it runs again whenever its text changes, and a step runs in one transaction with its ledger row on every engine")
+			case s.kind == runOnce && onMySQL && !s.idempotent:
+				if i := s.aloneOnMySQL(); i > 0 {
+					refuse(fmt.Sprintf("on MySQL, which commits DDL implicitly, its script %d runs outside the change's transaction with the ledger row written after it, so a process that dies between the two runs the statement again on the next start; make it safe to run twice (IF NOT EXISTS, OR REPLACE, a SkipIf guard, a WHERE that finds only the rows still to change) and mark it Idempotent(), or change rows with Write, which MySQL commits with its row", i))
+				}
 			}
 		}
 	}
