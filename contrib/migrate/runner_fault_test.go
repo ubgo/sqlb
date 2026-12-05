@@ -43,6 +43,8 @@ var stepNames = []struct{ match, name string }{
 	{"RESET lock_timeout", "reset-timeout"},
 	{"pg_locks", "read-blockers"},
 	{"INSERT INTO", "record"},
+	{"UPDATE \"ledger\"", "rerecord"},
+	{"UPDATE `ledger`", "rerecord"},
 }
 
 // steps is what f ran, named.
@@ -366,5 +368,69 @@ func TestChangeRunner_SQLiteBeginsImmediate(t *testing.T) {
 		{name: "a statement fails", edit: edit(failExec("ALTER", errBoom)), want: errBoom, pinned: "BEGIN IMMEDIATE | read-ledger | ROLLBACK"},
 		{name: "the row fails", edit: edit(failExec("INSERT INTO", errBoom)), want: errBoom,
 			pinned: "BEGIN IMMEDIATE | read-ledger | ALTER A | ROLLBACK"},
+	})
+}
+
+// TestChangeRunner_StatementsAndSteps covers what a statement or a Go step
+// adds to a change: an OnChange statement that runs again updates its one
+// row in the change's transaction, and fails rather than commit when that
+// row is not there; a step runs in the change's transaction, after its
+// script, and its error rolls the change back with no row; on MySQL a change
+// that only writes rows runs in one transaction with its row, where a DDL
+// change runs alone.
+func TestChangeRunner_StatementsAndSteps(t *testing.T) {
+	pg := sqlb.PostgresDialect{}
+	before := "BEGIN | try-xact-lock | read-ledger | set-timeout"
+	rerun := plannedChange{change: change{
+		owner: "acme/widgets", kind: RowStatement, path: `statement "totals_view"`, name: "totals_view", generation: 2,
+		detail: "run on change, its text changed since it ran", replaces: true,
+		script: ddl.Script{{SQL: "CREATE OR REPLACE VIEW V2", Transactional: true}},
+	}, at: fingerprint{seq: 3, count: 5}}
+	found := func(p, _ *faultDB, _ *plannedChange) {
+		p.exec["UPDATE"], p.exec["CREATE OR REPLACE VIEW"] = nil, nil
+		p.affected = map[string]int64{"UPDATE": 1}
+	}
+	runCases(t, newLedger(t, pg, EngineLock(pg, "ledger")), rerun, []runnerCase{
+		{name: "an OnChange run again updates its row", edit: found, applied: true,
+			pinned: before + " | CREATE OR REPLACE VIEW V2 | rerecord | COMMIT"},
+		{name: "its row is not there", edit: func(p, d *faultDB, c *plannedChange) { found(p, d, c); p.affected = nil }, want: errRowNotUpdated,
+			pinned: before + " | CREATE OR REPLACE VIEW V2 | rerecord | ROLLBACK", says: "statement/totals_view"},
+	})
+
+	seeded := 0
+	step := plannedChange{change: change{
+		owner: "acme/widgets", kind: RowStep, path: `step "seed"`, name: "seed", version: 2, generation: 2, rows: true,
+		detail: "Go step, version 2",
+		step: func(ctx context.Context, tx sqlb.DBTX) error {
+			seeded++
+			_, err := tx.ExecContext(ctx, "SEED widgets")
+			return err
+		},
+	}, at: fingerprint{seq: 3, count: 5}}
+	runCases(t, newLedger(t, pg, EngineLock(pg, "ledger")), step, []runnerCase{
+		{name: "a step runs in the change's transaction", edit: func(p, _ *faultDB, _ *plannedChange) { p.exec["SEED"] = nil }, applied: true,
+			pinned: before + " | SEED widgets | record | COMMIT"},
+		{name: "a failing step leaves no row", edit: failExec("SEED", errBoom), want: errBoom, pinned: before + " | ROLLBACK", says: `step "seed"`},
+	})
+	if seeded != 2 {
+		t.Errorf("the step ran %d times, want once per case", seeded)
+	}
+
+	my := sqlb.MySQLDialect{}
+	locked := func(more func(p, d *faultDB, c *plannedChange)) func(p, d *faultDB, c *plannedChange) {
+		return func(p, d *faultDB, c *plannedChange) {
+			p.query["GET_LOCK"] = fakeQuery{rows: 1}
+			p.exec["RELEASE_LOCK"], p.exec["UPDATE widgets"] = nil, nil
+			c.script, c.rows = ddl.Script{{SQL: "UPDATE widgets SET title = 'x' WHERE title IS NULL", Transactional: true}}, true
+			if more != nil {
+				more(p, d, c)
+			}
+		}
+	}
+	runCases(t, newLedger(t, my, EngineLock(my, "ledger")), widgetsChange(), []runnerCase{
+		{name: "on MySQL a change of rows runs with its row", edit: locked(nil), applied: true,
+			pinned: "get-lock | BEGIN | read-ledger | UPDATE widgets SET title = 'x' WHERE title IS NULL | record | COMMIT | release-lock"},
+		{name: "and its row failing rolls the rows back", edit: locked(failExec("INSERT INTO", errBoom)), want: errBoom,
+			pinned: "get-lock | BEGIN | read-ledger | UPDATE widgets SET title = 'x' WHERE title IS NULL | ROLLBACK | release-lock"},
 	})
 }

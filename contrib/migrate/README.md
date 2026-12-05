@@ -23,6 +23,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Checksums](#checksums)
 - [Generations](#generations)
 - [Contributions](#contributions)
+- [Statements and steps](#statements-and-steps)
 - [What auto mode changes and refuses](#what-auto-mode-changes-and-refuses)
 - [Why this is a separate module](#why-this-is-a-separate-module)
 
@@ -41,7 +42,8 @@ res, err := migrate.Auto(ctx, db, cfg, widgets.Contribution(), orders.Contributi
 2. It runs the owner's hand-written migrations that the ledger has not recorded, each as one change, then plans the owner again, so the definitions are compared with what the migrations made.
 3. It reads the owner's tables from the catalogue and diffs them with its definitions ([What auto mode changes and refuses](#what-auto-mode-changes-and-refuses)). On Postgres the ledger, the catalogue and the engine's answers for one plan are read in one `REPEATABLE READ` transaction that is rolled back, so the plan is the database at one moment ([Planning from one snapshot](#the-transaction-model)).
 4. It applies each change through the change runner ([The transaction model](#the-transaction-model)): one transaction per change with its ledger row, the ledger read again under the lock first. When another process recorded a row since the plan, nothing runs and the owner is planned again, finding less or nothing to do.
-5. It writes the owner's state row last, and only when the owner's definitions or generation moved, so a second run with nothing to do applies nothing and writes no row.
+5. It runs the owner's statements and Go steps the ledger does not record as run, after the definitions' changes, in the order written, each as one change ([Statements and steps](#statements-and-steps)).
+6. It writes the owner's state row last, and only when the owner's definitions or generation moved, so a second run with nothing to do applies nothing and writes no row.
 
 Two processes that start together take turns change by change, and the second finds the work done. `Auto` stops at the first owner it cannot bring to its definitions, with what it applied before in its `Result`:
 
@@ -72,15 +74,15 @@ The lock's name defaults to the table's (decision A11). Two runs on one ledger t
 
 - objects no definition declares;
 - retired objects;
-- hand-written migrations whose script changed after they ran;
+- hand-written migrations whose script changed after they ran, and `Once` statements whose text did;
 - what differs at an owner this release is older for;
 - the refusal the run stopped on, when it stopped on one.
 
 `Result.Older` is every owner this release is older than the database for, as an `OwnerBehind`. Each `Change` carries:
 
 - its `Owner`;
-- its `Kind` (the zero `ChangeKind` for a hand-written migration);
-- its `Object` path (`migration "<name>"` for a hand-written one);
+- its `Kind` (the zero `ChangeKind` for a hand-written migration, a statement or a step);
+- its `Object` path (`migration "<name>"`, `statement "<name>"` or `step "<name>"` for those);
 - its `Effect`, `Generation` and `Detail`;
 - whether it `Rewrites` the table;
 - its `Script`.
@@ -100,7 +102,7 @@ acme/widgets generation 2
 - `Inspect` returns an `OwnerStatus` per owner. Each one holds:
   - this release's generation and the one recorded;
   - whether the database is newer, with its breaking changes and the hand-written migrations this release does not list;
-  - the owner's ledger rows and the changed migrations;
+  - the owner's ledger rows, and the changed migrations and `Once` statements (`statement/<name>`);
   - `Adopting`, the rows `Config.Legacy` would adopt, which the status already counts as baseline rows;
   - the pending changes and the findings;
   - the `Refusal` `Auto` would stop with.
@@ -116,7 +118,6 @@ A typical deploy runs `Auto` in a release job and starts its servers with `Check
 **Not built yet.** Auto mode creates tables and adds columns, and on Postgres adds, rebuilds and replaces indexes ([what it changes and refuses](#what-auto-mode-changes-and-refuses)). It refuses every other difference and names it. It does not act on these yet:
 
 - extensions: `Contribution.Requires` is not read;
-- statements and steps;
 - drops of retired objects: a retired object is reported and left in place.
 
 The ledger's own API (`Ledger.Apply`, `Adopt`, `Script`, `Applied`) stays for an application that runs its migrations itself. Per ADR-0003 there is no migration directory, no file loader, no command line and no down migration.
@@ -531,13 +532,14 @@ schema "app" table "orders" index "orders_recent" orders [{direction "DESC" null
 - An unnamed index or foreign key is written as `index #1`, `#2` after sorting the unnamed ones by their own lines, so two of them never read as one. Two tables, columns, or named indexes or foreign keys of one name are refused.
 - A table's `Alias` is not encoded: it names the table in queries and is not part of what the database holds.
 - An owner's rename and retirement hints ([Contributions](#contributions)) are lines at the path of the object they are about: `renamed_from ["name"]` after the object's own fields, listing every old name sorted, and `retired true` alone at the path of an object no longer declared, sorted among the declared objects of its kind (a retired constraint, whose kind is gone with it, under `constraint` after the checks). An owner with no hints writes none, which is why adding them moved no existing checksum; `v1-hints.txt` pins them.
+- An owner's statements and steps ([Statements and steps](#statements-and-steps)) follow its tables, sorted by name, one line each saying what decides whether it runs: `statement "<name>" once true`, `statement "<name>" on_change "<checksum of its text>"`, `step "<name>" version "<n>"`. An owner with none writes none, so adding them moved no existing encoding.
 - A column's `Identity` and `Collation` are a line each, and its `Generated` is one line with a braced value, `generated {expr "(\"n\" * 2)" stored true}`, so a column's generation is added or removed as a whole. A check is `check "<name>" expr "<predicate>"`; an engine index, which `schema` describes by name alone, is `engine_index "<name>" declared true`, so it still leaves a line.
 
-The tests pin the format byte for byte against fixtures in `testdata/canonical`: `v1-frozen.txt` may never change, `v1-full.txt` only gains lines as `schema` gains fields, and `v1-minimal.txt` covers zero values, and `v1-hints.txt` a hint of every kind. A test reflects over `schema.Table`, `Column`, `Index`, `KeyOrder`, `ForeignKey`, `Generated`, `Check` and `EngineIndexRef` and fails on any field that is neither encoded nor listed as skipped with a reason.
+The tests pin the format byte for byte against fixtures in `testdata/canonical`: `v1-frozen.txt` may never change, `v1-full.txt` only gains lines as `schema` gains fields, and `v1-minimal.txt` covers zero values, `v1-hints.txt` a hint of every kind, and `v1-statements.txt` a statement of every kind. A test reflects over `schema.Table`, `Column`, `Index`, `KeyOrder`, `ForeignKey`, `Generated`, `Check` and `EngineIndexRef` and fails on any field that is neither encoded nor listed as skipped with a reason.
 
 ## Generations
 
-During a rolling deploy, a rollback, or when one pod of the previous release restarts, two releases share one database. If each simply brought the tables to its own definitions, the older release would undo what the newer one applied. So every owner states the generation of its definitions, `Contribution.Generation`, 1 or more, raised whenever its tables change, and every ledger row records the generation it was written under. Before an owner is planned, its generation is compared with the highest generation over **all** of the owner's rows:
+During a rolling deploy, a rollback, or when one pod of the previous release restarts, two releases share one database. If each simply brought the tables to its own definitions, the older release would undo what the newer one applied. So every owner states the generation of its definitions, `Contribution.Generation`, 1 or more, raised whenever its tables or statements change, and every ledger row records the generation it was written under. Before an owner is planned, its generation is compared with the highest generation over **all** of the owner's rows:
 
 - **higher**: a new release, planned and applied;
 - **the same**: planned and applied as usual, since drift and a configuration change need no new release;
@@ -558,7 +560,7 @@ a breaking change was recorded after this release's generation (NewerRefuseBreak
 
 Only what was recorded after the release's own generation counts: a breaking change made under generation 2 is one the release of generation 2 knows. A definition that goes back to an earlier shape (A to B to A) is a new generation and applies; the release of A's first generation is still older, and refuses when a breaking change was recorded after it, because the rule reads the record and not the shapes. Under `Auto` a hand-written migration the ledger records and the contribution does not list also makes the owner older: it refuses with `ErrUnknownMigration` unless `Config.Newer` is `NewerAllow`, which lists it in `OwnerBehind.Unknown`. `Ledger.Apply` keeps its own rule, `RefuseUnknown`.
 
-**The state row is written last.** When an owner reaches a new state, the run records it in a `state/<seq>` row: the owner's canonical encoding ([Checksums](#checksums)) in the `state` column, its `d1:` checksum, the generation, and a detail such as `state: 3 tables`. It is written like any change, under the lock at the next `seq`, but after the owner's last change, or alone when only the state changed, never before the first. A run that stops part-way therefore leaves the previous state recorded, and the next run still sees every difference against it, a changed expression default included. That is also why the highest generation is read over every row and not only the state rows: a run that applied a change and stopped before its state row has still recorded the newer generation, on the change's row.
+**The state row is written last.** When an owner reaches a new state, the run records it in a `state/<seq>` row: the owner's canonical encoding ([Checksums](#checksums)) in the `state` column, its `d1:` checksum, the generation, and a detail such as `state: 3 tables` (`state: 2 tables, 2 statements` for an owner with statements). It is written like any change, under the lock at the next `seq`, but after the owner's last change, or alone when only the state changed, never before the first. A run that stops part-way therefore leaves the previous state recorded, and the next run still sees every difference against it, a changed expression default included. That is also why the highest generation is read over every row and not only the state rows: a run that applied a change and stopped before its state row has still recorded the newer generation, on the change's row.
 
 `Contribution.StateChecksum(d)` is the checksum that row records, for the contribution's tables in dialect `d`: the same in any table order and on any sqlb release that renders the same definition, and different per engine, since the engine is in the encoding.
 
@@ -599,7 +601,8 @@ func Contribution() migrate.Contribution {
 		Tables:     []migrate.Table{widgetsTable},
 		Engines:    []migrate.Engine{migrate.EnginePostgres, migrate.EngineSQLite},
 		Requires:   []string{"pg_trgm"},
-		Migrations: []migrate.Migration{{Name: "0001_backfill_titles", Script: backfill}},
+		Migrations: []migrate.Migration{{Name: "0001_seed", Script: seed}},
+		Statements: []migrate.Statement{migrate.Once("backfill_titles", migrate.Write(backfillTitles))},
 		Renames: []migrate.Rename{
 			migrate.RenameColumn(Title, "name"),
 			migrate.RenameIndex(widgetsByTitle, "widgets_by_name"),
@@ -612,14 +615,15 @@ func Contribution() migrate.Contribution {
 - `Engines` lists the engines the tables are written for, from the closed set `EnginePostgres`, `EngineSQLite` and `EngineMySQL`; empty means every engine.
 - `Requires` names the extensions the tables need. The application will declare each extension once, with its schema and version, and the run check every required name against that, so a library never installs one itself; `Auto` does not read it yet.
 - `Migrations` are the owner's hand-written migrations, run by `Auto` before its definitions and recorded in the same ledger as `Ledger.Apply` records them ([Auto mode](#auto-mode)). A migration's `Owner` is empty, meaning the contribution's, or equal to it.
+- `Statements` are the owner's statements and Go steps, run after its definitions in the order written ([Statements and steps](#statements-and-steps)): the home of a backfill, which needs the tables to exist.
 - `Renames` say which declared object had another name, since a plan never guesses one: `RenameTable(to, from)`, `RenameColumn(to, from)`, `RenameIndex(to, from)` and `RenameConstraint(to, from)`. Each takes the declared object itself, the `sqlb.Table`, the `Col[T]` the queries use, the index builder the table carries (any `NamedIndex`: a value with `IndexName` and `ClauseTable`, as every engine's `CREATE INDEX` builder is) or the `ddl.TableConstraint`, so the new name cannot be misspelt; the old name is a string because nothing declares it any more.
 - `Retired` names objects the owner declared once and no longer declares: `RetireTable(t)`, `RetireColumn(t, name)`, `RetireIndex(t, name)` and `RetireConstraint(c)`. A retired object may be dropped only when the application allows drops; one that is simply missing from the definitions is never dropped.
 
-Renames and retirements are part of the owner's state ([Checksums](#checksums)), so adding one is a change of definitions and needs a new generation, which `migratetest.Generations` enforces.
+Renames, retirements and statements are part of the owner's state ([Checksums](#checksums)), so adding one is a change of definitions and needs a new generation, which `migratetest.Generations` enforces.
 
 **Validation.** Before a run uses a connection it checks every contribution against the run's `Config.Dialect` and reports every refusal at once, each naming the owner and the object (`migrate: refused acme/widgets: table "widgets" column "Note": the name "Note" must be lower case`). It refuses:
 
-- a dialect other than Postgres, SQLite and MySQL, and a table that is nil or does not describe itself;
+- a dialect other than Postgres, SQLite and MySQL, a table that is nil or does not describe itself, and a statement that does not render for the run's engine;
 - an empty owner, the owner `app` (reserved for the rows the run writes for the application's own extensions), and an owner two contributions share;
 - a generation below 1;
 - an engine outside the closed set, and a run on an engine a contribution's `Engines` leaves out;
@@ -631,9 +635,76 @@ Renames and retirements are part of the owner's state ([Checksums](#checksums)),
 - a retirement of an object still declared, or on a table the owner does not declare, and a foreign key of any owner to a retired table;
 - a rename whose new name the owner does not declare, whose old name it still declares, or that renames an object to its own name;
 - a migration whose `Owner` is another owner;
-- a table that builds an index `CONCURRENTLY` with `IF NOT EXISTS`, which would skip the invalid index a failed concurrent build leaves, on every later run. It reads the statements the table builds, so it holds for any `Table`.
+- a table that builds an index `CONCURRENTLY` with `IF NOT EXISTS`, which would skip the invalid index a failed concurrent build leaves, on every later run. It reads the statements the table builds, so it holds for any `Table`;
+- a statement not made by `Once`, `OnChange` or `Step`; one with no name, a name holding `/`, or a name another statement of the owner has, since its ledger row is named by it; a statement with no script or a script made from a nil builder or empty `Raw` text; a step with a version below 1 or no function;
+- a `Raw` script for an engine outside the closed set, and a `Once` or `OnChange` statement with no script for an engine the owner runs on: each engine `Engines` lists, or all three when it lists none, checked whatever engine the run is on, so "not on this engine" is said once, in `Engines`.
 
 `Auto`, `PlanDB`, `Check` and `Inspect` each validate before they use the connection, and also refuse a hand-written migration with no name or no script or a name used twice (`ErrBadMigration`). Its tests hold one refusal case or more per rule, each naming the owner and the object, and a detector walks the list of rules and fails on a rule with no case.
+
+## Statements and steps
+
+A release sometimes has to change data, not only tables: fill a column it just added from the rows already there, convert a value, keep a view or a function equal to its definition. A hand-written migration cannot hold that work, because it runs before the definitions: on a fresh database the column a backfill fills does not exist yet. `Contribution.Statements` is its home. Each statement runs after the owner's tables, in the order written, as one change with its ledger row, so a database a hundred releases old and a fresh one reach the same place the same way. On a fresh database the tables are created empty, so the backfill finds no row to fill and is recorded as done; on an old one it fills the rows that need it.
+
+```go
+var (
+	W    = sqlb.Table{Name: "widgets"}
+	SKU  = sqlb.Col[string](W, "sku")
+	Slug = sqlb.Col[string](W, "slug") // declared ddl.Column(Slug).Nullable() in this release
+)
+
+// Every widget an older release made gets its slug; on a fresh database
+// there is none, and nothing is written.
+var backfillSlugs = migrate.Once("backfill_widget_slugs",
+	migrate.Write(sqlb.NewUpdate(pg.Dialect{}).Table(W).Set(sqlb.SetExpr(Slug, SKU)).Where(sqlb.IsNull(Slug))))
+
+// A view kept equal to its definition, run again whenever its text changes.
+// SQLite has no CREATE OR REPLACE VIEW, so its scripts drop it first.
+var liveWidgets = migrate.OnChange("live_widgets",
+	migrate.Postgres(pg.CreateView(pg.View{Name: "live_widgets"}).OrReplace().As(pg.Select(SKU, Slug).From(W))),
+	migrate.SQLite(sqlite.DropView(sqlite.View{Name: "live_widgets"}).IfExists()),
+	migrate.SQLite(sqlite.CreateView(sqlite.View{Name: "live_widgets"}).As(sqlite.Select(SKU, Slug).From(W))),
+)
+
+// Work SQL does not say, in Go, in the change's transaction.
+var normalise = migrate.Step("normalise_skus", 1, func(ctx context.Context, tx sqlb.DBTX) error {
+	return normaliseSKUs(ctx, tx)
+})
+
+func Contribution() migrate.Contribution {
+	return migrate.Contribution{
+		Owner: "acme/widgets", Generation: 4, Tables: []migrate.Table{widgetsTable},
+		Engines:    []migrate.Engine{migrate.EnginePostgres, migrate.EngineSQLite},
+		Statements: []migrate.Statement{backfillSlugs, liveWidgets, normalise},
+	}
+}
+```
+
+**How each one runs.**
+
+| Kind | Runs | Its ledger row | When its text or version changes |
+|---|---|---|---|
+| `Once(name, scripts...)` | once per name, ever | `statement/<name>`, the checksum of the text it ran | reported as a finding ("changed after it ran; give it a new name to run it again"), never run again, never an error: a sqlb release that renders a builder differently must not stop every application |
+| `OnChange(name, scripts...)` | again whenever its rendered text differs from the recorded one; for idempotent definitions such as `CREATE OR REPLACE VIEW` | `statement/<name>`, updated in place on every run again: its checksum, seq, generation and `applied_at` move, and no second row is added | runs again |
+| `Step(name, version, fn)` | once per name and version; raise the version to run it again | `step/<name>/<version>`, the version as its checksum | a new version runs |
+
+A statement that the ledger records with its current text is skipped, so a second start runs nothing. A `StepFunc` gets the change's transaction, holding the migration lock: what it writes commits with its row or not at all. It may read and write rows, never change the schema, and it runs on every engine the owner runs on.
+
+**Scripts.** A statement is text rendered from a builder, never a string the caller formats, so what runs is what the ledger checksums, `Changes.SQL` prints and a reviewer reads. Each `EngineScript` says which engines it is for, and a run renders the scripts that apply to its engine, in order:
+
+- `Postgres(b)`, `SQLite(b)` and `MySQL(b)` take an engine builder (any `Builder`, a value with `Build() (ddl.Script, error)`: `pg.CreateView`, `pg.CreateFunction`) and run on that engine only. The builder's flags are kept, so a statement that cannot run in a transaction runs alone.
+- `Portable(b)` takes a core `ddl` builder the contribution made in the run's dialect, and runs on every engine.
+- `Write(w)` takes a core `INSERT`, `UPDATE` or `DELETE` ready to build (a `WriteStatement`: `sqlb.InsertReady`, `sqlb.FilteredUpdate`, `sqlb.FilteredDelete`) and runs on every engine. It is rendered in the run's dialect with every value written as a literal, as DDL is, so the statement is whole text with its values in it; a value the dialect cannot write as a literal, or a Postgres-only clause in a SQLite run, stops validation instead of being guessed.
+- `Raw(engine, sql)` is the escape hatch for what no builder renders yet, run as written inside the change's transaction. `RawSQL` is a named string type, not an alias, so a string assembled at run time needs an explicit `migrate.RawSQL(s)` at the call site, where a reviewer sees it; a constant converts by itself.
+
+The type is `EngineScript`, not `Script`, because in this package `Migration.Script` and `Change.Script` are a `ddl.Script`, statements already rendered, while an `EngineScript` is a builder rendered only for the engine a run is on.
+
+**Engines.** "Not on this engine" is said once, in `Contribution.Engines`. Validation refuses a `Once` or `OnChange` statement with no script for an engine the owner runs on (every engine when `Engines` is empty), checked for every listed engine whatever engine the run is on, so a library tested on Postgres finds out there that its SQLite script is missing. On MySQL, which commits DDL implicitly, a change runs alone with its row written after it; a step and a statement of `Write` scripts only write rows, which MySQL rolls back, so they run in one transaction with their row as on the other engines.
+
+**Generations.** Statements are part of the owner's state: a `Once` by its name, an `OnChange` by the checksum of its text, a step by its version, after the tables' lines (`statement "backfill_widget_slugs" once true`, `step "normalise_skus" version "1"`). Adding a statement, changing an `OnChange` statement's text or raising a step's version is therefore a change of the owner's definitions and needs a new `Generation`, which `migratetest.Generations` enforces; otherwise an older release of the same generation would run the old `OnChange` text again, and the two would undo each other on every start. A changed `Once` text moves nothing, since its text no longer decides anything. An owner with no statements writes none of these lines.
+
+**Planning.** `PlanDB` lists the statements still to run after the definitions' changes, and `Check` fails with `ErrPending` while one has not run. `Inspect` names each changed `Once` in `OwnerStatus.Changed` as `statement/<name>`, beside the changed migrations. An owner this release is older for runs none of its statements.
+
+**Tests.** The unit tests render each wrapper on each engine, write a `Write` with its values as literals and refuse one with a value that has none, plan every kind against ledger rows recorded as they are now, with an older text or version, and under another kind's row, pin the encoding of every kind byte for byte (`testdata/canonical/v1-statements.txt`), hold each validation rule to its refusal cases, and drive the runner with the fault driver: an `OnChange` row updated in the change's transaction and a missing row refused, a step in the transaction and its failure rolled back with no row, a MySQL change of rows in one transaction with its row. On Postgres 17 and 18, `enginetest` runs the release after a module's switch from numbered migrations: widgets the older release wrote get their new slug column filled by a `Write` backfill and their names changed by a Go step, after the column is added, with `PlanDB` and `Check` listing both first; a second start writes nothing and a widget written since is left alone. The same release on an empty database creates the tables, records the backfill and the step as run with nothing filled, and leaves a later widget alone. An `OnChange` view changed twice over three starts keeps one row whose checksum, seq and generation move each time, the view showing each version's rows, and a fourth start does nothing. A changed `Once` is a finding: not run again, its row and the data it wrote as they were, nothing pending, named in `Inspect`. Inserting a second row for an `OnChange` run again, running a changed `Once` again, running statements before the tables, skipping the engine check, counting a row run again as a new one, leaving the `OnChange` checksum or the statements out of the state, running a MySQL change of rows alone, committing an update that found no row, binding a `Write`'s values, ignoring a statement that does not render, ignoring a step's error and keeping statements in written order in the state were each broken with the package still compiling, and each failed its test.
 
 ## What auto mode changes and refuses
 

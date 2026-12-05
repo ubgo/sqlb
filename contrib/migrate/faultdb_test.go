@@ -25,8 +25,11 @@ type faultDB struct {
 	connectErr, beginErr, commitErr error
 	exec                            map[string]error // substring → error; nil value is success
 	query                           map[string]fakeQuery
-	mu                              sync.Mutex
-	log                             []string
+	// affected is the row count an Exec matched by substring reports;
+	// zero for one it does not name.
+	affected map[string]int64
+	mu       sync.Mutex
+	log      []string
 	// open counts transactions begun and not yet committed or rolled back.
 	openTxs int
 }
@@ -109,7 +112,7 @@ func (c *faultConn) ExecContext(_ context.Context, q string, _ []driver.NamedVal
 				return nil, err
 			}
 			c.db.record(q)
-			return driver.RowsAffected(0), nil
+			return driver.RowsAffected(c.db.affected[match]), nil
 		}
 	}
 	return nil, fmt.Errorf("%w: %s", errUnexpected, q)

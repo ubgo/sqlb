@@ -14,6 +14,7 @@ A module whose tables were made by numbered migrations, each run once through `m
 - [A ledger table of the module's own](#a-ledger-table-of-the-modules-own)
 - [What adoption does to the ledger](#what-adoption-does-to-the-ledger)
 - [Rolling deploys, half-adopted ledgers and changed checksums](#rolling-deploys-half-adopted-ledgers-and-changed-checksums)
+- [The release after the switch: a column and its backfill](#the-release-after-the-switch-a-column-and-its-backfill)
 - [What the switch does not do yet](#what-the-switch-does-not-do-yet)
 
 ## Before
@@ -230,6 +231,33 @@ Everything happens under the ledger's lock, in one transaction, after the ledger
 - **Two releases during a rolling deploy.** The release that still runs `Ledger.Apply` (on the bridge, step 3) counts a baseline row as applied, so it keeps starting whether or not the new release has adopted yet. Two processes of the new release starting together take the ledger's lock in turn: the first adopts, the second judges again under the lock, finds every row there and adopts nothing.
 - **A half-adopted ledger.** Rows a legacy ledger gains after an adoption (an old release that recorded one more row in its own table) are counted as baseline by every status call and adopted by the next start, alone; rows already adopted are skipped. `Auto` adopts once per owner per run, so a row that appears while it runs is the next start's.
 - **A changed checksum.** A row of a legacy table whose checksum differs from the row the central ledger holds under the same name means the history disagrees with itself. It refuses the owner in every call, with `migrate.ErrChecksumMismatch` naming both checksums: `Inspect` sets that owner's `Refusal` and goes on to the next owner, `PlanDB` and `Check` return it, and `Auto` stops at that owner, every owner before it applied, nothing of that owner adopted or changed. A `Translate` error is the same.
+## The release after the switch: a column and its backfill
+
+The first release after the switch often adds a column that existing rows must fill: a slug from the sku, a status from a timestamp. Before the switch that was a numbered migration: `ALTER TABLE` then `UPDATE`. After it, the column is a line in the declaration, and the `UPDATE` cannot be a hand-written migration, because `Contribution.Migrations` run before the definitions: on a fresh database the table, let alone the column, does not exist yet when the migration runs. The backfill is a statement instead, which runs after the owner's tables:
+
+```go
+var (
+	W    = sqlb.Table{Name: "widgets"}
+	SKU  = sqlb.Col[string](W, "sku")
+	Slug = sqlb.Col[string](W, "slug") // added to the declaration: ddl.Column(Slug).Nullable()
+)
+
+func Contribution() migrate.Contribution {
+	return migrate.Contribution{
+		Owner: "acme/shop", Generation: 2, Tables: []migrate.Table{widgets, orders},
+		Statements: []migrate.Statement{
+			migrate.Once("backfill_widget_slugs",
+				migrate.Write(sqlb.NewUpdate(pg.Dialect{}).Table(W).Set(sqlb.SetExpr(Slug, SKU)).Where(sqlb.IsNull(Slug)))),
+		},
+	}
+}
+```
+
+On the database the five migrations built, the next start adds the column, then runs the `UPDATE`, which fills every widget the older release wrote, and records `statement/backfill_widget_slugs` with the checksum of the text it ran. On a fresh database the start creates the tables, already with the column, then runs the same `UPDATE`, which finds no row and is recorded as done. Every later start finds the row and runs nothing, so a widget written since keeps the slug its writer gave it. The `Generation` is raised because the definitions and the statements changed; `migratetest.Generations` fails the test that forgets it.
+
+The `WHERE` is what makes the statement do work only where rows need it, the same on both databases, so it needs no condition such as "run after this column was added". Work SQL does not say is a `migrate.Step(name, version, fn)`, a Go function run in the change's transaction, once per version. A statement whose text must stay equal to the code, a view or a function, is `migrate.OnChange`, which runs again when its text changes. The [contrib/migrate README](../contrib/migrate/README.md#statements-and-steps) has all three.
+
+`TestStatements_ABackfillAfterTheSwitch` and `TestStatements_AFreshDatabase` in `contrib/migrate/enginetest` are this section on Postgres 17 and 18: the backfill and a Go step after the column on the migrated database, nothing filled on the empty one, and a second start writing nothing on both.
 
 ## What the switch does not do yet
 

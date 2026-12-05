@@ -162,6 +162,19 @@ func TestGenerations_AChangedStateNeedsARaisedGeneration(t *testing.T) {
 	}
 }
 
+// TestGenerations_AStatementNeedsARaisedGeneration pins that statements are
+// part of the state the record holds: a Once added under the recorded
+// generation fails like a changed table.
+func TestGenerations_AStatementNeedsARaisedGeneration(t *testing.T) {
+	file := recordFile(t)
+	widgets := widgetsOwner(pg.Dialect{}, 1, false)
+	widgets.Statements = []migrate.Statement{migrate.Once("seed_widgets", migrate.Raw(migrate.EnginePostgres, "INSERT INTO widgets (id) VALUES (1)"))}
+	wrote, err := generations(file, pg.Dialect{}, true, []migrate.Contribution{widgets, ordersOwner()})
+	if wrote || err == nil || !strings.Contains(err.Error(), "acme/widgets: its state on postgres changed under generation 1") {
+		t.Fatalf("a statement added under generation 1: wrote %v, %v", wrote, err)
+	}
+}
+
 // TestGenerations_AGenerationNeverGoesDown fails a lowered generation with or
 // without the variable, whether or not the state changed.
 func TestGenerations_AGenerationNeverGoesDown(t *testing.T) {

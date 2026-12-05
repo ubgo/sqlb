@@ -38,7 +38,7 @@ var errBadState = errors.New("migrate: the recorded state is not a version 1 can
 // field without knowing the field.
 var pathWords = map[string]bool{
 	"schema": true, "table": true, "column": true, "index": true, "foreign_key": true,
-	"check": true, "constraint": true, "engine_index": true,
+	"check": true, "constraint": true, "engine_index": true, "statement": true, "step": true,
 }
 
 // parseState reads the paths a state row's encoding declares. Every path a

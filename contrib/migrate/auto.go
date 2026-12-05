@@ -26,15 +26,19 @@ import (
 //     ledger's (an older release reports what differs and changes nothing),
 //     then list the hand-written migrations still to run, then read the
 //     owner's tables from the catalogue, ask the engine what text cannot
-//     judge, and diff. On Postgres all of it is read in one REPEATABLE READ
-//     transaction, rolled back, so the plan is the database at one moment
-//     even while another process changes it (session.snapshot).
+//     judge, and diff; then list the owner's statements and steps the
+//     ledger does not record as run with their current text. On Postgres
+//     all of it is read in one REPEATABLE READ transaction, rolled back, so
+//     the plan is the database at one moment even while another process
+//     changes it (session.snapshot).
 //  4. Apply the plan's changes one at a time through the change runner. The
 //     runner reads the ledger again under the lock before each change and
 //     runs nothing when another process recorded a row since the plan was
 //     made; the owner is then planned again, and finds less or nothing to
 //     do. After hand-written migrations ran the owner is planned again too,
-//     so the definitions are compared with what the migrations made.
+//     so the definitions are compared with what the migrations made. The
+//     statements and steps run after the definitions' changes, in the order
+//     written, each a change of its own.
 //  5. Write the owner's state row last, when its definitions or its
 //     generation moved, so a run that stops part-way leaves the previous
 //     state recorded and the next run still sees every difference.
@@ -423,7 +427,7 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 				if out == replan {
 					continue planning
 				}
-				at = at.after()
+				at = at.after(c)
 				if c.kind != RowState {
 					applied := c.export()
 					res.Applied = append(res.Applied, applied)
@@ -556,11 +560,13 @@ type ownerPlan struct {
 	// migrations are the hand-written migrations the ledger does not record,
 	// in the contribution's order.
 	migrations []change
-	// changes are the diff's changes, then the owner's state row when its
-	// definitions or its generation moved since the last one.
+	// changes are the diff's changes, then the owner's statements and steps
+	// that must run, in the order written, then the owner's state row when
+	// its definitions or its generation moved since the last one.
 	changes []change
 	// changed names every hand-written migration recorded with another
-	// checksum than its script has now.
+	// checksum than its script has now, and, by its row's name
+	// statement/<name>, every Once statement whose text changed after it ran.
 	changed []string
 	// findings are the plan's findings, every one a report when the owner is
 	// older.
@@ -668,6 +674,12 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 		p.findings = append(p.findings, p.leftAsNewer(changes, findings)...)
 		return p, nil
 	}
+	// The owner's statements and steps run after its tables, in the order
+	// written, so a backfill finds the columns it fills.
+	stmts, changed, stmtFindings := statementChanges(o, p.rows)
+	changes = append(changes, stmts...)
+	p.changed = append(p.changed, changed...)
+	findings = append(findings, stmtFindings...)
 	findings = append(findings, s.withoutDirect(owner, changes)...)
 	p.findings = append(p.findings, findings...)
 	var refused []Finding
@@ -784,7 +796,7 @@ func (o owned) migrations() []Migration {
 func migrationChange(o owned, m Migration) change {
 	return change{
 		owner: o.c.Owner, kind: RowMigration, path: migrationPath(m.Name),
-		generation: int64(o.c.Generation), script: m.Script, migration: m.Name,
+		generation: int64(o.c.Generation), script: m.Script, name: m.Name,
 	}
 }
 
@@ -804,9 +816,14 @@ func fingerprintOf(rows []AppliedMigration) fingerprint {
 	return f
 }
 
-// after is where the ledger stands once one more change is recorded on top
-// of f: the runner writes it at the next seq.
-func (f fingerprint) after() fingerprint {
+// after is where the ledger stands once c is recorded on top of f: the
+// runner writes its row at the next seq, a new row or, for an OnChange
+// statement that ran before, its one row moved to that seq, which leaves the
+// count as it was.
+func (f fingerprint) after(c change) fingerprint {
+	if c.replaces {
+		return fingerprint{seq: f.seq + 1, count: f.count}
+	}
 	return fingerprint{seq: f.seq + 1, count: f.count + 1}
 }
 

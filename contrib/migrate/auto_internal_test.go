@@ -160,8 +160,8 @@ func TestFingerprintOf_IsWhatTheRunnerReads(t *testing.T) {
 	if got := fingerprintOf(rows); got != (fingerprint{seq: 5, count: 3}) {
 		t.Errorf("fingerprint %+v, want seq 5 and 3 rows", got)
 	}
-	if got := fingerprintOf(rows[:1]); got != (fingerprint{seq: 0, count: 1}) || got.after() != (fingerprint{seq: 1, count: 2}) {
-		t.Errorf("fingerprint %+v, after %+v", got, got.after())
+	if got := fingerprintOf(rows[:1]); got != (fingerprint{seq: 0, count: 1}) || got.after(change{}) != (fingerprint{seq: 1, count: 2}) {
+		t.Errorf("fingerprint %+v, after %+v", got, got.after(change{}))
 	}
 	if ms := (owned{c: Contribution{Owner: "acme/widgets", Migrations: []Migration{{Name: "0001"}}}}).migrations(); len(ms) != 1 || ms[0].Owner != "acme/widgets" || ms[0].Name != "0001" {
 		t.Errorf("an owner's migrations are not recorded under it: %+v", ms)

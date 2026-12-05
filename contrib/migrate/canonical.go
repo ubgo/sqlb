@@ -69,6 +69,19 @@ import (
 // writes none of these lines, which is why adding hints moved no existing
 // encoding.
 //
+// An owner's statements and steps follow its tables, sorted by name, one line
+// each, saying what decides whether each runs: a Once statement runs once
+// whatever its text, so only its name is written; an OnChange statement runs
+// again when its text changes, so its text's checksum is; a step runs again
+// when its version is raised, so its version is:
+//
+//	statement "backfill_paid" once true
+//	statement "orders_total_fn" on_change "9f2c..."
+//	step "index_labels" version "2"
+//
+// An owner with no statements writes none of these lines, which is why
+// adding them moved no existing encoding.
+//
 // An index or foreign key may be unnamed, because an unnamed constraint is
 // legal SQL and Describe reports one with an empty name. Unnamed objects of
 // one kind are sorted by their own lines and written as `index #1`, `index
@@ -349,6 +362,41 @@ func (e *encoder) flag(path, field string, v bool) {
 		e.line(path, field, "true")
 	}
 }
+
+// statementsEncoding is the lines of ss in d's engine, sorted by name, as the
+// format comment shows; empty for none. A statement not made by a
+// constructor, two of one name and one that does not render are errors:
+// validation refuses each, and this is the encoder's own refusal for a
+// caller that asks for a checksum without validating first.
+func statementsEncoding(d render.Dialect, ss []Statement) (string, error) {
+	sorted := slices.Clone(ss)
+	slices.SortStableFunc(sorted, func(a, b Statement) int { return strings.Compare(a.name, b.name) })
+	var e encoder
+	for i, s := range sorted {
+		if i > 0 && s.name == sorted[i-1].name {
+			return "", fmt.Errorf("%w: statement %s", errAmbiguousDefinition, quote(s.name))
+		}
+		switch s.kind {
+		case runOnce:
+			e.line(s.path(), "once", "true")
+		case runOnChange:
+			script, _, err := s.render(d)
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", s.path(), err)
+			}
+			e.line(s.path(), "on_change", quote(Checksum(script)))
+		case runStep:
+			e.line(s.path(), "version", quote(strconv.Itoa(s.version)))
+		default:
+			return "", errNotAStatement
+		}
+	}
+	return e.b.String(), nil
+}
+
+// errNotAStatement reports a Statement not made by Once, OnChange or Step,
+// which names nothing the encoding could write.
+var errNotAStatement = errors.New("migrate: a Statement not made by Once, OnChange or Step names nothing to run")
 
 // quote writes a name or string value, escaping every non-ASCII rune so the
 // result does not depend on the Go release's Unicode tables.

@@ -196,14 +196,17 @@ func (r AppliedMigration) breaking() bool {
 // still sees every difference against it (decision A5).
 
 // StateChecksum is the checksum of the owner's state in dialect d: the
-// canonical encoding of every table's Describe and of the owner's Renames and
-// Retired hints, in the engine d names, as the owner's state row records it.
-// It changes exactly when what the tables define or the hints say changes,
-// and not with their order or with how a sqlb release renders them, which is
-// what makes it the record migratetest.Generations keeps beside each
-// generation. A nil table, a table whose Describe fails, two tables of one
-// name, a hint naming no object the owner declares and a dialect that names
-// no engine are errors.
+// canonical encoding of every table's Describe, of the owner's Renames and
+// Retired hints, and of what decides whether its statements run (each Once
+// by its name, each OnChange by its name and the checksum of its text in d,
+// each Step by its name and version), in the engine d names, as the owner's
+// state row records it. It changes exactly when what the tables define, the
+// hints say or the statements would run changes, and not with their order or
+// with how a sqlb release renders a table, which is what makes it the record
+// migratetest.Generations keeps beside each generation. A nil table, a table
+// whose Describe fails, two tables or statements of one name, a hint naming
+// no object the owner declares, a statement that does not render and a
+// dialect that names no engine are errors.
 func (c Contribution) StateChecksum(d render.Dialect) (string, error) {
 	state, err := ownerState(d, c)
 	if err != nil {
@@ -212,7 +215,8 @@ func (c Contribution) StateChecksum(d render.Dialect) (string, error) {
 	return checksumD1(state), nil
 }
 
-// ownerState is the canonical encoding of c's tables and hints in dialect d.
+// ownerState is the canonical encoding of c's tables, hints and statements in
+// dialect d.
 func ownerState(d render.Dialect, c Contribution) (string, error) {
 	tables := make([]schema.Table, 0, len(c.Tables))
 	for i, t := range c.Tables {
@@ -233,7 +237,11 @@ func ownerState(d render.Dialect, c Contribution) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w (owner %s)", err, c.Owner)
 	}
-	return state, nil
+	stmts, err := statementsEncoding(d, c.Statements)
+	if err != nil {
+		return "", fmt.Errorf("migrate: %s: %w", c.Owner, err)
+	}
+	return state + stmts, nil
 }
 
 // stateChange is the change that records c's state in dialect d under its
@@ -246,8 +254,12 @@ func stateChange(d render.Dialect, c Contribution) (change, error) {
 	if err != nil {
 		return change{}, err
 	}
+	detail := fmt.Sprintf("%d tables", len(c.Tables))
+	if len(c.Statements) > 0 {
+		detail += fmt.Sprintf(", %d statements", len(c.Statements))
+	}
 	return change{
 		owner: c.Owner, kind: RowState, path: "state", generation: int64(c.Generation),
-		detail: fmt.Sprintf("%d tables", len(c.Tables)), state: state,
+		detail: detail, state: state,
 	}, nil
 }

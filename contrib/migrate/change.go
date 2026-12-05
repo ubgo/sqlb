@@ -24,7 +24,8 @@ type change struct {
 	// ledger row.
 	owner string
 	// kind is the kind of row the change records: RowChange for a change the
-	// planner made, RowMigration for a hand-written migration, RowState for
+	// planner made, RowMigration for a hand-written migration, RowStatement
+	// for a Once or OnChange statement, RowStep for a Go step, RowState for
 	// an owner's state written after its last change. Every change sets it.
 	kind RowKind
 	// changeKind is what a RowChange does to the database, the planner's
@@ -59,10 +60,27 @@ type change struct {
 	// definitions, written to the row's state column and checksummed for
 	// its checksum; empty for every other kind.
 	state string
-	// migration is a RowMigration change's name, the hand-written
-	// migration's, which names its row as Ledger.Apply names it; empty for
-	// every other kind.
-	migration string
+	// name is the author's name a row of the kinds named by their author is
+	// named by: a RowMigration change's hand-written migration, whose row is
+	// named as Ledger.Apply names it, and a RowStatement or RowStep change's
+	// statement, whose row is statement/<name> or step/<name>/<version>.
+	// Empty for every other kind.
+	name string
+	// version is a RowStep change's version, which names its row and is its
+	// checksum; zero for every other kind.
+	version int
+	// step is a RowStep change's Go function, run after the script, where
+	// the script runs; nil for every other kind.
+	step StepFunc
+	// replaces is true for an OnChange statement that ran before and runs
+	// again: its row exists, and is updated rather than inserted, since the
+	// row is named by the statement and the primary key holds one per name.
+	replaces bool
+	// rows is true when the change only writes rows, a Go step or a
+	// statement of Write scripts. MySQL runs every other change alone,
+	// because it commits DDL implicitly, but such a change it rolls back, so
+	// there it runs in one transaction with its row as on the other engines.
+	rows bool
 }
 
 // rowDetail is the change in one line for the ledger's detail column, which

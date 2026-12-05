@@ -65,6 +65,17 @@ type Contribution struct {
 	// any other, because a contribution recording rows for an owner it is
 	// not would interleave two owners' migrations with neither knowing.
 	Migrations []Migration
+	// Statements are the owner's statements and Go steps, made by Once,
+	// OnChange and Step, run after its tables in the order written, each a
+	// change with its ledger row: the home of a backfill that needs the
+	// tables to exist, which a hand-written migration, run before the
+	// definitions, is not. Validation renders each for the run's engine and
+	// refuses a statement with no script for an engine the owner runs on
+	// (every engine when Engines is empty), so "not on this engine" is said
+	// once, in Engines. They are part of the owner's state: adding one,
+	// changing an OnChange statement's text or a step's version needs a new
+	// Generation. Install does not run them.
+	Statements []Statement
 	// Renames say which declared objects had another name. A plan never
 	// guesses a rename: without the hint a column missing from the
 	// definitions and a new one present are a drop and an add. Validation
