@@ -61,6 +61,10 @@ FLOORS = {
     "scan": (3, "contrib/driver-sqlite/enginetest", "task_scan_test.go"),
     "expr": (3, "contrib/driver-sqlite/enginetest", "task_expr_test.go"),
     "schema": (3, "contrib/driver-sqlite/enginetest", "task_schema_test.go"),
+    # The catalog layer's task, written with the package on 2026-12-05: a
+    # library reads its live table back and compares it with the table's own
+    # description, the check a boot does, and finds a drift made by hand.
+    "catalog": (1, "contrib/driver-sqlite/enginetest", "task_catalog_test.go"),
     # Postgres can execute a task too, for anyone with a server: the DDL gap
     # work of 2026-09-24 wrote its effects as tasks that read each one back
     # out of the catalogue rather than asserting a rendering, so this floor

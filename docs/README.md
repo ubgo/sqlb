@@ -31,6 +31,7 @@ The documents above are by topic. These are by package, one for each layer, with
 | [scan](./scan/README.md) | results as values | the strategy without that hazard, and why `Map2` is the only combinator |
 | [schema](./schema/README.md) | what tables exist | declaring tables so two packages can be migrated together |
 | [ddl](./ddl/README.md) | CREATE, ALTER and DROP TABLE | creating a library's tables from the columns its queries already use |
+| [catalog](./catalog/README.md) | what a live database has | reading the tables you own back from the database, and comparing a default or an index predicate the engine reprinted |
 | [ddl: not built](./ddl/not-built.md) | everything the DDL does not build | the raw SQL for every missing statement on each engine, the known limits, and future work |
 
 And one page per engine construct package, which are by far the largest:
