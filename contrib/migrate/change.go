@@ -26,10 +26,12 @@ type change struct {
 	// kind is the kind of row the change records: RowChange for a change the
 	// planner made, RowMigration for a hand-written migration, RowStatement
 	// for a Once or OnChange statement, RowStep for a Go step, RowState for
-	// an owner's state written after its last change. Every change sets it.
+	// an owner's state written after its last change, RowExtension for an
+	// extension the application declares. Every change sets it.
 	kind RowKind
-	// changeKind is what a RowChange does to the database, the planner's
-	// kind; zero for a row the planner did not plan, a state row.
+	// changeKind is what a RowChange or RowExtension change does to the
+	// database, the planner's kind; zero for a row the planner did not plan,
+	// a state row.
 	changeKind ChangeKind
 	// path names the object the change is about, in the canonical
 	// encoding's form (table "widgets" column "note"). It names the change in
@@ -62,19 +64,23 @@ type change struct {
 	state string
 	// name is the author's name a row of the kinds named by their author is
 	// named by: a RowMigration change's hand-written migration, whose row is
-	// named as Ledger.Apply names it, and a RowStatement or RowStep change's
-	// statement, whose row is statement/<name> or step/<name>/<version>.
+	// named as Ledger.Apply names it, a RowStatement or RowStep change's
+	// statement, whose row is statement/<name> or step/<name>/<version>, and
+	// a RowExtension change's extension, whose row is extension/<name>.
 	// Empty for every other kind.
 	name string
 	// version is a RowStep change's version, which names its row and is its
 	// checksum; zero for every other kind.
 	version int
-	// step is a RowStep change's Go function, run after the script, where
-	// the script runs; nil for every other kind.
+	// step runs after the script, where the script runs: a RowStep change's
+	// Go function, or a created extension's check that its version is not
+	// below the declared one, which fails the change; nil for every other
+	// kind.
 	step StepFunc
 	// replaces is true for an OnChange statement that ran before and runs
-	// again: its row exists, and is updated rather than inserted, since the
-	// row is named by the statement and the primary key holds one per name.
+	// again, and for an extension created before and dropped since: its row
+	// exists, and is updated rather than inserted, since the row is named by
+	// the statement or the extension and the primary key holds one per name.
 	replaces bool
 	// doneBy is the hand-written migration that already did a Once
 	// statement's work, which the ledger records: the change runs nothing

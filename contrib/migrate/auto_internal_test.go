@@ -10,6 +10,7 @@ import (
 
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/pg"
+	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
 // What Auto, PlanDB, Check and Inspect decide before they read a database,
@@ -17,7 +18,7 @@ import (
 // in enginetest.
 
 // TestChanges_TextAndSQL pins the printed plan: each owner once with its
-// generation, each change's object and detail, its statements indented
+// generation (the application's extensions under "app", with none), each change's object and detail, its statements indented
 // beneath it, and a hand-written migration by its name alone; SQL is every
 // statement in order. No change prints "nothing to apply".
 func TestChanges_TextAndSQL(t *testing.T) {
@@ -49,6 +50,11 @@ acme/orders generation 3
 	if got := (Changes{}).Text(); got != "nothing to apply\n" {
 		t.Errorf("no changes print %q", got)
 	}
+	app := Changes{{Owner: appOwner, Kind: ChangeCreateExtension, Object: `extension "citext"`, Detail: "create extension",
+		Script: ddl.Script{{SQL: `CREATE EXTENSION IF NOT EXISTS "citext"`}}}}
+	if got, want := app.Text(), "app\n  extension \"citext\": create extension\n    CREATE EXTENSION IF NOT EXISTS \"citext\"\n"; got != want {
+		t.Errorf("the application's change prints\n%s\nwant\n%s", got, want)
+	}
 }
 
 // TestRefusedPlan_NamesEveryRefusalAndItsSentinels pins the error a refused
@@ -75,7 +81,9 @@ func TestRefusedPlan_NamesEveryRefusalAndItsSentinels(t *testing.T) {
 // invalid contribution, a hand-written migration with no name or no script
 // or a name used twice, owners whose foreign keys reference each other, and
 // an entry of Config.Legacy AdoptLedger would refuse or that names an owner
-// no contribution has (a misspelt owner would adopt nothing it is judged by).
+// no contribution has (a misspelt owner would adopt nothing it is judged by),
+// and a Config.Extensions entry a run cannot use, or any on an engine with
+// no extensions.
 // The database here would fail any statement, so a refusal that reached it
 // would show as another error.
 func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
@@ -104,6 +112,8 @@ func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
 		{"a migration with no script", db, cfg, []Contribution{noScript}, ErrBadMigration},
 		{"a legacy ledger with no owner", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Table: "old_migrations"}}}, []Contribution{widgets()}, errBadLegacyLedger},
 		{"a legacy ledger of an owner no contribution has", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Owner: "acme/widget"}}}, []Contribution{widgets()}, errBadLegacyLedger},
+		{"an extension declared twice", db, Config{Dialect: pg.Dialect{}, Extensions: []Extension{{Name: "citext"}, {Name: "citext"}}}, []Contribution{widgets()}, errBadExtension},
+		{"an extension declared on sqlite", db, Config{Dialect: sqliteddl.Dialect{}, Extensions: []Extension{{Name: "citext"}}}, nil, ErrNotInPhase1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if _, err := Auto(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {

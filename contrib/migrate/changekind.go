@@ -102,11 +102,12 @@ const (
 	// never removed.
 	ChangeComment
 	// ChangeCreateExtension creates an extension the application declares
-	// and the database lacks.
+	// (Config.Extensions) and the database lacks, before any owner's
+	// changes, recorded under the ledger owner "app". An extension the
+	// database has in another schema or below the declared version is
+	// refused rather than changed: moving or updating one may need a
+	// superuser and changes objects other code uses.
 	ChangeCreateExtension
-	// ChangeUpdateExtension updates an extension installed below the version
-	// the application declares.
-	ChangeUpdateExtension
 )
 
 // changeKindNames is each kind's name as a plan, a refusal and a ledger row's
@@ -136,7 +137,6 @@ var changeKindNames = map[ChangeKind]string{
 	ChangeDropConstraint:     "drop constraint",
 	ChangeComment:            "comment",
 	ChangeCreateExtension:    "create extension",
-	ChangeUpdateExtension:    "update extension",
 }
 
 // String is the kind's name, "add column"; a value outside the set is
@@ -196,7 +196,6 @@ var changeClasses = map[ChangeKind]changeClass{
 	ChangeDropConstraint:     classDrop,
 	ChangeComment:            classSafe,
 	ChangeCreateExtension:    classSafe,
-	ChangeUpdateExtension:    classSafe,
 }
 
 // support is what one engine does with one kind of change.
@@ -207,7 +206,8 @@ const (
 	supportRuns support = iota + 1
 	// supportSkipped: the engine has no such object, a comment on SQLite or
 	// an extension outside Postgres, so a difference of this kind is never
-	// planned and never reported.
+	// planned and never reported (a run there refuses Config.Extensions
+	// before it plans).
 	supportSkipped
 	// supportNotInPhase1: the engine makes this change only by rebuilding
 	// or restating the table, which phase 1 does not do, so it is refused
@@ -268,8 +268,7 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeDropIndex:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeDropConstraint:     {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeComment:            {supportRuns, supportSkipped, supportNotInPhase1},
-	ChangeCreateExtension:    {supportNotBuilt, supportSkipped, supportSkipped},
-	ChangeUpdateExtension:    {supportNotBuilt, supportSkipped, supportSkipped},
+	ChangeCreateExtension:    {supportRuns, supportSkipped, supportSkipped},
 }
 
 // ErrNotInPhase1 is a difference a run found on SQLite or MySQL that the

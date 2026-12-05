@@ -15,7 +15,8 @@ import (
 // definitions, or one hand-written migration, statement or Go step it runs:
 // what Auto applied and PlanDB would apply, in the order they run.
 type Change struct {
-	// Owner is the contribution the change belongs to.
+	// Owner is the contribution the change belongs to, or "app" for an
+	// extension the application declares (Config.Extensions).
 	Owner string
 	// Kind is what the change does to the database; zero for a hand-written
 	// migration, a statement or a step, whose Object is migration "<name>",
@@ -28,7 +29,8 @@ type Change struct {
 	// for a hand-written migration, a statement or a step, whose effect the
 	// run cannot know.
 	Effect Effect
-	// Generation is the owner's generation the change is applied under.
+	// Generation is the owner's generation the change is applied under; zero
+	// for the application's own changes.
 	Generation int
 	// Detail says what the change does in one line, starting with its kind:
 	// "add column, nullable", "run once", "Go step, version 2"; empty for a
@@ -70,8 +72,9 @@ func (cs Changes) SQL() []string {
 }
 
 // Text is the changes as a person reads them: each owner with its
-// generation, then each change's object and detail with its statements
-// indented beneath it, or "nothing to apply" for none.
+// generation (the application's own changes under "app", which has none),
+// then each change's object and detail with its statements indented beneath
+// it, or "nothing to apply" for none.
 //
 //	acme/widgets generation 2
 //	  table "widgets" column "color": add column, nullable
@@ -82,7 +85,13 @@ func (cs Changes) Text() string {
 	}
 	var b strings.Builder
 	for i, c := range cs {
-		if i == 0 || c.Owner != cs[i-1].Owner {
+		switch {
+		case i > 0 && c.Owner == cs[i-1].Owner:
+		case c.Owner == appOwner:
+			// The application's own changes, its extensions, belong to no
+			// contribution and so to no generation.
+			b.WriteString(appOwner + "\n")
+		default:
 			fmt.Fprintf(&b, "%s generation %d\n", c.Owner, c.Generation)
 		}
 		b.WriteString("  ")
@@ -128,9 +137,11 @@ type Result struct {
 // OwnerStatus is how one owner stands, as Inspect reads it without changing
 // anything: the generations, the ledger's rows, what Auto would apply, and
 // whether Auto would start. It is what a version gate decides on, one owner
-// at a time, from one read of the ledger.
+// at a time, from one read of the ledger. The application's own rows, its
+// extensions, are the status of the owner "app", which has no generation.
 type OwnerStatus struct {
-	// Owner is the contribution's owner.
+	// Owner is the contribution's owner, or "app" for the extensions
+	// Config.Extensions declares.
 	Owner string
 	// Generation is this release's generation of the owner.
 	Generation int

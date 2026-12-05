@@ -72,8 +72,6 @@ var kindsToCome = map[ChangeKind]string{
 	ChangeRenameColumn:     "PR 18",
 	ChangeRenameIndex:      "PR 18",
 	ChangeRenameConstraint: "PR 18",
-	ChangeCreateExtension:  "PR 20",
-	ChangeUpdateExtension:  "PR 20",
 }
 
 // engineCaseDir holds the engine cases, a module of its own beside this one.

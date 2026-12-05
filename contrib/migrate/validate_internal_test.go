@@ -104,6 +104,12 @@ func TestValidateContributions_AcceptsAValidSet(t *testing.T) {
 	if _, err := validateContributions(pgRun, nil); err != nil {
 		t.Fatalf("no contributions were refused: %v", err)
 	}
+	required := validSet()
+	required[1].Requires = []string{"pg_trgm", "citext"}
+	declared := Config{Dialect: postgres.Dialect{}, Extensions: []Extension{{Name: "citext"}, {Name: "pg_trgm", Schema: "extensions", AtLeast: "1.6"}}}
+	if _, err := validateContributions(declared, required); err != nil {
+		t.Fatalf("extensions the application declares were refused: %v", err)
+	}
 }
 
 // refusalCase is one definition validation must refuse: the rule that refuses
@@ -245,6 +251,10 @@ func refusalCases() []refusalCase {
 		{name: "done by one migration twice", rule: "done by", cfg: legacyRun, change: set(0, func(c *Contribution) {
 			c.Statements = append(c.Statements, Once("fill_tags", Portable(sqlText("UPDATE"))).DoneBy("0012_fill_tags").DoneBy("0012_fill_tags"))
 		}), owner: "acme/widgets", object: `statement "fill_tags": DoneBy names migration "0012_fill_tags" twice`},
+		{name: "a required extension nobody declares", rule: "requires", change: set(1, func(c *Contribution) { c.Requires = []string{"vector"} }),
+			owner: "acme/orders", object: `extension "vector": required, and the application does not declare it in Config.Extensions`},
+		{name: "a required extension beside a declared one", rule: "requires", cfg: Config{Dialect: postgres.Dialect{}, Extensions: []Extension{{Name: "pg_trgm"}}},
+			change: set(0, func(c *Contribution) { c.Requires = []string{"pg_trgm", "citext"} }), owner: "acme/widgets", object: `extension "citext": required`},
 		{name: "done by a migration the owner never had", rule: "done by", change: set(1, func(c *Contribution) {
 			c.Statements = append(c.Statements, Once("fill_orders", Portable(sqlText("UPDATE"))).DoneBy("0002_backfill", "0003_fill_orders"))
 		}), owner: "acme/orders", object: `statement "fill_orders": DoneBy names migration "0003_fill_orders", which the owner never had`},

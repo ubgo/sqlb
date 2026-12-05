@@ -319,7 +319,9 @@ func (r runner) setLockTimeout(ctx context.Context, q execQuerier, local bool) e
 // reads it as the migration it ran. A statement's row is statement/<name>,
 // checksummed over the text it ran, or, for one a migration already did
 // (DoneBy), over the text it did not run, and a step's step/<name>/<version>, its
-// checksum the version.
+// checksum the version. An extension's row is extension/<name>, its checksum
+// the version the database has once the change ran, read in the change's
+// transaction, under the owner "app" and with no generation.
 func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) error {
 	d := r.ledger.dialect
 	name, sum, detail := changeRowName(seq), Checksum(c.script), c.rowDetail()
@@ -335,6 +337,12 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 		}
 	case RowStep:
 		name, sum = stepRowName(c.name, c.version), strconv.Itoa(c.version)
+	case RowExtension:
+		v, err := extensionVersion(ctx, q, c.name)
+		if err != nil {
+			return err
+		}
+		name, sum = extensionRowName(c.name), v
 	}
 	if c.replaces {
 		return r.rerecord(ctx, q, c, name, sum, detail, seq)
@@ -349,18 +357,19 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 	_, err := q.ExecContext(ctx,
 		"INSERT INTO "+r.ledger.table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
 		c.owner, name, sum, r.ledger.now().UTC().Format(appliedAtLayout),
-		seq, string(c.kind), c.generation, nullable(string(c.effect)), nullable(detail), nullable(r.appliedBy), nullable(c.state))
+		seq, string(c.kind), nullGeneration(c.kind, c.generation), nullable(string(c.effect)), nullable(detail), nullable(r.appliedBy), nullable(c.state))
 	if err != nil {
 		return fmt.Errorf("recording %s in the ledger: %w", name, err)
 	}
 	return nil
 }
 
-// rerecord moves the row name of an OnChange statement that ran again to
-// seq, with the checksum of the text it ran now and when and by what and
-// under which generation it ran. The row is updated, never a second one
-// inserted: the row is named by the statement, and the primary key holds one
-// per name, so an insert would refuse every run after the first change and
+// rerecord moves the row name of an OnChange statement that ran again, or of
+// an extension created again after someone dropped it, to seq, with the
+// checksum of what it ran now and when and by what and under which
+// generation it ran. The row is updated, never a second one inserted: the row
+// is named by the statement or the extension, and the primary key holds one
+// per name, so an insert would refuse every run after the second time and
 // stop the start. The plan saw the row under the lock's fingerprint, so an
 // update that finds no row is a ledger changed beneath the run, and fails.
 func (r runner) rerecord(ctx context.Context, q execQuerier, c change, name, sum, detail string, seq int64) error {
@@ -373,7 +382,7 @@ func (r runner) rerecord(ctx context.Context, q execQuerier, c change, name, sum
 	res, err := q.ExecContext(ctx,
 		"UPDATE "+r.ledger.table.Qualified(d)+" SET "+strings.Join(set, ", ")+
 			" WHERE "+d.QuoteIdent(colOwner)+" = "+d.Placeholder(n+1)+" AND "+d.QuoteIdent(colName)+" = "+d.Placeholder(n+2),
-		sum, r.ledger.now().UTC().Format(appliedAtLayout), seq, c.generation, nullable(detail), nullable(r.appliedBy),
+		sum, r.ledger.now().UTC().Format(appliedAtLayout), seq, nullGeneration(c.kind, c.generation), nullable(detail), nullable(r.appliedBy),
 		c.owner, name)
 	if err != nil {
 		return fmt.Errorf("recording %s in the ledger: %w", name, err)
