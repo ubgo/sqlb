@@ -231,14 +231,21 @@ const appliedAtLayout = time.RFC3339Nano
 // It takes no lock: a row commits with its migration, so a concurrent Apply
 // shows each migration as either applied or not, never half.
 func (l Ledger) Applied(ctx context.Context, conn *sql.Conn) ([]AppliedMigration, error) {
+	return l.applied(ctx, conn)
+}
+
+// applied is Applied on q, a connection or a transaction: Auto reads the
+// ledger inside the transaction its plan reads the catalogue in, so both are
+// one moment of the database.
+func (l Ledger) applied(ctx context.Context, q execQuerier) ([]AppliedMigration, error) {
 	if l.dialect == nil {
 		return nil, fmt.Errorf("%w: a zero Ledger; use NewLedger", ErrNoLedgerDialect)
 	}
-	ok, err := l.exists(ctx, conn)
+	ok, err := l.exists(ctx, q)
 	if err != nil || !ok {
 		return []AppliedMigration{}, err
 	}
-	return l.rows(ctx, conn)
+	return l.rows(ctx, q)
 }
 
 // AppliedDB pins one connection from db and runs Applied on it.

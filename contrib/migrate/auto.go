@@ -26,7 +26,9 @@ import (
 //     ledger's (an older release reports what differs and changes nothing),
 //     then list the hand-written migrations still to run, then read the
 //     owner's tables from the catalogue, ask the engine what text cannot
-//     judge, and diff.
+//     judge, and diff. On Postgres all of it is read in one REPEATABLE READ
+//     transaction, rolled back, so the plan is the database at one moment
+//     even while another process changes it (session.snapshot).
 //  4. Apply the plan's changes one at a time through the change runner. The
 //     runner reads the ledger again under the lock before each change and
 //     runs nothing when another process recorded a row since the plan was
@@ -38,7 +40,7 @@ import (
 //     state recorded and the next run still sees every difference.
 //
 // PlanDB, Check and Inspect make the same plan and run nothing: no lock, no
-// ledger upgrade, no row.
+// ledger upgrade, no row. They plan every owner from one snapshot.
 
 // Config is how a run reaches the database and what it may do there. Its
 // zero value is the default apart from Dialect, which a run needs: the
@@ -227,12 +229,18 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 	}
 	defer s.close()
 	out := make([]OwnerStatus, 0, len(s.owners))
-	for _, o := range s.owners {
-		p, err := s.plan(ctx, o)
-		if err != nil {
-			return nil, err
+	err = s.snapshot(ctx, func(q execQuerier) error {
+		for _, o := range s.owners {
+			p, err := s.plan(ctx, q, o)
+			if err != nil {
+				return err
+			}
+			out = append(out, p.status())
 		}
-		out = append(out, p.status())
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -323,7 +331,11 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 	for _, o := range s.owners {
 	planning:
 		for {
-			p, err := s.plan(ctx, o)
+			var p ownerPlan
+			err := s.snapshot(ctx, func(q execQuerier) (err error) {
+				p, err = s.plan(ctx, q, o)
+				return err
+			})
 			if err != nil {
 				return err
 			}
@@ -378,22 +390,64 @@ func (s *session) dryRun(ctx context.Context, res *Result) error {
 	return err
 }
 
-// plans plans each owner in order, read-only, and stops at the first owner a
-// run would stop at, returning the plans made so far, that owner's included,
-// with the error the run would stop with.
+// plans plans each owner in order, read-only and from one snapshot, and
+// stops at the first owner a run would stop at, returning the plans made so
+// far, that owner's included, with the error the run would stop with.
 func (s *session) plans(ctx context.Context) ([]ownerPlan, error) {
 	var out []ownerPlan
-	for _, o := range s.owners {
-		p, err := s.plan(ctx, o)
-		if err != nil {
-			return out, err
+	err := s.snapshot(ctx, func(q execQuerier) error {
+		for _, o := range s.owners {
+			p, err := s.plan(ctx, q, o)
+			if err != nil {
+				return err
+			}
+			out = append(out, p)
+			if p.stop != nil {
+				return p.stop
+			}
 		}
-		out = append(out, p)
-		if p.stop != nil {
-			return out, p.stop
-		}
+		return nil
+	})
+	return out, err
+}
+
+// snapshot runs fn with what a plan reads from: on Postgres a REPEATABLE
+// READ transaction on the run's connection, always rolled back; on SQLite
+// and MySQL the connection itself.
+//
+// A plan is many statements: the ledger, the owner's last state, the
+// catalogue's columns, then its indexes, keys and checks, then the engine's
+// answers. Each read on its own sees the database as it is when that
+// statement starts, so a change another process commits between two of them
+// is half seen: columns read before a CREATE TABLE committed and indexes
+// after it give a table with a key and no columns, which the diff refuses.
+// One REPEATABLE READ transaction is one snapshot for every read, so the plan
+// is the database at one moment and the ledger fingerprint it records is
+// that moment's; when the ledger has moved by the time a change runs, the
+// runner reads it again under the lock and the owner is planned again from a
+// new snapshot. Behind a transaction pooler a transaction is also what keeps
+// every statement on one server connection. Rolling back makes the read
+// leave nothing, the probes canonicalise makes included, so a dry run and a
+// read-only gate read this way too.
+//
+// SQLite and MySQL read as before: their default locks are plain Lockers,
+// held for the whole run, so Auto plans there with no other run changing the
+// catalogue, and MySQL commits each DDL statement on its own, which no read
+// transaction could make atomic.
+func (s *session) snapshot(ctx context.Context, fn func(q execQuerier) error) (err error) {
+	if render.DialectName(s.cfg.Dialect) != render.DialectPostgres {
+		return fn(s.conn)
 	}
-	return out, nil
+	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return fmt.Errorf("migrate: a snapshot to plan from: %w", err)
+	}
+	defer func() {
+		if rerr := tx.Rollback(); rerr != nil && err == nil {
+			err = fmt.Errorf("migrate: a snapshot to plan from: %w", rerr)
+		}
+	}()
+	return fn(tx)
 }
 
 // keep records what an owner's final plan found in res, and reports it: its
@@ -444,10 +498,11 @@ type ownerPlan struct {
 	findings []Finding
 }
 
-// plan plans owner o from the ledger and the catalogue as they are now.
-func (s *session) plan(ctx context.Context, o owned) (ownerPlan, error) {
+// plan plans owner o from the ledger and the catalogue as q sees them, the
+// snapshot session.snapshot opened.
+func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, error) {
 	owner, d := o.c.Owner, s.cfg.Dialect
-	rows, err := s.ledger.Applied(ctx, s.conn)
+	rows, err := s.ledger.applied(ctx, q)
 	if err != nil {
 		return ownerPlan{}, err
 	}
@@ -499,7 +554,7 @@ func (s *session) plan(ctx context.Context, o owned) (ownerPlan, error) {
 		}
 	}
 
-	text, gen, hasState, err := s.ledger.lastState(ctx, s.conn, owner)
+	text, gen, hasState, err := s.ledger.lastState(ctx, q, owner)
 	if err != nil {
 		return ownerPlan{}, err
 	}
@@ -511,11 +566,11 @@ func (s *session) plan(ctx context.Context, o owned) (ownerPlan, error) {
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("%w (owner %s)", err, owner)
 	}
-	live, err := catalog.Read(ctx, s.conn, d, liveNames(o, h))
+	live, err := catalog.Read(ctx, q, d, liveNames(o, h))
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("migrate: %s: reading the catalogue: %w", owner, err)
 	}
-	canon, err := canonicalise(ctx, s.conn, d, o, live)
+	canon, err := canonicalise(ctx, q, d, o, live)
 	if err != nil {
 		return ownerPlan{}, err
 	}

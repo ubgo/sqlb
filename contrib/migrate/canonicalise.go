@@ -2,7 +2,6 @@ package migrate
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 
 	"github.com/ubgo/sqlb/catalog"
@@ -16,10 +15,11 @@ import (
 // whether adding a column with a default rewrites the table depends on the
 // default's volatility, which only the server knows. Decision A8 puts these
 // questions in a step of their own between reading the catalogue and the
-// diff: canonicalise asks the engine, in one transaction on the run's pinned
-// connection that it always rolls back, and hands the diff the answers, so the
-// diff itself stays pure. One transaction is what works behind a transaction
-// pooler, and a rollback is what lets a dry run ask too.
+// diff: canonicalise asks the engine, inside the transaction the plan reads
+// the catalogue in, under a savepoint it always rolls back to, and hands the
+// diff the answers, so the diff itself stays pure. One transaction is what
+// works behind a transaction pooler, and a rollback is what lets a dry run
+// ask too.
 
 // canonical is what the engine answered for one owner's tables. Its zero
 // value is no answer at all, which the diff reads as "not compared" for a
@@ -66,17 +66,21 @@ func (c canonical) predicate(t schema.Table, declared, live string) (catalog.Pre
 	return catalog.PredicateNotCompared, "the engine was not asked"
 }
 
-// The names the rewrite probe uses. They exist only inside the transaction
-// canonicalise rolls back.
+// The names canonicalise uses. They exist only inside the savepoint
+// canonicalise rolls back to.
 const (
-	probeTable     = "sqlb_migrate_probe"
-	probeColumn    = "sqlb_probe"
-	probeSavepoint = "sqlb_migrate_probe"
+	canonicaliseSavepoint = "sqlb_migrate_canonicalise"
+	probeTable            = "sqlb_migrate_probe"
+	probeColumn           = "sqlb_probe"
+	probeSavepoint        = "sqlb_migrate_probe"
 )
 
 // canonicalise asks the engine d names what the diff cannot judge from text,
-// for o's tables against live, on conn. On Postgres it opens one transaction
-// and always rolls it back: every pair of a declared and a live predicate on
+// for o's tables against live, on q. On Postgres q is the transaction the
+// plan read live in (session.snapshot), and everything canonicalise does
+// there is under a savepoint it always rolls back to and releases, so a
+// probe that failed leaves the transaction usable for the next owner's plan
+// and nothing it made outlives it: every pair of a declared and a live predicate on
 // a table, partial-index predicates with each other and checks with each
 // other, is compared by catalog.PredicatesOn, and every declared column the
 // table lacks and would be added with a default is added to a temporary
@@ -86,25 +90,25 @@ const (
 // clock_timestamp() and gen_random_uuid() rewrite, now(), CURRENT_TIMESTAMP
 // and literals do not). A probe that fails leaves that column not measured,
 // which the diff flags as a rewrite. On SQLite and MySQL predicates are
-// compared by their text and nothing else is asked. An error is a
-// transaction that could not be begun or rolled back.
-func canonicalise(ctx context.Context, conn *sql.Conn, d render.Dialect, o owned, live catalog.Snapshot) (_ canonical, err error) {
+// compared by their text and nothing else is asked. An error is a savepoint
+// that could not be set or rolled back to.
+func canonicalise(ctx context.Context, q execQuerier, d render.Dialect, o owned, live catalog.Snapshot) (_ canonical, err error) {
 	out := canonical{predicates: map[predicatePair]predicateVerdict{}, rewrites: map[columnKey]rewrite{}}
 	if render.DialectName(d) != render.DialectPostgres {
-		comparePredicates(out, catalog.PredicatesOn(ctx, conn, d), o, live)
+		comparePredicates(out, catalog.PredicatesOn(ctx, q, d), o, live)
 		return out, nil
 	}
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
+	if _, err := q.ExecContext(ctx, "SAVEPOINT "+canonicaliseSavepoint); err != nil {
 		return canonical{}, fmt.Errorf("migrate: %s: asking the engine: %w", o.c.Owner, err)
 	}
 	defer func() {
-		if rerr := tx.Rollback(); rerr != nil && err == nil {
-			err = fmt.Errorf("migrate: %s: asking the engine: %w", o.c.Owner, rerr)
+		undo := execAll(ctx, q, "ROLLBACK TO SAVEPOINT "+canonicaliseSavepoint, "RELEASE SAVEPOINT "+canonicaliseSavepoint)
+		if undo != nil && err == nil {
+			err = fmt.Errorf("migrate: %s: asking the engine: %w", o.c.Owner, undo)
 		}
 	}()
-	comparePredicates(out, catalog.PredicatesOn(ctx, tx, d), o, live)
-	probeRewrites(ctx, tx, d, out, columnsToAdd(o, live))
+	comparePredicates(out, catalog.PredicatesOn(ctx, q, d), o, live)
+	probeRewrites(ctx, q, d, out, columnsToAdd(o, live))
 	return out, nil
 }
 
@@ -183,8 +187,9 @@ func columnsToAdd(o owned, live catalog.Snapshot) []columnToAdd {
 
 // probeRewrites measures, on tx, whether adding each column rewrites its
 // table, recording the answer in out; see canonicalise. The probe table is
-// temporary and lives only in tx, which the caller rolls back.
-func probeRewrites(ctx context.Context, tx *sql.Tx, d render.Dialect, out canonical, cols []columnToAdd) {
+// temporary and lives only in canonicalise's savepoint, which it rolls back
+// to.
+func probeRewrites(ctx context.Context, tx execQuerier, d render.Dialect, out canonical, cols []columnToAdd) {
 	if len(cols) == 0 {
 		return
 	}
@@ -205,7 +210,7 @@ func probeRewrites(ctx context.Context, tx *sql.Tx, d render.Dialect, out canoni
 // probeOne adds c to the probe table in a savepoint and reads whether
 // Postgres stored its default once, rolling back to the savepoint whatever
 // happened so the next probe starts from the one-row table.
-func probeOne(ctx context.Context, tx *sql.Tx, d render.Dialect, table string, c schema.Column) rewrite {
+func probeOne(ctx context.Context, tx execQuerier, d render.Dialect, table string, c schema.Column) rewrite {
 	typ := c.Raw
 	if typ == "" {
 		s, ok := schema.EngineType(render.DialectPostgres, c.Type)
@@ -220,7 +225,7 @@ func probeOne(ctx context.Context, tx *sql.Tx, d render.Dialect, table string, c
 	var missing bool
 	err := execAll(ctx, tx, "ALTER TABLE "+table+" ADD COLUMN "+d.QuoteIdent(probeColumn)+" "+typ+" DEFAULT "+c.Default)
 	if err == nil {
-		err = tx.QueryRowContext(ctx, "SELECT atthasmissing FROM pg_attribute WHERE attrelid = '"+table+"'::regclass AND attname = '"+probeColumn+"'").Scan(&missing)
+		missing, err = returnsRow(ctx, tx, "SELECT 1 FROM pg_attribute WHERE attrelid = '"+table+"'::regclass AND attname = '"+probeColumn+"' AND atthasmissing")
 	}
 	if _, rerr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+probeSavepoint); rerr != nil && err == nil {
 		err = rerr
@@ -235,7 +240,7 @@ func probeOne(ctx context.Context, tx *sql.Tx, d render.Dialect, table string, c
 }
 
 // execAll runs each statement on tx in order, stopping at the first error.
-func execAll(ctx context.Context, tx *sql.Tx, statements ...string) error {
+func execAll(ctx context.Context, tx execQuerier, statements ...string) error {
 	for _, s := range statements {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
 			return err
