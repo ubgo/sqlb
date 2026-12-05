@@ -115,7 +115,7 @@ func describe(t *testing.T, tbl Table) schema.Table {
 func liveOf(t *testing.T, f fixture, tbl Table) catalog.Table {
 	t.Helper()
 	desc := describe(t, tbl)
-	lt := catalog.Table{Schema: f.defaultSchema, Name: desc.Name, PrimaryKey: desc.PrimaryKey, EstimatedRows: -1}
+	lt := catalog.Table{Schema: f.defaultSchema, Name: desc.Name, PrimaryKey: desc.PrimaryKey, Comment: desc.Comment, EstimatedRows: -1}
 	for _, c := range desc.Columns {
 		lc := catalog.Column{Name: c.Name, Nullable: declaredNullable(f.engine, desc, c), Identity: c.Identity, Generated: c.Generated, Comment: c.Comment}
 		spelling := c.Raw
@@ -474,6 +474,74 @@ var diffCases = []diffCase{
 		lo.NotValid = []string{"orders_widget_fk"}
 		return c, snapshot(f, liveOf(t, f, c.Tables[0]), lo), noCanon, recordedState{}
 	}},
+	{name: "comments declared on an empty database: created with the table", build: func(_ *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		return widgetsOwner(commented(f, nil, "things for sale", "shown on the label")), snapshot(f), noCanon, recordedState{}
+	}},
+	{name: "a column declared with a comment: added with it", engines: []string{render.DialectPostgres, render.DialectMySQL}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		color := []ddl.ColumnSpec{ddl.Column(wColor)}
+		w := mysql.CreateTable(widgetsT).Columns(append([]ddl.ColumnSpec{ddl.Column(wID), ddl.Column(wName).As(ddl.RawType[string]("VARCHAR(100)"))}, color...)).
+			Clause(mysql.PrimaryKey(wID), mysql.ColumnComment(wColor, "as painted")).Index(mysql.CreateIndex(mysql.Index{Name: byName}, widgetsT).OnColumns(wName))
+		c := widgetsOwner(w)
+		if f.engine == render.DialectPostgres {
+			c = widgetsOwner(f.widgets(color, pg.ColumnComment(wColor, "as painted")))
+		}
+		return c, snapshot(f, liveOf(t, f, f.widgets(nil))), noCanon, recordedOf(t, f.d, widgetsOwner(f.widgets(nil)))
+	}},
+	{name: "a recorded table whose comments changed: set", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(commented(f, nil, "things for sale", "shown on the label"))
+		return c, snapshot(f, liveOf(t, f, commented(f, nil, "old", "it's old"))), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "adopting a table without the comments it declares: set, not refused", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(commented(f, nil, "things for sale", "shown on the label"))
+		return c, snapshot(f, liveOf(t, f, f.widgets(nil))), noCanon, recordedState{}
+	}},
+	{name: "comments the database has and no definition declares: reported, left in place", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Comment, lt.Columns[1].Comment = "written by hand", "also by hand"
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+}
+
+// commented is the fixture's widgets with a table comment and a comment on
+// its name column, each left out when empty, and the extra columns, declared
+// the engine's way: Postgres's COMMENT ON clauses, MySQL's inline ones. SQLite
+// has no comment to declare, so its table is the plain one described as if
+// another source had given it the comments, which the diff must never judge.
+func commented(f fixture, extra []ddl.ColumnSpec, table, name string) Table {
+	switch f.engine {
+	case render.DialectPostgres:
+		var cl []ddl.TableClause[pg.Dialect]
+		if table != "" {
+			cl = append(cl, pg.TableComment(widgetsT, table))
+		}
+		if name != "" {
+			cl = append(cl, pg.ColumnComment(wName, name))
+		}
+		return f.widgets(extra, cl...)
+	case render.DialectMySQL:
+		cl := []ddl.TableClause[mysql.Dialect]{mysql.PrimaryKey(wID)}
+		if table != "" {
+			cl = append(cl, mysql.TableComment(table))
+		}
+		if name != "" {
+			cl = append(cl, mysql.ColumnComment(wName, name))
+		}
+		cols := append([]ddl.ColumnSpec{ddl.Column(wID), ddl.Column(wName).As(ddl.RawType[string]("VARCHAR(100)"))}, extra...)
+		return mysql.CreateTable(widgetsT).Columns(cols).Clause(cl...).
+			Index(mysql.CreateIndex(mysql.Index{Name: byName}, widgetsT).OnColumns(wName))
+	}
+	w := f.widgets(extra)
+	desc, err := w.Describe()
+	if err != nil {
+		panic(err)
+	}
+	script, err := w.Build()
+	if err != nil {
+		panic(err)
+	}
+	desc.Comment, desc.Columns[1].Comment = table, name
+	return definedTable{t: desc, d: f.d, script: script}
 }
 
 // indexedWidgets is widgets on Postgres with a colour and a sku, the given

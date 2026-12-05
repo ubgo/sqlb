@@ -196,11 +196,12 @@ func (c *CreateTableReady[D]) TableClauses() []TableClause[D] { return slices.Cl
 // a new value from every method rather than changing itself.
 func (c *CreateTableReady[D]) CarriedIndexes() []CarriedIndex[D] { return slices.Clone(c.core.indexes) }
 
-// Build renders the statement, followed by one CREATE INDEX per index it
-// carries, in the order Index was given them: the CREATE TABLE is always the
-// first statement of the Script, which a builder composing it into a larger
-// script, SQLite's table rebuild, relies on. Every value in it is a literal,
-// so the Script carries no arguments.
+// Build renders the statement, then each clause at PositionAfter as a
+// statement of its own, then one CREATE INDEX per index it carries, each in
+// the order given: the CREATE TABLE is always the first statement of the
+// Script, which a builder composing it into a larger script, SQLite's table
+// rebuild, relies on. Every value in it is a literal, so the Script carries
+// no arguments.
 func (c *CreateTableReady[D]) Build() (Script, error) {
 	if c.core.table.Name == "" {
 		return nil, ErrZeroValue
@@ -221,7 +222,32 @@ func (c *CreateTableReady[D]) Build() (Script, error) {
 	if err := a.Err(); err != nil {
 		return nil, err
 	}
-	return append(Script{{SQL: b.String(), Transactional: true}}, indexes...), nil
+	after := c.core.writeAfter(a)
+	if err := a.Err(); err != nil {
+		return nil, err
+	}
+	script := Script{{SQL: b.String(), Transactional: true}}
+	for _, sql := range after {
+		script = append(script, Statement{SQL: sql, Transactional: true})
+	}
+	return append(script, indexes...), nil
+}
+
+// writeAfter renders each clause at PositionAfter, in the order given, as the
+// text of a statement of its own. write has already checked them, and it
+// renders them bare, as every clause of the statement is: the statement
+// declares no alias, so a column one names cannot go through one either.
+func (c createCore[D]) writeAfter(a *render.Args) []string {
+	var out []string
+	for _, cl := range c.clauses {
+		if cl.Position() != PositionAfter {
+			continue
+		}
+		var b strings.Builder
+		writeBare(&b, a, cl)
+		out = append(out, b.String())
+	}
+	return out
 }
 
 func (c createCore[D]) write(b *strings.Builder, a *render.Args) {
@@ -261,8 +287,9 @@ func (c createCore[D]) write(b *strings.Builder, a *render.Args) {
 	}
 	// Every position but the column one, which columnExtras checked: a
 	// PARTITION BY key names columns from the option position, and a clause
-	// is checked wherever it renders.
-	for _, pos := range []Position{PositionModifier, PositionElement, PositionOption} {
+	// is checked wherever it renders, a statement of its own after the table
+	// included.
+	for _, pos := range []Position{PositionModifier, PositionElement, PositionOption, PositionAfter} {
 		for _, cl := range byPos[pos] {
 			if !c.checkNamed(a, cl, seen) {
 				return

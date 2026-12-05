@@ -56,7 +56,7 @@ func (p *planner) addColumn(t ownedTable, c schema.Column, cp string) {
 	if !ok {
 		return
 	}
-	script, table, err := add(t.def, c.Name, p.cfg.Dialect)
+	script, table, err := add(t.def, c, p.cfg.Dialect)
 	switch {
 	case errors.Is(err, errNotAlterable):
 		p.refuse(cp, fmt.Sprintf("the table can be created but not altered: adding a column needs the engine's own CREATE TABLE builder (%s), whose column definitions and clauses an ADD COLUMN takes, and this table is a %T", builderName(p.engine), t.def), nil)
@@ -117,11 +117,12 @@ func (p *planner) rewrites(t schema.Table, c schema.Column) (bool, string) {
 // engine's CREATE TABLE builder.
 var errNotAlterable = errors.New("migrate: not the engine's CREATE TABLE builder")
 
-// columnAdder renders ADD COLUMN for the column named name of a table, with
-// the column clauses its CREATE TABLE holds for it, and names the table as
-// the change locks it, quoted and qualified in dialect d. It returns
-// errNotAlterable for a table that is not its engine's builder.
-type columnAdder func(def Table, name string, d render.Dialect) (ddl.Script, string, error)
+// columnAdder renders ADD COLUMN for the declared column c of a table, with
+// the column clauses its CREATE TABLE holds for it, and anything else the
+// engine needs to write for the column as declared (Postgres's COMMENT ON),
+// and names the table as the change locks it, quoted and qualified in dialect
+// d. It returns errNotAlterable for a table that is not its engine's builder.
+type columnAdder func(def Table, c schema.Column, d render.Dialect) (ddl.Script, string, error)
 
 // columnAdders is the adder of every engine the ledger runs on.
 var columnAdders = map[string]columnAdder{

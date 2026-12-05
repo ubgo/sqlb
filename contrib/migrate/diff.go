@@ -32,14 +32,16 @@ import (
 //
 //   - A change is a kind the engine makes (changeEngines): creating a table
 //     and adding a column on every engine, and adding, rebuilding and
-//     replacing an index on Postgres (plan_index.go).
+//     replacing an index and setting a comment on Postgres (plan_index.go,
+//     plan_pg.go).
 //   - A refusal stops the owner's plan: a NOT NULL column with no default,
 //     an object declared for the first time whose live shape differs, an
 //     index that would duplicate an undeclared one, a change of identity,
 //     generated expression or collation, or a kind the engine does not make
 //     (ErrNotInPhase1) or this release does not write yet.
 //   - A finding reports an object the database has and no definition
-//     declares, or one the owner retired, and leaves it in place.
+//     declares, a comment included, or one the owner retired, and leaves it
+//     in place.
 
 // Finding is one thing a plan found that is not a change: an object left in
 // place and reported, or a refusal that stops the owner's plan. Owner and
@@ -227,9 +229,41 @@ func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 	if p.reads.checks {
 		p.compareChecks(t.desc, lt)
 	}
-	if p.reads.comments && t.desc.Comment != "" && t.desc.Comment != lt.Comment {
-		p.differs(tp, ChangeComment, fmt.Sprintf("comment: live %q, declared %q", lt.Comment, t.desc.Comment))
+	p.compareComment(t.desc, "", tp, t.desc.Comment, lt.Comment)
+}
+
+// compareComment compares the declared comment of table t, or of its column
+// when column is not empty, with the live one. A declared comment the
+// database lacks or has otherwise is a change, even on an object declared for
+// the first time: a comment holds no data and changes no behaviour, so the
+// rule that refuses adopting an object of another shape has nothing to
+// protect, and setting it is what declaring it means. A comment the database
+// has and no definition declares is reported and left in place, as every
+// undeclared object is. An engine whose catalogue reads no comments, SQLite,
+// which has none, judges nothing, so a description carrying one is never
+// drift there.
+func (p *planner) compareComment(t schema.Table, column, path, declared, live string) {
+	switch {
+	case !p.reads.comments || declared == live:
+		return
+	case declared == "":
+		p.report(path, fmt.Sprintf("the database has the comment %q and no definition declares one; left in place", live))
+		return
 	}
+	what := fmt.Sprintf("comment: live %q, declared %q", live, declared)
+	if changeEngines[ChangeComment].on(p.engine) != supportRuns {
+		p.notPlanned(ChangeComment, path, what)
+		return
+	}
+	script, err := postgresComment(t, column, declared)
+	if err != nil {
+		p.refuse(path, "the comment does not build as a COMMENT ON: "+err.Error(), nil)
+		return
+	}
+	p.changes = append(p.changes, change{
+		owner: p.o.c.Owner, kind: RowChange, changeKind: ChangeComment, path: path, table: tableRef(t).Qualified(p.cfg.Dialect),
+		effect: EffectAdditive, generation: int64(p.o.c.Generation), detail: what, script: script,
+	})
 }
 
 // differs handles one difference of an object both sides have: on an
@@ -355,9 +389,7 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 			p.refuse(cp, fmt.Sprintf("collation: live %s, declared %s; a collation is not changed in place by a plan", lc.Collation, c.Collation), nil)
 		}
 	}
-	if p.reads.comments && c.Comment != "" && c.Comment != lc.Comment {
-		p.differs(cp, ChangeComment, fmt.Sprintf("comment: live %q, declared %q", lc.Comment, c.Comment))
-	}
+	p.compareComment(t.desc, c.Name, cp, c.Comment, lc.Comment)
 }
 
 // declaredNullable is whether the declared column holds NULL as the engine

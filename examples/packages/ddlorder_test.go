@@ -96,3 +96,27 @@ func ExampleErrNoDefault() {
 	// true
 	// CREATE TABLE "note" ("id" INTEGER NOT NULL, "body" TEXT NOT NULL ON CONFLICT REPLACE DEFAULT 'untitled')
 }
+
+// ExamplePositionAfter shows a table's comments declared where the table is.
+// Postgres has no inline comment, so each is a COMMENT ON of its own, written
+// right after the CREATE TABLE and before the index it carries; MySQL writes
+// the same declaration inline. The description of each carries both
+// comments. See "A table's comments" in docs/ddl/README.md.
+func ExamplePositionAfter() {
+	printScript(pg.CreateTable(notes).Column(ddl.Column(noteID), ddl.Column(noteBody)).Clause(
+		pg.PrimaryKey(noteID),
+		pg.ColumnComment(noteBody, "markdown, as typed"),
+		pg.TableComment(notes, "a person's own notes"),
+	).Index(pg.CreateIndex(pg.Index{Name: "note_body"}, notes).OnColumns(noteBody)).Build())
+	printScript(mysql.CreateTable(notes).Column(ddl.Column(noteID), ddl.Column(noteBody)).Clause(
+		mysql.PrimaryKey(noteID),
+		mysql.ColumnComment(noteBody, "markdown, as typed"),
+		mysql.TableComment("a person's own notes"),
+	).Build())
+	// Output:
+	// CREATE TABLE "note" ("id" BIGINT NOT NULL, "body" TEXT NOT NULL, PRIMARY KEY ("id"));
+	// COMMENT ON COLUMN "note"."body" IS 'markdown, as typed';
+	// COMMENT ON TABLE "note" IS 'a person''s own notes';
+	// CREATE INDEX "note_body" ON "note" ("body")
+	// CREATE TABLE `note` (`id` BIGINT NOT NULL, `body` VARCHAR(255) NOT NULL COMMENT 'markdown, as typed', PRIMARY KEY (`id`)) COMMENT = 'a person''s own notes'
+}

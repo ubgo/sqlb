@@ -87,7 +87,9 @@ const (
 	// ChangeDropConstraint drops a constraint the owner retired
 	// (RetireConstraint).
 	ChangeDropConstraint
-	// ChangeComment sets a table's or column's declared comment.
+	// ChangeComment sets a table's or column's comment to the declared one.
+	// A comment the database has and no definition declares is reported,
+	// never removed.
 	ChangeComment
 	// ChangeCreateExtension creates an extension the application declares
 	// and the database lacks.
@@ -229,7 +231,9 @@ func (s engineSupport) on(engine string) support {
 // changeEngines is what every engine does with every kind. Phase 1 makes
 // every kind on Postgres, and only CREATE TABLE and ADD COLUMN on SQLite and
 // MySQL: SQLite changes anything else by rebuilding the table, and MySQL's
-// MODIFY COLUMN restates the whole column, both later work.
+// MODIFY COLUMN restates the whole column, both later work. A comment is the
+// same: MySQL writes it inline, so CREATE TABLE and ADD COLUMN carry it, but
+// changing a column's comment is a MODIFY COLUMN; SQLite has none to change.
 var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateTable:        {supportRuns, supportRuns, supportRuns},
 	ChangeAddColumn:          {supportRuns, supportRuns, supportRuns},
@@ -253,7 +257,7 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeDropColumn:         {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeDropIndex:          {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeDropConstraint:     {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeComment:            {supportNotBuilt, supportSkipped, supportNotInPhase1},
+	ChangeComment:            {supportRuns, supportSkipped, supportNotInPhase1},
 	ChangeCreateExtension:    {supportNotBuilt, supportSkipped, supportSkipped},
 	ChangeUpdateExtension:    {supportNotBuilt, supportSkipped, supportSkipped},
 }
