@@ -1,4 +1,5 @@
-// Package migrate turns a schema declaration into CREATE TABLE statements.
+// Package migrate brings a database to the tables the libraries using it
+// declare, and orders and runs the DDL beneath that.
 //
 // It is the first consumer of github.com/ubgo/sqlb/schema, and it exists as
 // much to prove that layer carries its weight as to be used. A schema is only
@@ -6,13 +7,13 @@
 // wrote it, and this package acts on a Set assembled from packages that never
 // imported each other.
 //
-// Deliberately narrow. It renders the DDL to create a schema that does not yet
-// exist, in an order that satisfies foreign keys, and it stops there. It does
-// not diff against a live database, because that needs introspection and
-// introspection is engine-specific in a way DDL generation is not; it does not
-// apply anything, because deciding when to run DDL is an operational question
-// and not a library's. Both are reasonable things to build on top, and both
-// would be worse hidden inside this.
+// Auto brings a live database to every library's contribution, one change at
+// a time under one central ledger; PlanDB, Check and Inspect make the same
+// plan and run nothing. Beneath it, Plan and Install order the DDL to create
+// a schema that does not yet exist so foreign keys resolve, Execute runs a
+// ddl.Script the way its flags say, and Ledger applies an application's own
+// numbered migrations once each. When a deploy runs any of it stays the
+// application's decision.
 //
 // It lives under contrib because it targets specific engines. The core stays
 // free of DDL for the same reason it stays free of drivers.

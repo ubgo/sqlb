@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -168,4 +169,32 @@ func (l Ledger) presentColumns(ctx context.Context, q execQuerier) (map[string]b
 		return nil, fmt.Errorf("migrate: the ledger %s's columns: %w", l.table.Name, err)
 	}
 	return present, nil
+}
+
+// upgrade brings the ledger table to its current shape on conn, under the
+// ledger's lock: a TxLocker's in a transaction of its own, which runs the
+// statements and commits, and a plain Locker's held by the caller for the
+// whole run, as Auto holds it. Running it every start is what makes a start
+// after a release that added a column find the column there.
+func (l Ledger) upgrade(ctx context.Context, conn *sql.Conn) error {
+	create, err := l.createLedger()
+	if err != nil {
+		return err
+	}
+	if tl, ok := l.lock.(TxLocker); ok {
+		err = l.inLockedTx(ctx, conn, tl, func(tx txn) error {
+			for _, st := range create {
+				if err := run(ctx, tx, st); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	} else {
+		err = execute(ctx, conn, create, l.beginner())
+	}
+	if err != nil {
+		return fmt.Errorf("migrate: bringing the ledger %s to its current shape: %w", l.table.Name, err)
+	}
+	return nil
 }

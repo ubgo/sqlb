@@ -65,8 +65,10 @@ var ErrNewerDatabase = errors.New("migrate: the database is newer than this rele
 // errUnknownNewerPolicy is a NewerPolicy that is none of the three.
 var errUnknownNewerPolicy = errors.New("migrate: the NewerPolicy is not NewerRefuseBreaking, NewerRefuse or NewerAllow")
 
-// OwnerBehind is an owner for which this release is older than the database:
-// the release changed nothing for it, and started under its NewerPolicy.
+// OwnerBehind is an owner for which this release is older than the database,
+// by a higher generation recorded or a hand-written migration it does not
+// list: the release changed nothing for it, and started under its
+// NewerPolicy.
 type OwnerBehind struct {
 	// Owner is the contribution's owner.
 	Owner string
@@ -80,6 +82,12 @@ type OwnerBehind struct {
 	// beside under NewerAllow. Empty under the other policies, which refuse
 	// rather than start beside one.
 	Breaking []AppliedMigration
+	// Unknown is every hand-written migration the ledger records for the
+	// owner that the contribution does not list, oldest first. A newer
+	// release ran it, and what it did is unknown, so it is judged like a
+	// breaking change: only NewerAllow starts beside it, and Recorded may
+	// then equal Generation.
+	Unknown []AppliedMigration
 }
 
 // ownerVerdict is how a release's generation of an owner compares with the

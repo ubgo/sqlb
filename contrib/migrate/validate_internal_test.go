@@ -88,10 +88,10 @@ func validSet() []Contribution {
 var pgRun = Config{Dialect: postgres.Dialect{}}
 
 func TestValidateContributions_AcceptsAValidSet(t *testing.T) {
-	if err := validateContributions(pgRun, validSet()); err != nil {
+	if _, err := validateContributions(pgRun, validSet()); err != nil {
 		t.Fatalf("a valid set was refused: %v", err)
 	}
-	if err := validateContributions(pgRun, nil); err != nil {
+	if _, err := validateContributions(pgRun, nil); err != nil {
 		t.Fatalf("no contributions were refused: %v", err)
 	}
 }
@@ -212,7 +212,7 @@ func TestValidateContributions_EveryRuleRefusesItsCase(t *testing.T) {
 			if cfg.Dialect == nil {
 				cfg = pgRun
 			}
-			err := validateContributions(cfg, c.change(validSet()))
+			_, err := validateContributions(cfg, c.change(validSet()))
 			got := refusals(err)
 			if len(got) == 0 {
 				t.Fatalf("not refused: %v", err)
@@ -283,7 +283,8 @@ func TestValidateContributions_ReportsEveryRefusalAtOnce(t *testing.T) {
 	cs := validSet()
 	cs[0].Generation = 0
 	cs[1].Engines = []Engine{EngineMySQL}
-	got := refusals(validateContributions(pgRun, cs))
+	_, err := validateContributions(pgRun, cs)
+	got := refusals(err)
 	var rs []string
 	for _, r := range got {
 		rs = append(rs, r.owner+"/"+r.rule)
@@ -297,12 +298,13 @@ func TestValidateContributions_ReportsEveryRefusalAtOnce(t *testing.T) {
 // come before the rules: a run on an engine with no ledger, and a table that
 // is nil or does not describe itself, which every rule would need to read.
 func TestValidateContributions_StopsWhereNothingCanBeRead(t *testing.T) {
-	if err := validateContributions(Config{}, validSet()); !errors.Is(err, errInvalidContribution) || !strings.Contains(err.Error(), "Config.Dialect is unknown") {
+	if _, err := validateContributions(Config{}, validSet()); !errors.Is(err, errInvalidContribution) || !strings.Contains(err.Error(), "Config.Dialect is unknown") {
 		t.Errorf("no dialect: %v", err)
 	}
 	cs := validSet()
 	cs[0].Tables = append(cs[0].Tables, nil, described{err: errors.New("boom")})
-	got := refusals(validateContributions(pgRun, cs))
+	_, err := validateContributions(pgRun, cs)
+	got := refusals(err)
 	if len(got) != 2 || got[0].object != "table 1" || got[0].reason != "a nil table" || got[1].object != "table 2" || got[1].reason != "boom" {
 		t.Fatalf("refusals = %v, want the nil table and the failing Describe, nothing else", got)
 	}
@@ -318,13 +320,13 @@ func TestValidateContributions_IdentifierLimitIsPerEngine(t *testing.T) {
 		refused bool
 	}{{postgres.Dialect{}, true}, {mysql.Dialect{}, false}, {sqlite.Dialect{}, false}} {
 		def := definedTable{d: c.d, t: schema.Table{Name: "widgets", Columns: []schema.Column{{Name: name, Type: schema.TypeText}}}}
-		err := validateContributions(Config{Dialect: c.d}, []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{def}}})
+		_, err := validateContributions(Config{Dialect: c.d}, []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{def}}})
 		if (err != nil) != c.refused {
 			t.Errorf("%s: err = %v, want refused %v", render.DialectName(c.d), err, c.refused)
 		}
 	}
 	def := definedTable{d: mysql.Dialect{}, t: schema.Table{Name: longName(65)}}
-	if err := validateContributions(Config{Dialect: mysql.Dialect{}}, []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{def}}}); err == nil || !strings.Contains(err.Error(), "65 characters; mysql keeps 64") {
+	if _, err := validateContributions(Config{Dialect: mysql.Dialect{}}, []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{def}}}); err == nil || !strings.Contains(err.Error(), "65 characters; mysql keeps 64") {
 		t.Errorf("mysql, 65 characters: %v", err)
 	}
 }

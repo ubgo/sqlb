@@ -65,12 +65,9 @@ func TestChangeKinds_MapToThemselves(t *testing.T) {
 
 // kindsToCome is every kind no engine case applies yet, with the PR that
 // brings the case. Each PR of the change-kind group (14 to 20) takes its kinds
-// off this list as it adds their engine cases; the phase 1 docs PR requires it
-// empty. Create table and add column are on it until Auto runs changes (PR 12):
-// an engine case applies a change through Auto, which does not exist yet.
+// off this list as it adds their engine cases, each applying its change
+// through Auto; the phase 1 docs PR requires it empty.
 var kindsToCome = map[ChangeKind]string{
-	ChangeCreateTable:        "PR 12, Auto",
-	ChangeAddColumn:          "PR 12, Auto",
 	ChangeAddIndex:           "PR 14",
 	ChangeRebuildIndex:       "PR 14",
 	ChangeReplaceIndex:       "PR 14",

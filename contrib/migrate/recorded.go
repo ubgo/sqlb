@@ -1,6 +1,8 @@
 package migrate
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
@@ -115,4 +117,34 @@ func segmentName(s string) (name, rest string, err error) {
 		return "", "", fmt.Errorf("a segment name that is not quoted: %q", s)
 	}
 	return q, strings.TrimPrefix(s[len(q):], " "), nil
+}
+
+// lastState is the owner's state row with the highest seq: the encoding it
+// holds and the generation it was written under, and whether there is one. A
+// ledger with no table, or one no release has upgraded yet and so with no
+// state column, has none; reading it changes nothing, so a dry run reads it
+// as it finds it.
+func (l Ledger) lastState(ctx context.Context, conn *sql.Conn, owner string) (text string, generation int64, found bool, err error) {
+	exists, err := l.exists(ctx, conn)
+	if err != nil || !exists {
+		return "", 0, false, err
+	}
+	present, err := l.presentColumns(ctx, conn)
+	if err != nil || !present[colState] {
+		return "", 0, false, err
+	}
+	d := l.dialect
+	q := "SELECT " + d.QuoteIdent(colGeneration) + ", " + d.QuoteIdent(colState) +
+		" FROM " + l.table.Qualified(d) +
+		" WHERE " + d.QuoteIdent(colOwner) + " = " + d.Placeholder(1) + " AND " + d.QuoteIdent(colKind) + " = " + d.Placeholder(2) +
+		" ORDER BY " + d.QuoteIdent(colSeq) + " DESC LIMIT 1"
+	var gen sql.NullInt64
+	var state sql.NullString
+	switch err := conn.QueryRowContext(ctx, q, owner, string(RowState)).Scan(&gen, &state); {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", 0, false, nil
+	case err != nil:
+		return "", 0, false, fmt.Errorf("migrate: reading %s's last state from the ledger %s: %w", owner, l.table.Name, err)
+	}
+	return state.String, gen.Int64, true, nil
 }

@@ -1,0 +1,168 @@
+package migrate
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/pg"
+)
+
+// What Auto, PlanDB, Check and Inspect decide before they read a database,
+// and how what they return prints. Their runs are proved on real databases
+// in enginetest.
+
+// TestChanges_TextAndSQL pins the printed plan: each owner once with its
+// generation, each change's object and detail, its statements indented
+// beneath it, and a hand-written migration by its name alone; SQL is every
+// statement in order. No change prints "nothing to apply".
+func TestChanges_TextAndSQL(t *testing.T) {
+	cs := Changes{
+		{Owner: "acme/widgets", Kind: ChangeCreateTable, Object: `table "widgets"`, Generation: 1, Detail: "create table, 2 columns, 1 indexes",
+			Script: ddl.Script{{SQL: `CREATE TABLE "widgets" ("id" bigint NOT NULL)`}, {SQL: "CREATE INDEX \"widgets_by_name\"\nON \"widgets\" (\"name\")"}}},
+		{Owner: "acme/widgets", Object: `migration "0002_backfill"`, Generation: 1, Script: ddl.Script{{SQL: `UPDATE "widgets" SET "name" = ''`}}},
+		{Owner: "acme/orders", Kind: ChangeAddColumn, Object: `table "orders" column "note"`, Generation: 3, Detail: "add column, nullable",
+			Script: ddl.Script{{SQL: `ALTER TABLE "orders" ADD COLUMN "note" text NULL`}}},
+	}
+	want := `acme/widgets generation 1
+  table "widgets": create table, 2 columns, 1 indexes
+    CREATE TABLE "widgets" ("id" bigint NOT NULL)
+    CREATE INDEX "widgets_by_name"
+    ON "widgets" ("name")
+  migration "0002_backfill"
+    UPDATE "widgets" SET "name" = ''
+acme/orders generation 3
+  table "orders" column "note": add column, nullable
+    ALTER TABLE "orders" ADD COLUMN "note" text NULL
+`
+	if got := cs.Text(); got != want {
+		t.Errorf("Text is\n%s\nwant\n%s", got, want)
+	}
+	sql := cs.SQL()
+	if len(sql) != 4 || sql[0] != cs[0].Script[0].SQL || sql[3] != cs[2].Script[0].SQL {
+		t.Errorf("SQL is %q", sql)
+	}
+	if got := (Changes{}).Text(); got != "nothing to apply\n" {
+		t.Errorf("no changes print %q", got)
+	}
+}
+
+// TestRefusedPlan_NamesEveryRefusalAndItsSentinels pins the error a refused
+// owner stops a run with: the owner, then each refusal on a line of its own,
+// and errors.Is finding ErrRefused and every sentinel a refusal carries.
+func TestRefusedPlan_NamesEveryRefusalAndItsSentinels(t *testing.T) {
+	err := error(refusedPlan{owner: "acme/widgets", findings: []Finding{
+		{Owner: "acme/widgets", Object: `table "widgets" column "sku"`, Refused: true, Message: "a NOT NULL column with no default"},
+		{Owner: "acme/widgets", Object: `table "widgets" column "qty"`, Refused: true, Message: "alter type is not made on sqlite", Err: ErrNotInPhase1},
+	}})
+	want := "migrate: refused, nothing changed for acme/widgets:\n" +
+		"  table \"widgets\" column \"sku\": a NOT NULL column with no default\n" +
+		"  table \"widgets\" column \"qty\": alter type is not made on sqlite"
+	if err.Error() != want {
+		t.Errorf("the error reads\n%s\nwant\n%s", err, want)
+	}
+	if !errors.Is(err, ErrRefused) || !errors.Is(err, ErrNotInPhase1) || errors.Is(err, ErrPending) {
+		t.Errorf("errors.Is: refused %v, not in phase 1 %v, pending %v", errors.Is(err, ErrRefused), errors.Is(err, ErrNotInPhase1), errors.Is(err, ErrPending))
+	}
+}
+
+// TestOpen_RefusesBeforeReadingAnything pins what a run refuses before it
+// uses a connection: no database, a NewerPolicy outside the three, an
+// invalid contribution, a hand-written migration with no name or no script
+// or a name used twice, and owners whose foreign keys reference each other.
+// The database here would fail any statement, so a refusal that reached it
+// would show as another error.
+func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
+	ctx := context.Background()
+	db := (&faultDB{}).open()
+	cfg := Config{Dialect: pg.Dialect{}}
+	widgets := func() Contribution { return validSet()[0] }
+	noName := widgets()
+	noName.Migrations = []Migration{{Script: ddl.Script{{SQL: "SELECT 1"}}}}
+	twice := widgets()
+	twice.Migrations = []Migration{{Name: "0001", Script: ddl.Script{{SQL: "SELECT 1"}}}, {Name: "0001", Script: ddl.Script{{SQL: "SELECT 2"}}}}
+	noScript := widgets()
+	noScript.Migrations = []Migration{{Name: "0001"}}
+	for _, c := range []struct {
+		name string
+		db   *sql.DB
+		cfg  Config
+		cs   []Contribution
+		want error
+	}{
+		{"no database", nil, cfg, []Contribution{widgets()}, errNoDatabase},
+		{"a policy outside the three", db, Config{Dialect: pg.Dialect{}, Newer: NewerAllow + 1}, []Contribution{widgets()}, errUnknownNewerPolicy},
+		{"an invalid contribution", db, cfg, []Contribution{{Owner: "app", Generation: 1}}, errInvalidContribution},
+		{"a migration with no name", db, cfg, []Contribution{noName}, ErrBadMigration},
+		{"a migration name used twice", db, cfg, []Contribution{twice}, ErrBadMigration},
+		{"a migration with no script", db, cfg, []Contribution{noScript}, ErrBadMigration},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := Auto(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {
+				t.Errorf("Auto: %v, want %v", err, c.want)
+			}
+			if _, err := PlanDB(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {
+				t.Errorf("PlanDB: %v, want %v", err, c.want)
+			}
+			if err := Check(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {
+				t.Errorf("Check: %v, want %v", err, c.want)
+			}
+			if _, err := Inspect(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {
+				t.Errorf("Inspect: %v, want %v", err, c.want)
+			}
+		})
+	}
+}
+
+// TestConfigLedger_LockIsNamedAfterTheTable pins A11: the default ledger is
+// DefaultLedgerTable under the engine's default lock named after it; a table
+// of its own brings a lock of the same name; a lock name set for an
+// application's old key is kept; and the clock reaches the rows.
+func TestConfigLedger_LockIsNamedAfterTheTable(t *testing.T) {
+	for _, c := range []struct {
+		ledger    LedgerConfig
+		table     string
+		lockNamed string
+	}{
+		{LedgerConfig{}, DefaultLedgerTable, DefaultLedgerTable},
+		{LedgerConfig{Table: "widgets_ledger"}, "widgets_ledger", "widgets_ledger"},
+		{LedgerConfig{Table: "widgets_ledger", Lock: LockConfig{Name: "widgets_migrations"}}, "widgets_ledger", "widgets_migrations"},
+	} {
+		l, err := Config{Dialect: pg.Dialect{}, Ledger: c.ledger, Clock: fixedTime}.ledger()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.table.Name != c.table || l.lock != (PostgresXactLock{Key: AdvisoryKey(c.lockNamed)}) || !l.now().Equal(fixedTime()) {
+			t.Errorf("%+v: table %s, lock %#v, clock %v; want %s under PostgresXactLock named %s", c.ledger, l.table.Name, l.lock, l.now(), c.table, c.lockNamed)
+		}
+	}
+	if _, err := (Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Lock: LockConfig{Kind: LockKind(9)}}}).ledger(); !errors.Is(err, ErrBadLock) {
+		t.Errorf("a lock kind outside the three: %v", err)
+	}
+}
+
+// fixedTime is the clock the ledger cases pass.
+func fixedTime() time.Time { return time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC) }
+
+// TestFingerprintOf_IsWhatTheRunnerReads pins the plan's fingerprint to the
+// runner's query: the highest seq, zero for rows without one, and every row
+// counted, those without a seq included.
+func TestFingerprintOf_IsWhatTheRunnerReads(t *testing.T) {
+	rows := []AppliedMigration{{Name: "0001"}, {Name: "change/4", Seq: 4}, {Name: "state/5", Seq: 5}}
+	if got := fingerprintOf(rows); got != (fingerprint{seq: 5, count: 3}) {
+		t.Errorf("fingerprint %+v, want seq 5 and 3 rows", got)
+	}
+	if got := fingerprintOf(rows[:1]); got != (fingerprint{seq: 0, count: 1}) || got.after() != (fingerprint{seq: 1, count: 2}) {
+		t.Errorf("fingerprint %+v, after %+v", got, got.after())
+	}
+	if ms := (owned{c: Contribution{Owner: "acme/widgets", Migrations: []Migration{{Name: "0001"}}}}).migrations(); len(ms) != 1 || ms[0].Owner != "acme/widgets" || ms[0].Name != "0001" {
+		t.Errorf("an owner's migrations are not recorded under it: %+v", ms)
+	}
+	if !strings.HasPrefix(migrationPath("0001"), `migration "0001"`) {
+		t.Errorf("a migration's path is %s", migrationPath("0001"))
+	}
+}

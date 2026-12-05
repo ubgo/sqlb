@@ -139,15 +139,15 @@ var rules = []struct {
 }
 
 // validateContributions checks contributions for a run against cfg.Dialect, returning
-// every refusal joined, each wrapping errInvalidContribution, or nil. A
-// dialect with no ledger is refused first, and a table that is nil or does
-// not describe itself stops validation there, since every rule reads the
-// descriptions.
-func validateContributions(cfg Config, cs []Contribution) error {
+// each contribution with its tables described, in the order given, or every
+// refusal joined, each wrapping errInvalidContribution. A dialect with no
+// ledger is refused first, and a table that is nil or does not describe
+// itself stops validation there, since every rule reads the descriptions.
+func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 	engine := render.DialectName(cfg.Dialect)
 	limit, ok := identifierLimits[engine]
 	if !ok {
-		return fmt.Errorf("%w: Config.Dialect is %s; migrate runs on postgres, sqlite and mysql", errInvalidContribution, engine)
+		return nil, fmt.Errorf("%w: Config.Dialect is %s; migrate runs on postgres, sqlite and mysql", errInvalidContribution, engine)
 	}
 	v := &validation{engine: engine, limit: limit}
 	var errs []error
@@ -171,7 +171,7 @@ func validateContributions(cfg Config, cs []Contribution) error {
 		v.owners = append(v.owners, o)
 	}
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return nil, errors.Join(errs...)
 	}
 	for _, r := range rules {
 		for _, f := range r.check(v) {
@@ -179,7 +179,10 @@ func validateContributions(cfg Config, cs []Contribution) error {
 			errs = append(errs, f)
 		}
 	}
-	return errors.Join(errs...)
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return v.owners, nil
 }
 
 // checkOwnerName refuses an empty owner, which would record rows under no

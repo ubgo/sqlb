@@ -294,12 +294,18 @@ func (r runner) setLockTimeout(ctx context.Context, q execQuerier, local bool) e
 // record writes c's ledger row at seq, with its kind, generation, effect,
 // detail and the program writing it. A change row is named change/<seq> and
 // checksummed over its script; a state row is named state/<seq>, checksummed
-// over its encoding, and holds the encoding in its state column.
+// over its encoding, and holds the encoding in its state column; a
+// hand-written migration's row is named and checksummed as Ledger.Apply
+// names and checksums it, with no detail, so a release that only knows Apply
+// reads it as the migration it ran.
 func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) error {
 	d := r.ledger.dialect
-	name, sum := changeRowName(seq), Checksum(c.script)
-	if c.kind == RowState {
+	name, sum, detail := changeRowName(seq), Checksum(c.script), c.rowDetail()
+	switch c.kind {
+	case RowState:
 		name, sum = stateRowName(seq), checksumD1(c.state)
+	case RowMigration:
+		name, detail = c.migration, ""
 	}
 	cols := []string{colOwner, colName, colChecksum, colAppliedAt, colSeq, colKind, colGeneration, colEffect, colDetail, colAppliedBy, colState}
 	quoted := make([]string, len(cols))
@@ -311,7 +317,7 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 	_, err := q.ExecContext(ctx,
 		"INSERT INTO "+r.ledger.table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
 		c.owner, name, sum, r.ledger.now().UTC().Format(appliedAtLayout),
-		seq, string(c.kind), c.generation, nullable(string(c.effect)), c.rowDetail(), nullable(r.appliedBy), nullable(c.state))
+		seq, string(c.kind), c.generation, nullable(string(c.effect)), nullable(detail), nullable(r.appliedBy), nullable(c.state))
 	if err != nil {
 		return fmt.Errorf("recording %s in the ledger: %w", name, err)
 	}
