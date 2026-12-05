@@ -68,20 +68,16 @@ func TestChangeKinds_MapToThemselves(t *testing.T) {
 // off this list as it adds their engine cases, each applying its change
 // through Auto; the phase 1 docs PR requires it empty.
 var kindsToCome = map[ChangeKind]string{
-	ChangeAddForeignKey:      "PR 17",
-	ChangeAddCheck:           "PR 17",
-	ChangeReplaceCheck:       "PR 17",
-	ChangeValidateConstraint: "PR 17",
-	ChangeRenameTable:        "PR 18",
-	ChangeRenameColumn:       "PR 18",
-	ChangeRenameIndex:        "PR 18",
-	ChangeRenameConstraint:   "PR 18",
-	ChangeDropTable:          "PR 19",
-	ChangeDropColumn:         "PR 19",
-	ChangeDropIndex:          "PR 19",
-	ChangeDropConstraint:     "PR 19",
-	ChangeCreateExtension:    "PR 20",
-	ChangeUpdateExtension:    "PR 20",
+	ChangeRenameTable:      "PR 18",
+	ChangeRenameColumn:     "PR 18",
+	ChangeRenameIndex:      "PR 18",
+	ChangeRenameConstraint: "PR 18",
+	ChangeDropTable:        "PR 19",
+	ChangeDropColumn:       "PR 19",
+	ChangeDropIndex:        "PR 19",
+	ChangeDropConstraint:   "PR 19",
+	ChangeCreateExtension:  "PR 20",
+	ChangeUpdateExtension:  "PR 20",
 }
 
 // engineCaseDir holds the engine cases, a module of its own beside this one.

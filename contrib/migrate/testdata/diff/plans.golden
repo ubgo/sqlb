@@ -356,7 +356,63 @@ finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": ad
 finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": adopting it, the database's differs: on delete: live CASCADE, declared NO ACTION; declare it as the database has it, or change the database first
 
 == a foreign key held NOT VALID (postgres)
-finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": validate constraint (the database holds it NOT VALID) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has
+change: validate constraint table "orders" foreign_key "orders_widget_fk" [additive] "validate constraint: the database holds it NOT VALID" locks "orders" (data check)
+    ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_widget_fk"
+
+== a missing foreign key: added NOT VALID, then validated, both checked for orphans (postgres)
+change: add foreign key table "orders" foreign_key "orders_widget_fk" [breaking] "add foreign key, NOT VALID, validated by the next change: the database does not have it" locks "orders" (data check)
+    ALTER TABLE "orders" ADD CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") NOT VALID
+change: validate constraint table "orders" foreign_key "orders_widget_fk" [additive] "validate constraint: after add foreign key" locks "orders" (data check)
+    ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_widget_fk"
+
+== a missing foreign key: added NOT VALID, then validated, both checked for orphans (sqlite)
+finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": add foreign key (the database does not have it) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a missing foreign key: added NOT VALID, then validated, both checked for orphans (mysql)
+finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": add foreign key (the database does not have it) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a missing foreign key beside a column another table gains: the constraint runs after it (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+change: add foreign key table "orders" foreign_key "orders_widget_fk" [breaking] "add foreign key, NOT VALID, validated by the next change: the database does not have it" locks "orders" (data check)
+    ALTER TABLE "orders" ADD CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") NOT VALID
+change: validate constraint table "orders" foreign_key "orders_widget_fk" [additive] "validate constraint: after add foreign key" locks "orders" (data check)
+    ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_widget_fk"
+
+== a missing foreign key declared NOT ENFORCED: added plainly, nothing to validate (postgres)
+change: add foreign key table "orders" foreign_key "orders_widget_fk" [additive] "add foreign key, NOT ENFORCED, so there is nothing to validate: the database does not have it" locks "orders"
+    ALTER TABLE "orders" ADD CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") NOT ENFORCED
+
+== missing checks: a pg.Check, a portable ddl.OneOf, and one NOT ENFORCED (postgres)
+change: add check table "widgets" check "widgets_qty_positive" [breaking] "add check, NOT VALID, validated by the next change: the database does not have it" locks "widgets" (data check)
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_qty_positive" CHECK ("qty" > 0) NOT VALID
+change: validate constraint table "widgets" check "widgets_qty_positive" [additive] "validate constraint: after add check" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_qty_positive"
+change: add check table "widgets" check "widgets_qty_small" [additive] "add check, NOT ENFORCED, so there is nothing to validate: the database does not have it" locks "widgets"
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_qty_small" CHECK ("qty" < 1000) NOT ENFORCED
+change: add check table "widgets" check "widgets_sku_known" [breaking] "add check, NOT VALID, validated by the next change: the database does not have it" locks "widgets" (data check)
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_sku_known" CHECK ("sku" IN ('A-1', 'B-2')) NOT VALID
+change: validate constraint table "widgets" check "widgets_sku_known" [additive] "validate constraint: after add check" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_sku_known"
+
+== a missing check on MySQL: not in phase 1 (mysql)
+finding: refused acme/widgets: table "widgets" check "widgets_qty_positive": add check (the database does not have it) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded check whose predicate changed: dropped and added NOT VALID, then validated (postgres)
+change: replace check table "widgets" check "widgets_qty_positive" [breaking] "replace check, NOT VALID, validated by the next change: predicate: live (qty > 1), declared \"qty\" > 0" locks "widgets" (data check)
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_qty_positive", ADD CONSTRAINT "widgets_qty_positive" CHECK ("qty" > 0) NOT VALID
+change: validate constraint table "widgets" check "widgets_qty_positive" [additive] "validate constraint: after replace check" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_qty_positive"
+
+== adopting a check whose predicate differs: refused (postgres)
+finding: refused acme/widgets: table "widgets" check "widgets_qty_positive": adopting it, the database's differs: predicate: live (qty > 1), declared "qty" > 0; declare it as the database has it, or change the database first
+
+== a check held NOT VALID: validated, not added again (postgres)
+change: validate constraint table "widgets" check "widgets_qty_positive" [additive] "validate constraint: the database holds it NOT VALID" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_qty_positive"
+
+== a missing check on a table that is not the engine's builder: refused (postgres)
+finding: refused acme/widgets: table "widgets" check "widgets_qty_positive": add check (the database does not have it): the table can be created but not altered: adding a constraint needs the engine's own CREATE TABLE builder (pg.CreateTable), which carries the constraint, and this table is a migrate.definedTable
 
 == comments declared on an empty database: created with the table (postgres)
 change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"

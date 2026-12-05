@@ -242,6 +242,28 @@ func Example_postgresAddDeclaredColumns() {
 	// ALTER TABLE "widgets" ADD COLUMN "slug" TEXT COLLATE "C"
 }
 
+// Example_postgresAddPortableCheck adds a check a CREATE TABLE written for
+// every engine declares, the portable enum ddl.OneOf, to a Postgres table
+// that already exists: pg.CheckOf restates it as Postgres's, so it is added
+// NOT VALID, then validated in a transaction of its own.
+func Example_postgresAddPortableCheck() {
+	orders := expr.Table{Name: "orders"}
+	orderID := expr.Col[int64](orders, "id")
+	orderState := expr.Col[string](orders, "state")
+	known := ddl.OneOf(ddl.TableConstraint{Table: orders, Name: "orders_state_known"}, orderState, "open", "paid")
+	def := pg.CreateTable(orders).Column(ddl.Column(orderID), ddl.Column(orderState)).Constraint(known)
+
+	// The live table lacks the check: add it as declared, then validate it.
+	for _, c := range def.Constraints() {
+		ref, _ := ddl.ConstraintRef(c)
+		printScript(pg.AlterTable(orders).Clause(pg.AddConstraintNotValid(pg.CheckOf(c))).Build())
+		printScript(pg.AlterTable(orders).Clause(pg.ValidateConstraint(ref)).Build())
+	}
+	// Output:
+	// ALTER TABLE "orders" ADD CONSTRAINT "orders_state_known" CHECK ("state" IN ('open', 'paid')) NOT VALID
+	// ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_state_known"
+}
+
 // status is a closed set a library ships as a Postgres enum.
 type status string
 

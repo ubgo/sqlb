@@ -403,6 +403,19 @@ func Check(c TableConstraint, p sqlb.Predicate) CheckClause {
 	return CheckClause{con: c, c: ddl.Check(c, p)}
 }
 
+// CheckOf is a universal check, one ddl.Check or ddl.OneOf made, as a Postgres
+// constraint, so ALTER TABLE can add it (AddConstraint, AddConstraintNotValid)
+// to a table that already exists: ADD CONSTRAINT is Postgres's and takes a
+// Postgres constraint, while a CREATE TABLE written for every engine declares
+// its checks through ddl. It writes exactly what c writes in CREATE TABLE and
+// is named as c was declared (ddl.ConstraintRef). A constraint that failed
+// when it was made fails Build with its own error, and a nil one with
+// ddl.ErrZeroValue.
+func CheckOf(c ddl.Constraint) CheckClause {
+	con, _ := ddl.ConstraintRef(c)
+	return CheckClause{con: con, c: c}
+}
+
 // ClauseTable is the constraint's declared table.
 func (c CheckClause) ClauseTable() sqlb.Table { return c.con.Table }
 

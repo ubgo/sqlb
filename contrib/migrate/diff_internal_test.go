@@ -519,6 +519,53 @@ var diffCases = []diffCase{
 		lo.NotValid = []string{"orders_widget_fk"}
 		return c, snapshot(f, liveOf(t, f, c.Tables[0]), lo), noCanon, recordedState{}
 	}},
+	{name: "a missing foreign key: added NOT VALID, then validated, both checked for orphans", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil), f.orders())
+		lo := liveOf(t, f, c.Tables[1])
+		lo.ForeignKeys, lo.Indexes = nil, nil
+		return c, snapshot(f, liveOf(t, f, c.Tables[0]), lo), noCanon, recordedState{}
+	}},
+	{name: "a missing foreign key beside a column another table gains: the constraint runs after it", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wColor)}), f.orders())
+		lo := liveOf(t, f, c.Tables[1])
+		lo.ForeignKeys = nil
+		return c, snapshot(f, liveOf(t, f, f.widgets(nil)), lo), noCanon, recordedState{}
+	}},
+	{name: "a missing foreign key declared NOT ENFORCED: added plainly, nothing to validate", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		o := pg.CreateTable(ordersT).Column(ddl.Column(oID), ddl.Column(oWidget)).
+			Clause(pg.PrimaryKey(oID), pg.ForeignKey(ordersFK, pg.RefPair(oWidget, wID)).NotEnforced())
+		c := widgetsOwner(f.widgets(nil), o)
+		lo := liveOf(t, f, o)
+		lo.ForeignKeys = nil
+		return c, snapshot(f, liveOf(t, f, c.Tables[0]), lo), noCanon, recordedState{}
+	}},
+	{name: "missing checks: a pg.Check, a portable ddl.OneOf, and one NOT ENFORCED", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(checkedWidgets(qtyPositive(), skuKnown(), pg.Check(ddl.TableConstraint{Table: widgetsT, Name: "widgets_qty_small"}, sqlb.Less(wQty, 1000)).NotEnforced()))
+		return c, snapshot(f, liveOf(t, f, checkedWidgets())), noCanon, recordedState{}
+	}},
+	{name: "a missing check on MySQL: not in phase 1", engines: []string{render.DialectMySQL}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		w := mysql.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wQty)).Clause(mysql.PrimaryKey(wID)).
+			Constraint(ddl.Check(ddl.TableConstraint{Table: widgetsT, Name: "widgets_qty_positive"}, sqlb.Greater(wQty, 0)))
+		lt := liveOf(t, f, w)
+		lt.Checks = nil
+		return widgetsOwner(w), snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "a recorded check whose predicate changed: dropped and added NOT VALID, then validated", engines: postgresOnly, build: changedCheck(true)},
+	{name: "adopting a check whose predicate differs: refused", engines: postgresOnly, build: changedCheck(false)},
+	{name: "a check held NOT VALID: validated, not added again", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(checkedWidgets(qtyPositive()))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.NotValid = []string{"widgets_qty_positive"}
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a missing check on a table that is not the engine's builder: refused", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		w := checkedWidgets(qtyPositive())
+		script, err := w.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return widgetsOwner(definedTable{t: describe(t, w), d: f.d, script: script}), snapshot(f, liveOf(t, f, checkedWidgets())), noCanon, recordedState{}
+	}},
 	{name: "comments declared on an empty database: created with the table", build: func(_ *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
 		return widgetsOwner(commented(f, nil, "things for sale", "shown on the label")), snapshot(f), noCanon, recordedState{}
 	}},
@@ -623,6 +670,50 @@ func commented(f fixture, extra []ddl.ColumnSpec, table, name string) Table {
 	}
 	desc.Comment, desc.Columns[1].Comment = table, name
 	return definedTable{t: desc, d: f.d, script: script}
+}
+
+// checkedWidgets is widgets on Postgres with an id and a qty, holding the
+// given checks: pg's own clauses, or ddl's portable constraints, which it
+// passes through Constraint.
+func checkedWidgets(checks ...any) Table {
+	ct := pg.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wQty), ddl.Column(wSku)).Clause(pg.PrimaryKey(wID))
+	for _, c := range checks {
+		switch c := c.(type) {
+		case ddl.TableClause[pg.Dialect]:
+			ct = ct.Clause(c)
+		case ddl.Constraint:
+			ct = ct.Constraint(c)
+		}
+	}
+	return ct
+}
+
+// qtyPositive is the check widgets_qty_positive, qty > 0, as pg declares it.
+func qtyPositive() pg.CheckClause {
+	return pg.Check(ddl.TableConstraint{Table: widgetsT, Name: "widgets_qty_positive"}, sqlb.Greater(wQty, 0))
+}
+
+// skuKnown is the portable check widgets_sku_known, sku one of two values.
+func skuKnown() ddl.Constraint {
+	return ddl.OneOf(ddl.TableConstraint{Table: widgetsT, Name: "widgets_sku_known"}, wSku, "A-1", "B-2")
+}
+
+// changedCheck is widgets declaring qty > 0 over a database whose check of
+// that name says qty > 1, which canonicalise judged different; recorded says
+// whether the owner declared the check before (a change) or not (adopting).
+func changedCheck(recorded bool) func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+	return func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(checkedWidgets(qtyPositive()))
+		lt := liveOf(t, f, c.Tables[0])
+		declared := lt.Checks[0].Expr
+		lt.Checks[0].Expr = "(qty > 1)"
+		canon := canonical{predicates: map[predicatePair]predicateVerdict{{table: "widgets", declared: declared, live: "(qty > 1)"}: {match: catalog.PredicateDifferent}}}
+		prev := recordedState{}
+		if recorded {
+			prev = recordedOf(t, f.d, c)
+		}
+		return c, snapshot(f, lt), canon, prev
+	}
 }
 
 // indexedWidgets is widgets on Postgres with a colour and a sku, the given

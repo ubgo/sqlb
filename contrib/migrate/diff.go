@@ -33,8 +33,9 @@ import (
 //   - A change is a kind the engine makes (changeEngines): creating a table
 //     and adding a column on every engine, and on Postgres adding,
 //     rebuilding and replacing an index (plan_index.go), changing a type
-//     (plan_type.go), a default or a nullability (plan_default_null.go) and
-//     setting a comment (plan_pg.go).
+//     (plan_type.go), a default or a nullability (plan_default_null.go),
+//     setting a comment (plan_pg.go), and adding and validating a foreign
+//     key or check (plan_constraint.go).
 //   - A refusal stops the owner's plan: a NOT NULL column with no default,
 //     an object declared for the first time whose live shape differs, an
 //     index that would duplicate an undeclared one, a change of identity,
@@ -107,24 +108,31 @@ var catalogReads = map[string]engineReads{
 
 // planner holds one owner's diff as it is made.
 type planner struct {
-	engine   string
-	reads    engineReads
-	cfg      Config
-	o        owned
-	h        hints
-	live     catalog.Snapshot
-	canon    canonical
-	prev     recordedState
-	changes  []change
-	findings []Finding
+	engine  string
+	reads   engineReads
+	cfg     Config
+	o       owned
+	h       hints
+	live    catalog.Snapshot
+	canon   canonical
+	prev    recordedState
+	changes []change
+	// constraintChanges are the foreign key and check changes, which run
+	// after every other change of the owner (diff says why).
+	constraintChanges []change
+	findings          []Finding
 }
 
 // diff plans one owner: o's tables against live, the catalogue's snapshot of
 // them, with canon the engine's answers canonicalise gathered and prev the
 // paths the owner's last recorded state declared. It returns the changes in
 // the order they run, tables created first in foreign-key order, then each
-// existing table's changes by table name, and every finding in the order
-// found. Any refused finding means none of the changes may run.
+// existing table's changes by table name, then the foreign key and check
+// changes in the same table order, and every finding in the order found. A
+// constraint runs last because it may name what an earlier change makes: a
+// foreign key the column or unique key of another of the owner's tables, a
+// check a column just added. Any refused finding means none of the changes
+// may run.
 func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, cfg Config) ([]change, []Finding) {
 	p := &planner{engine: render.DialectName(cfg.Dialect), cfg: cfg, o: o, live: live, canon: canon, prev: prev}
 	p.reads = catalogReads[p.engine]
@@ -160,7 +168,7 @@ func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, c
 			p.report(tablePath(schema.Table{Schema: rt.Schema, Name: rt.Name}), "retired; left in place, since dropping a table is not built yet")
 		}
 	}
-	return p.changes, p.findings
+	return append(p.changes, p.constraintChanges...), p.findings
 }
 
 // liveNames is every table name an owner's plan reads from the catalogue:
@@ -226,9 +234,9 @@ func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 	}
 	p.compareColumns(t, lt)
 	p.compareIndexes(t, lt)
-	p.compareForeignKeys(t.desc, lt)
+	p.compareForeignKeys(t, lt)
 	if p.reads.checks {
-		p.compareChecks(t.desc, p.withoutNotNullLeftovers(t.desc, lt))
+		p.compareChecks(t, p.withoutNotNullLeftovers(t.desc, lt))
 	}
 	p.compareComment(t.desc, "", tp, t.desc.Comment, lt.Comment)
 }
@@ -714,8 +722,12 @@ func whereText(w string) string {
 }
 
 // compareForeignKeys matches the declared foreign keys by name, or on SQLite,
-// which reports no names, by columns and referenced table.
-func (p *planner) compareForeignKeys(t schema.Table, lt catalog.Table) {
+// which reports no names, by columns and referenced table. A missing one is
+// added and one the database holds NOT VALID validated (plan_constraint.go);
+// one whose shape differs is refused, since a foreign key is not changed in
+// place.
+func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
+	t := ot.desc
 	tp := tablePath(t)
 	notValid := map[string]bool{}
 	for _, n := range lt.NotValid {
@@ -743,7 +755,7 @@ func (p *planner) compareForeignKeys(t schema.Table, lt catalog.Table) {
 			}
 		}
 		if i < 0 {
-			p.notPlanned(ChangeAddForeignKey, fp, "the database does not have it")
+			p.planConstraint(constraintChange{kind: ChangeAddForeignKey, t: ot, name: fk.Name, path: fp, why: "the database does not have it", fk: &fk})
 			continue
 		}
 		used[i] = true
@@ -757,7 +769,7 @@ func (p *planner) compareForeignKeys(t schema.Table, lt catalog.Table) {
 			continue
 		}
 		if notValid[g.Name] {
-			p.notPlanned(ChangeValidateConstraint, fp, "the database holds it NOT VALID")
+			p.planConstraint(constraintChange{kind: ChangeValidateConstraint, t: ot, name: fk.Name, path: fp, why: "the database holds it NOT VALID", fk: &fk})
 		}
 	}
 	retired := p.h.retired[tp+" constraint"]
@@ -810,8 +822,12 @@ func foreignKeyDifference(fk, g schema.ForeignKey, defaultSchema string) (string
 
 // compareChecks matches the declared checks by name. Two predicates whose
 // texts differ are judged by the engine's answer canonicalise gathered; one
-// it could not give is reported once, when the owner adopts the check.
-func (p *planner) compareChecks(t schema.Table, lt catalog.Table) {
+// it could not give is reported once, when the owner adopts the check. A
+// missing check is added, one whose predicate changed since the owner last
+// declared it replaced, and one the database holds NOT VALID validated
+// (plan_constraint.go); adopting a check whose predicate differs is refused.
+func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
+	t := ot.desc
 	tp := tablePath(t)
 	liveByName := map[string]schema.Check{}
 	for _, c := range lt.Checks {
@@ -833,13 +849,18 @@ func (p *planner) compareChecks(t schema.Table, lt catalog.Table) {
 				p.notPlanned(ChangeRenameConstraint, cp, fmt.Sprintf("the database has it as %q", old))
 				continue
 			}
-			p.notPlanned(ChangeAddCheck, cp, "the database does not have it")
+			p.planConstraint(constraintChange{kind: ChangeAddCheck, t: ot, name: c.Name, path: cp, why: "the database does not have it", check: &c})
 			continue
 		}
 		matched[c.Name] = true
 		switch m, why := p.canon.predicate(t, c.Expr, lc.Expr); m {
 		case catalog.PredicateDifferent:
-			p.differs(cp, ChangeReplaceCheck, fmt.Sprintf("predicate: live %s, declared %s", lc.Expr, c.Expr))
+			what := fmt.Sprintf("predicate: live %s, declared %s", lc.Expr, c.Expr)
+			if !p.prev.declares(cp) {
+				p.adopting(cp, what)
+				continue
+			}
+			p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp, why: what, check: &c})
 			continue
 		case catalog.PredicateNotCompared:
 			if !p.prev.declares(cp) {
@@ -848,7 +869,7 @@ func (p *planner) compareChecks(t schema.Table, lt catalog.Table) {
 		case catalog.PredicateSame:
 		}
 		if notValid[c.Name] {
-			p.notPlanned(ChangeValidateConstraint, cp, "the database holds it NOT VALID")
+			p.planConstraint(constraintChange{kind: ChangeValidateConstraint, t: ot, name: c.Name, path: cp, why: "the database holds it NOT VALID", check: &c})
 		}
 	}
 	retired := p.h.retired[tp+" constraint"]

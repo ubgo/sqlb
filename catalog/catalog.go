@@ -120,10 +120,11 @@ type Extension struct {
 //
 // ForeignKeys carry RefTable as "schema.table" always. Checks are the
 // table's CHECK constraints with the predicate as the engine prints it.
-// NotValid names every check and foreign key Postgres has not validated, one
-// added NOT VALID whose VALIDATE has not run; Postgres 18 also counts a
-// constraint declared NOT ENFORCED as not validated, and enforcement itself
-// is not read. Dependents are the objects that use the table or one of its
+// NotValid names every check and foreign key waiting for its validation, one
+// added NOT VALID whose VALIDATE has not run, so a migration validates it
+// rather than adding it again. A constraint declared NOT ENFORCED (Postgres
+// 18) is never in it: Postgres stores one as not validated but refuses to
+// validate it, so it is not waiting for anything. Dependents are the objects that use the table or one of its
 // columns (see [Dependent]).
 type Table struct {
 	Schema         string
