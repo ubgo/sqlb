@@ -1,0 +1,118 @@
+package migrate
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// What the owner declared when it last recorded a state is what tells a
+// declared object the run must adopt from one it owns. The first time an
+// object is declared and the database already has it with another shape (a
+// column made by hand as integer, now declared text), the plan refuses rather
+// than converting something no definition owned (spec 7.3); once the object
+// is in a recorded state it is the owner's, and a difference is a change to
+// plan. The previous release's definitions are not in memory, only in the
+// state row it wrote, so that row's canonical encoding is read back here.
+
+// recordedState is the set of object paths an owner's last state row
+// declared, in the canonical encoding's path form (table "widgets" column
+// "sku"). Its zero value is an owner with no state recorded, which declared
+// nothing: every object is declared for the first time.
+type recordedState struct {
+	declared map[string]bool
+}
+
+// declares reports whether the recorded state declared the object at path.
+func (r recordedState) declares(path string) bool { return r.declared[path] }
+
+// errBadState reports a state row whose text is not a canonical encoding this
+// release can read: written by a later format, or damaged.
+var errBadState = errors.New("migrate: the recorded state is not a version 1 canonical encoding")
+
+// pathWords are the kind words a path segment starts with. A field word is
+// never one of them, which is what lets a line be split into its path and its
+// field without knowing the field.
+var pathWords = map[string]bool{
+	"schema": true, "table": true, "column": true, "index": true, "foreign_key": true,
+	"check": true, "constraint": true, "engine_index": true,
+}
+
+// parseState reads the paths a state row's encoding declares. Every path a
+// line names is declared, and so is every path that path is inside, except
+// the path of a `retired true` line: a retired object is one the owner no
+// longer declared. An empty text is no state recorded.
+func parseState(text string) (recordedState, error) {
+	r := recordedState{declared: map[string]bool{}}
+	if text == "" {
+		return r, nil
+	}
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	if len(lines) < 2 || lines[0] != canonicalHeader || !strings.HasPrefix(lines[1], "engine ") {
+		return recordedState{}, fmt.Errorf("%w: it starts %q", errBadState, firstLine(text))
+	}
+	for i, line := range lines[2:] {
+		prefixes, field, err := splitPath(line)
+		if err != nil {
+			return recordedState{}, fmt.Errorf("%w: line %d: %w", errBadState, i+3, err)
+		}
+		last := len(prefixes)
+		if field == "retired" {
+			last--
+		}
+		for _, p := range prefixes[:last] {
+			r.declared[p] = true
+		}
+	}
+	return r, nil
+}
+
+// firstLine is a text's first line, for a message.
+func firstLine(s string) string {
+	l, _, _ := strings.Cut(s, "\n")
+	return l
+}
+
+// splitPath splits a line into its paths, the path of each segment from the
+// first to the object's own, and the field word after them.
+func splitPath(line string) (prefixes []string, field string, err error) {
+	rest := line
+	var path string
+	for {
+		word, after, ok := strings.Cut(rest, " ")
+		if !ok {
+			return nil, "", errors.New("a line without a field")
+		}
+		if !pathWords[word] {
+			if path == "" {
+				return nil, "", fmt.Errorf("a line without a path: %q", line)
+			}
+			return prefixes, word, nil
+		}
+		name, after2, err := segmentName(after)
+		if err != nil {
+			return nil, "", err
+		}
+		if path != "" {
+			path += " "
+		}
+		path += word + " " + name
+		prefixes = append(prefixes, path)
+		rest = after2
+	}
+}
+
+// segmentName reads a segment's name, quoted or a number for an unnamed
+// object (#1), and the text after it and its space.
+func segmentName(s string) (name, rest string, err error) {
+	if strings.HasPrefix(s, "#") {
+		n, after, _ := strings.Cut(s, " ")
+		return n, after, nil
+	}
+	q, err := strconv.QuotedPrefix(s)
+	if err != nil {
+		return "", "", fmt.Errorf("a segment name that is not quoted: %q", s)
+	}
+	return q, strings.TrimPrefix(s[len(q):], " "), nil
+}

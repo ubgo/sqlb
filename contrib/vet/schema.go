@@ -593,48 +593,13 @@ func isKey(t schema.Table, col string) bool {
 }
 
 // typeIs reports whether the catalogue's type is exactly the one the DDL's
-// portable type is written as. It is strict where typeAllowed is lenient,
-// because CompareTables asks "is this the column the DDL created" and Compare
-// asks "can this Go type hold it"; until 2026-09-22 CompareTables reused the
-// lenient readings and passed a timestamptz that had become a timestamp.
+// portable type is written as, through catalog.CompareType. It is strict where
+// typeAllowed is lenient, because CompareTables asks "is this the column the
+// DDL created" and Compare asks "can this Go type hold it"; until 2026-09-22
+// CompareTables reused the lenient readings and passed a timestamptz that had
+// become a timestamp. An engine with no type table has no spelling to
+// compare, so it is not reported.
 func typeIs(dialect string, got CatalogueColumn, want schema.Type) bool {
-	spelling, ok := schema.EngineType(dialect, want)
-	if !ok {
-		return true // an engine with no type table has no spelling to compare
-	}
-	have := got.Type
-	switch dialect {
-	case render.DialectPostgres:
-		have = pgStrict[got.Type]
-	case render.DialectMySQL:
-		have = got.ColumnType
-		if strings.EqualFold(spelling, mysqlBoolean) {
-			spelling = mysqlBooleanColumnType
-		}
-	}
-	return normaliseType(have) == normaliseType(spelling)
-}
-
-// pgStrict maps information_schema.columns.data_type onto the spelling the
-// schema table writes, for exactly the types that table writes. Unlike
-// pgAliases, which answers whether a Go type can hold a column, this answers
-// whether a column is the type the DDL created, so a timestamp without time
-// zone is not a timestamptz, a real is not a double precision and a json is
-// not a jsonb: each reads back differently, and each is drift.
-var pgStrict = map[string]string{
-	"text": "TEXT", "integer": "INTEGER", "bigint": "BIGINT", "boolean": "BOOLEAN",
-	"double precision": "DOUBLE PRECISION", "bytea": "BYTEA", "timestamp with time zone": "TIMESTAMPTZ",
-	"date": "DATE", "uuid": "UUID", "jsonb": "JSONB", "numeric": "NUMERIC",
-}
-
-// MySQL writes BOOLEAN as tinyint(1) and reports it that way in column_type.
-const (
-	mysqlBoolean           = "BOOLEAN"
-	mysqlBooleanColumnType = "tinyint(1)"
-)
-
-// normaliseType lower-cases a type spelling and drops its spaces, so
-// DECIMAL(38, 10) and decimal(38,10) compare equal.
-func normaliseType(s string) string {
-	return strings.ReplaceAll(strings.ToLower(s), " ", "")
+	live := catalog.Column{Type: got.Type, ColumnType: got.ColumnType}
+	return catalog.CompareType(dialect, schema.Column{Type: want}, live) != catalog.TypeDiffers
 }

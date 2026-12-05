@@ -1,0 +1,87 @@
+package catalog_test
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
+)
+
+// TestCompareType_IsStrictAndSaysWhenItCannotJudge pins the type rule both
+// contrib/vet and contrib/migrate apply: a portable type is the exact spelling
+// its DDL writes, read from data_type on Postgres, column_type on MySQL and
+// the declared type on SQLite; a raw spelling, a declaration with no type and
+// an engine with no table are not judged rather than called equal.
+func TestCompareType_IsStrictAndSaysWhenItCannotJudge(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		engine   string
+		declared schema.Column
+		live     catalog.Column
+		want     catalog.TypeVerdict
+	}{
+		{"pg timestamptz", render.DialectPostgres, schema.Column{Type: schema.TypeTimestamp}, catalog.Column{Type: "timestamp with time zone"}, catalog.TypeSame},
+		{"pg timestamp without zone", render.DialectPostgres, schema.Column{Type: schema.TypeTimestamp}, catalog.Column{Type: "timestamp without time zone"}, catalog.TypeDiffers},
+		{"pg json is not jsonb", render.DialectPostgres, schema.Column{Type: schema.TypeJSON}, catalog.Column{Type: "json"}, catalog.TypeDiffers},
+		{"pg integer declared text", render.DialectPostgres, schema.Column{Type: schema.TypeText}, catalog.Column{Type: "integer"}, catalog.TypeDiffers},
+		{"mysql boolean", render.DialectMySQL, schema.Column{Type: schema.TypeBool}, catalog.Column{Type: "tinyint", ColumnType: "tinyint(1)"}, catalog.TypeSame},
+		{"mysql bigint", render.DialectMySQL, schema.Column{Type: schema.TypeBigInt}, catalog.Column{Type: "bigint", ColumnType: "bigint"}, catalog.TypeSame},
+		{"mysql int declared bigint", render.DialectMySQL, schema.Column{Type: schema.TypeBigInt}, catalog.Column{Type: "int", ColumnType: "int"}, catalog.TypeDiffers},
+		{"sqlite declared type", render.DialectSQLite, schema.Column{Type: schema.TypeText}, catalog.Column{Type: "text"}, catalog.TypeSame},
+		{"sqlite integer declared text", render.DialectSQLite, schema.Column{Type: schema.TypeText}, catalog.Column{Type: "integer"}, catalog.TypeDiffers},
+		{"raw is not judged", render.DialectPostgres, schema.Column{Raw: "varchar(20)"}, catalog.Column{Type: "integer"}, catalog.TypeNotCompared},
+		{"no type is not judged", render.DialectPostgres, schema.Column{}, catalog.Column{Type: "integer"}, catalog.TypeNotCompared},
+		{"engine without a table", "oracle", schema.Column{Type: schema.TypeText}, catalog.Column{Type: "integer"}, catalog.TypeNotCompared},
+	} {
+		if got := catalog.CompareType(c.engine, c.declared, c.live); got != c.want {
+			t.Errorf("%s: CompareType = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestOrderDifference_JudgesOnlyWhatIsStated pins the key-order rule: an
+// index that states no orders is not judged, an unstated direction is
+// ascending, and a NULLS placement is judged only when the catalogue reports
+// one, against Postgres's default for the direction.
+func TestOrderDifference_JudgesOnlyWhatIsStated(t *testing.T) {
+	desc := schema.KeyOrder{Direction: schema.Descending}
+	for _, c := range []struct {
+		name           string
+		declared, live schema.Index
+		wantD, wantL   []string
+	}{
+		{"no orders stated", schema.Index{Columns: []string{"a"}}, schema.Index{Columns: []string{"a"}, Orders: []schema.KeyOrder{desc}}, nil, nil},
+		{"same direction", schema.Index{Columns: []string{"a"}, Orders: []schema.KeyOrder{desc}}, schema.Index{Columns: []string{"a"}, Orders: []schema.KeyOrder{desc}}, nil, nil},
+		{"direction differs", schema.Index{Columns: []string{"a", "b"}, Orders: []schema.KeyOrder{{}, desc}}, schema.Index{Columns: []string{"a", "b"}}, []string{"b DESC"}, []string{"b ASC"}},
+		{"default nulls for desc", schema.Index{Columns: []string{"a"}, Orders: []schema.KeyOrder{desc}}, schema.Index{Columns: []string{"a"}, Orders: []schema.KeyOrder{{Direction: schema.Descending, Nulls: schema.NullsFirst}}}, nil, nil},
+		{"nulls differ", schema.Index{Columns: []string{"a"}, Orders: []schema.KeyOrder{desc}}, schema.Index{Columns: []string{"a"}, Orders: []schema.KeyOrder{{Direction: schema.Descending, Nulls: schema.NullsLast}}}, []string{"a DESC NULLS FIRST"}, []string{"a DESC NULLS LAST"}},
+	} {
+		d, l := catalog.OrderDifference(c.declared, c.live)
+		if !slices.Equal(d, c.wantD) || !slices.Equal(l, c.wantL) {
+			t.Errorf("%s: OrderDifference = %q, %q; want %q, %q", c.name, d, l, c.wantD, c.wantL)
+		}
+	}
+}
+
+// TestSameReferenceAndNormalAction pins how a foreign key's target and
+// actions compare: a bare declared name is the table in the default schema,
+// and an unstated action is NO ACTION in upper case.
+func TestSameReferenceAndNormalAction(t *testing.T) {
+	if !catalog.SameReference("widgets", "public.widgets", "public") {
+		t.Error("a bare name is the default schema's table")
+	}
+	if catalog.SameReference("widgets", "shop.widgets", "public") {
+		t.Error("a bare name is not another schema's table")
+	}
+	if !catalog.SameReference("shop.widgets", "shop.widgets", "public") {
+		t.Error("a qualified name is itself")
+	}
+	if got := catalog.NormalAction(""); got != schema.NoAction {
+		t.Errorf("NormalAction(\"\") = %q, want NO ACTION", got)
+	}
+	if got := catalog.NormalAction("cascade"); got != schema.Cascade {
+		t.Errorf("NormalAction(cascade) = %q, want CASCADE", got)
+	}
+}
