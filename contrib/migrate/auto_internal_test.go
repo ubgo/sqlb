@@ -73,7 +73,9 @@ func TestRefusedPlan_NamesEveryRefusalAndItsSentinels(t *testing.T) {
 // TestOpen_RefusesBeforeReadingAnything pins what a run refuses before it
 // uses a connection: no database, a NewerPolicy outside the three, an
 // invalid contribution, a hand-written migration with no name or no script
-// or a name used twice, and owners whose foreign keys reference each other.
+// or a name used twice, owners whose foreign keys reference each other, and
+// an entry of Config.Legacy AdoptLedger would refuse or that names an owner
+// no contribution has (a misspelt owner would adopt nothing it is judged by).
 // The database here would fail any statement, so a refusal that reached it
 // would show as another error.
 func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
@@ -100,6 +102,8 @@ func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
 		{"a migration with no name", db, cfg, []Contribution{noName}, ErrBadMigration},
 		{"a migration name used twice", db, cfg, []Contribution{twice}, ErrBadMigration},
 		{"a migration with no script", db, cfg, []Contribution{noScript}, ErrBadMigration},
+		{"a legacy ledger with no owner", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Table: "old_migrations"}}}, []Contribution{widgets()}, errBadLegacyLedger},
+		{"a legacy ledger of an owner no contribution has", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Owner: "acme/widget"}}}, []Contribution{widgets()}, errBadLegacyLedger},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if _, err := Auto(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {

@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +38,9 @@ func TestAdoptLedger_RefusesBeforeReadingAnything(t *testing.T) {
 		{"an engine with no ledger", Config{Dialect: render.Dialect(nil)}, LegacyLedger{Owner: "acme/widgets"}, ErrNoLedgerDialect, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := AdoptLedger(ctx, db, c.cfg, c.from)
+			cfg := c.cfg
+			cfg.Legacy = []LegacyLedger{c.from}
+			_, err := AdoptLedger(ctx, db, cfg)
 			if !errors.Is(err, c.want) || errors.Is(err, errUnexpected) || !strings.Contains(err.Error(), c.says) {
 				t.Errorf("AdoptLedger: %v, want %v saying %q", err, c.want, c.says)
 			}
@@ -99,5 +102,93 @@ func TestLegacyLedger_Adoptable(t *testing.T) {
 				t.Errorf("adoptable: %v %v, want %v saying %q", ok, err, c.want, c.says)
 			}
 		})
+	}
+}
+
+// TestAdoption_JudgesWithoutReadingOrWriting pins adoption, the judgement
+// planning counts rows as baseline by and adoptInTx records: in place only
+// the owner's migration rows, oldest first and once however many entries
+// name them; from a table each row of the owner, by when it ran, a row the
+// ledger holds with the same checksum skipped and with another one refused,
+// and a row two sources hold judged against the first.
+func TestAdoption_JudgesWithoutReadingOrWriting(t *testing.T) {
+	day := func(d int) time.Time { return time.Date(2026, 11, d, 10, 0, 0, 0, time.UTC) }
+	rows := []AppliedMigration{
+		{Owner: "acme/shop", Name: "0001_widgets", Checksum: "c1", AppliedAt: day(1), Kind: RowMigration},
+		{Owner: "acme/other", Name: "0001_other", Checksum: "o1", AppliedAt: day(1), Kind: RowMigration},
+		{Owner: "acme/shop", Name: "0002_orders", Checksum: "c2", AppliedAt: day(2), Kind: RowMigration},
+		{Owner: "acme/shop", Name: "0000_seed", Checksum: "c0", AppliedAt: day(1), Kind: RowBaseline},
+		{Owner: "acme/shop", Name: "state/1", Checksum: "s1", AppliedAt: day(3), Kind: RowState, Seq: 7},
+		{Owner: "acme/notes", Name: "0001_notes", Checksum: "n1", AppliedAt: day(1), Kind: RowBaseline, Seq: 3},
+	}
+	inPlace := legacySource{f: LegacyLedger{Owner: "acme/shop"}}
+	got, err := adoption(rows, []legacySource{inPlace, inPlace})
+	want := []AdoptedRow{
+		{Owner: "acme/shop", Name: "0001_widgets", Checksum: "c1", AppliedAt: day(1)},
+		{Owner: "acme/shop", Name: "0002_orders", Checksum: "c2", AppliedAt: day(2)},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("in place, named twice: %+v %v, want %+v", got, err, want)
+	}
+
+	at := func(d int) string { return day(d).Format(time.RFC3339) }
+	table := legacySource{f: LegacyLedger{Table: "notes_migrations", Owner: "acme/notes"}, rows: []LegacyRow{
+		{Owner: "acme/notes", Name: "0003_c", Checksum: "n3", AppliedAt: at(3)},
+		{Owner: "acme/notes", Name: "0001_notes", Checksum: "n1", AppliedAt: at(1)},
+		{Owner: "acme/tags", Name: "0001_tags", Checksum: "t1", AppliedAt: at(1)},
+		{Owner: "acme/notes", Name: "0002_b", Checksum: "n2", AppliedAt: at(2)},
+		{Owner: "acme/notes", Name: "0002_a", Checksum: "n2a", AppliedAt: at(2)},
+	}}
+	second := legacySource{f: LegacyLedger{Table: "notes_archive", Owner: "acme/notes"}, rows: []LegacyRow{
+		{Owner: "acme/notes", Name: "0002_b", Checksum: "n2", AppliedAt: at(2)},
+	}}
+	got, err = adoption(rows, []legacySource{table, second})
+	from := func(name, sum string, d int) AdoptedRow {
+		return AdoptedRow{Owner: "acme/notes", Name: name, Checksum: sum, AppliedAt: day(d), From: "notes_migrations"}
+	}
+	want = []AdoptedRow{from("0002_a", "n2a", 2), from("0002_b", "n2", 2), from("0003_c", "n3", 3)}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("from tables: %+v %v, want %+v", got, err, want)
+	}
+
+	changed := legacySource{f: table.f, rows: []LegacyRow{{Owner: "acme/notes", Name: "0001_notes", Checksum: "n1-edited", AppliedAt: at(1)}}}
+	if got, err := adoption(rows, []legacySource{table, changed}); !errors.Is(err, ErrChecksumMismatch) || got != nil ||
+		!strings.Contains(err.Error(), "acme/notes/0001_notes: the central ledger records checksum n1 and notes_migrations holds n1-edited") {
+		t.Errorf("a changed checksum: %+v %v", got, err)
+	}
+	errOld := errors.New("ran as another script")
+	refusing := legacySource{f: LegacyLedger{Table: "notes_migrations", Owner: "acme/notes", Translate: func(LegacyRow) (LegacyRow, error) { return LegacyRow{}, errOld }}, rows: table.rows}
+	if _, err := adoption(rows, []legacySource{refusing}); !errors.Is(err, errOld) {
+		t.Errorf("a Translate that refuses: %v", err)
+	}
+	if got, err := adoption(rows, []legacySource{{f: table.f}}); err != nil || len(got) != 0 {
+		t.Errorf("a table that is not there: %+v %v", got, err)
+	}
+}
+
+// TestAsAdopted_IsTheLedgerOnceAdopted pins the history a plan judges an
+// owner by before Auto adopts: rows converted in place read as baseline rows
+// with the detail adoption writes, copied rows follow as baseline rows, and
+// the ledger's rows themselves are left as they are.
+func TestAsAdopted_IsTheLedgerOnceAdopted(t *testing.T) {
+	at := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	rows := []AppliedMigration{
+		{Owner: "acme/shop", Name: "0001_widgets", Checksum: "c1", AppliedAt: at, Kind: RowMigration},
+		{Owner: "acme/other", Name: "0001_widgets", Checksum: "o1", AppliedAt: at, Kind: RowMigration},
+	}
+	got := asAdopted(rows, []AdoptedRow{
+		{Owner: "acme/shop", Name: "0001_widgets", Checksum: "c1", AppliedAt: at},
+		{Owner: "acme/notes", Name: "0001_notes", Checksum: "n1", AppliedAt: at, From: "notes_migrations"},
+	})
+	want := []AppliedMigration{
+		{Owner: "acme/shop", Name: "0001_widgets", Checksum: "c1", AppliedAt: at, Kind: RowBaseline, Detail: adoptedInPlace},
+		{Owner: "acme/other", Name: "0001_widgets", Checksum: "o1", AppliedAt: at, Kind: RowMigration},
+		{Owner: "acme/notes", Name: "0001_notes", Checksum: "n1", AppliedAt: at, Kind: RowBaseline, Detail: "adopted from notes_migrations"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("asAdopted:\n%+v\nwant\n%+v", got, want)
+	}
+	if rows[0].Kind != RowMigration {
+		t.Errorf("asAdopted wrote to the ledger's rows: %+v", rows[0])
 	}
 }

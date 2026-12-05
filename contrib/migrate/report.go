@@ -6,7 +6,8 @@ import (
 )
 
 // reporter writes Auto's lines to Config.Report: one per change applied or,
-// under DryRun, planned, one per finding, one per owner the release is older
+// under DryRun, planned, one per legacy row adopted or that would be, one
+// per finding, one per owner the release is older
 // for, and one at the end. Its zero value, a nil logger, writes nothing, so a
 // run without a Report pays for no formatting.
 type reporter struct{ log *slog.Logger }
@@ -23,6 +24,28 @@ func (r reporter) planned(ctx context.Context, c Change) {
 	if r.log != nil {
 		r.log.InfoContext(ctx, "migrate: would apply", "owner", c.Owner, "object", c.Object, "detail", c.Detail)
 	}
+}
+
+// adopted reports a row the run adopted from a legacy ledger.
+func (r reporter) adopted(ctx context.Context, a AdoptedRow) {
+	if r.log != nil {
+		r.log.InfoContext(ctx, "migrate: adopted", "owner", a.Owner, "name", a.Name, "from", adoptedFrom(a))
+	}
+}
+
+// wouldAdopt reports a row a dry run would adopt from a legacy ledger.
+func (r reporter) wouldAdopt(ctx context.Context, a AdoptedRow) {
+	if r.log != nil {
+		r.log.InfoContext(ctx, "migrate: would adopt", "owner", a.Owner, "name", a.Name, "from", adoptedFrom(a))
+	}
+}
+
+// adoptedFrom is where an adopted row comes from, as a report line says it.
+func adoptedFrom(a AdoptedRow) string {
+	if a.From == "" {
+		return "in place"
+	}
+	return a.From
 }
 
 // finding reports a finding: a refusal as a warning, anything left in place
@@ -55,5 +78,5 @@ func (r reporter) done(ctx context.Context, res Result, err error) {
 		r.log.ErrorContext(ctx, "migrate: stopped", "applied", len(res.Applied), "error", err)
 		return
 	}
-	r.log.InfoContext(ctx, "migrate: done", "applied", len(res.Applied), "findings", len(res.Findings), "older", len(res.Older))
+	r.log.InfoContext(ctx, "migrate: done", "applied", len(res.Applied), "adopted", len(res.Adopted), "findings", len(res.Findings), "older", len(res.Older))
 }

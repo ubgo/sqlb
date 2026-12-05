@@ -1,6 +1,7 @@
 package enginetest
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -139,7 +140,7 @@ func TestAdoptLedger_TheConsumerCanSwitch(t *testing.T) {
 		t.Fatalf("Auto before adoption: %v, want ErrUnknownMigration", err)
 	}
 
-	adopted, err := migrate.AdoptLedger(ctx, db, cfg, migrate.LegacyLedger{Owner: shopOwner})
+	adopted, err := adoptFrom(ctx, db, cfg, migrate.LegacyLedger{Owner: shopOwner})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +186,7 @@ func TestAdoptLedger_TheConsumerCanSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Adopting again, as the start path does on every start, finds nothing.
-	if again, err := migrate.AdoptLedger(ctx, db, cfg, migrate.LegacyLedger{Owner: shopOwner}); err != nil || len(again) != 0 {
+	if again, err := adoptFrom(ctx, db, cfg, migrate.LegacyLedger{Owner: shopOwner}); err != nil || len(again) != 0 {
 		t.Fatalf("a second adoption adopted %v: %v", again, err)
 	}
 
@@ -212,7 +213,7 @@ func TestAdoptLedger_RenamedIndexesAreRefused(t *testing.T) {
 	db, _ := olderShop(t, "widgets_sku_uq", "widgets_name_live")
 	ctx := t.Context()
 	cfg := migrate.Config{Dialect: pg.Dialect{}, Clock: fixedClock}
-	if _, err := migrate.AdoptLedger(ctx, db, cfg, migrate.LegacyLedger{Owner: shopOwner}); err != nil {
+	if _, err := adoptFrom(ctx, db, cfg, migrate.LegacyLedger{Owner: shopOwner}); err != nil {
 		t.Fatal(err)
 	}
 	before := centralRows(t, db)
@@ -286,7 +287,7 @@ func TestAdoptLedger_FromAnotherTable(t *testing.T) {
 		}
 
 		// A fresh install has no source table: nothing to adopt.
-		if got, err := migrate.AdoptLedger(ctx, db, cfg, libLedger("acme/widgets")); err != nil || len(got) != 0 {
+		if got, err := adoptFrom(ctx, db, cfg, libLedger("acme/widgets")); err != nil || len(got) != 0 {
 			t.Fatalf("adopting from a missing table: %v, %v", got, err)
 		}
 
@@ -305,7 +306,7 @@ func TestAdoptLedger_FromAnotherTable(t *testing.T) {
 			{Owner: "acme/widgets/tags", Name: "0001_tags", Checksum: migrate.Checksum(tags.Script), AppliedAt: time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC), From: source},
 		}
 		for i, owner := range []string{"acme/widgets", "acme/widgets/tags"} {
-			got, err := migrate.AdoptLedger(ctx, db, cfg, libLedger(owner))
+			got, err := adoptFrom(ctx, db, cfg, libLedger(owner))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -325,7 +326,7 @@ func TestAdoptLedger_FromAnotherTable(t *testing.T) {
 		}
 
 		// Again: every row is there with its checksum, so nothing.
-		if again, err := migrate.AdoptLedger(ctx, db, cfg, libLedger("acme/widgets"), libLedger("acme/widgets/tags")); err != nil || len(again) != 0 {
+		if again, err := adoptFrom(ctx, db, cfg, libLedger("acme/widgets"), libLedger("acme/widgets/tags")); err != nil || len(again) != 0 {
 			t.Fatalf("adopting twice adopted %v: %v", again, err)
 		}
 
@@ -354,7 +355,7 @@ func TestAdoptLedger_FromAnotherTable(t *testing.T) {
 		script["core/0001_notes"] = tags
 		mustExec(t, db, "UPDATE "+q(source)+" SET "+q("checksum")+" = "+e.d.Placeholder(1)+" WHERE "+q("name")+" = "+e.d.Placeholder(2), legacyChecksum(tags), "0001_notes")
 		before := ledgerRows(t, e, db, "al")
-		if _, err := migrate.AdoptLedger(ctx, db, cfg, libLedger("acme/widgets/tags"), libLedger("acme/widgets")); !errors.Is(err, migrate.ErrChecksumMismatch) {
+		if _, err := adoptFrom(ctx, db, cfg, libLedger("acme/widgets/tags"), libLedger("acme/widgets")); !errors.Is(err, migrate.ErrChecksumMismatch) {
 			t.Fatalf("adopting a changed checksum: %v, want ErrChecksumMismatch", err)
 		}
 		if got := ledgerRows(t, e, db, "al"); !slices.Equal(got, before) {
@@ -380,7 +381,7 @@ func TestAdoptLedger_InPlaceOnEveryEngine(t *testing.T) {
 		mine := migrate.Migration{Owner: "acme/widgets", Name: "0001_widgets", Script: created}
 		theirs := migrate.Migration{Owner: "acme/other", Name: "0001_nothing", Script: ddl.Script{{SQL: "SELECT 1", Transactional: true}}}
 		migratetest.FromScript(t, db, l.WithClock(fixedClock), mine, theirs)
-		got, err := migrate.AdoptLedger(ctx, db, cfg, migrate.LegacyLedger{Owner: "acme/widgets"})
+		got, err := adoptFrom(ctx, db, cfg, migrate.LegacyLedger{Owner: "acme/widgets"})
 		if err != nil || len(got) != 1 || got[0].Name != "0001_widgets" || got[0].Checksum != migrate.Checksum(mine.Script) || !got[0].AppliedAt.Equal(fixedClock()) {
 			t.Fatalf("adopted %+v: %v", got, err)
 		}
@@ -407,6 +408,13 @@ func TestAdoptLedger_InPlaceOnEveryEngine(t *testing.T) {
 			t.Fatalf("the bridge Ledger on the adopted owner: %v", err)
 		}
 	})
+}
+
+// adoptFrom is AdoptLedger with from as cfg.Legacy, for a case that adopts
+// one source at a time.
+func adoptFrom(ctx context.Context, db *sql.DB, cfg migrate.Config, from ...migrate.LegacyLedger) ([]migrate.AdoptedRow, error) {
+	cfg.Legacy = from
+	return migrate.AdoptLedger(ctx, db, cfg)
 }
 
 // mustExec runs one statement, failing the test on an error.

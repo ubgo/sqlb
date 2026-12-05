@@ -104,6 +104,10 @@ func (cs Changes) Text() string {
 type Result struct {
 	// Applied is every change applied, in order; empty under DryRun.
 	Applied Changes
+	// Adopted is every row the run adopted from Config.Legacy as a baseline
+	// row, in the order it adopted them; empty under DryRun, and once every
+	// row is adopted.
+	Adopted []AdoptedRow
 	// Findings is everything the run left in place and reported: objects no
 	// definition declares, retired objects, hand-written migrations whose
 	// script changed after they ran, and what differs at an owner this
@@ -138,8 +142,15 @@ type OwnerStatus struct {
 	// Unknown is every hand-written migration the ledger records for the
 	// owner that the contribution does not list, oldest first.
 	Unknown []AppliedMigration
-	// Applied is every ledger row of the owner, oldest first.
+	// Applied is every ledger row of the owner, oldest first, as the ledger
+	// holds it.
 	Applied []AppliedMigration
+	// Adopting is every row Config.Legacy's ledgers would adopt for the
+	// owner, which Auto adopts before it changes anything else for it: the
+	// adoption's dry run. The status already counts these rows as baseline
+	// rows, so a migration they record is neither Unknown nor Pending. Empty
+	// once adopted, and when the adoption is refused, which Refusal says.
+	Adopting []AdoptedRow
 	// Changed names every hand-written migration recorded with another
 	// checksum than its script has now; Auto reports it and leaves it as it
 	// ran.
@@ -152,6 +163,8 @@ type OwnerStatus struct {
 	// included.
 	Findings []Finding
 	// Refusal is the error Auto would stop with at this owner: ErrRefused,
-	// ErrNewerDatabase or ErrUnknownMigration; nil when Auto would run.
+	// ErrNewerDatabase, ErrUnknownMigration, or the error adopting its
+	// legacy ledgers would stop with (ErrChecksumMismatch, a Translate's
+	// error); nil when Auto would run.
 	Refusal error
 }

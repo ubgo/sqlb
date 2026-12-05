@@ -39,8 +39,13 @@ import (
 //     generation moved, so a run that stops part-way leaves the previous
 //     state recorded and the next run still sees every difference.
 //
+// An owner with old ledgers in Config.Legacy is planned with the rows they
+// would adopt counted as baseline already, and Auto adopts them, under the
+// lock, before step 4, then plans the owner again.
+//
 // PlanDB, Check and Inspect make the same plan and run nothing: no lock, no
-// ledger upgrade, no row. They plan every owner from one snapshot.
+// ledger upgrade, no row, no adoption. They plan every owner from one
+// snapshot.
 
 // Config is how a run reaches the database and what it may do there. Its
 // zero value is the default apart from Dialect, which a run needs: the
@@ -58,6 +63,20 @@ type Config struct {
 	// Ledger is the ledger table and its lock; the zero value is
 	// DefaultLedgerTable under the engine's default lock named after it.
 	Ledger LedgerConfig
+	// Legacy is the application's old ledgers, those its numbered
+	// migrations were recorded in, named once here for every call. Every row
+	// one of them would adopt counts as a baseline row of its owner, so
+	// Inspect, PlanDB and Check, run before anything was adopted, judge the
+	// owner as Auto will once it has: a migration the release no longer
+	// lists is history, not a newer release, and one it still lists is
+	// applied. They write nothing; OwnerStatus.Adopting lists what would be
+	// adopted. Auto adopts it for each owner before it changes anything
+	// else for that owner, and AdoptLedger adopts it alone. Each entry must
+	// name the owner of a contribution, since rows recorded under an owner
+	// no run judges were adopted for nothing. Keep an entry while any
+	// database may still hold rows it has not adopted: once adopted it costs
+	// one read per plan and writes nothing.
+	Legacy []LegacyLedger
 	// Direct is a pool that reaches Postgres without a transaction pooler.
 	// A Postgres change with a statement that cannot run in a transaction,
 	// CREATE INDEX CONCURRENTLY, runs on one of its connections under the
@@ -95,9 +114,10 @@ type Config struct {
 	// Result.Applied stays empty; Report says what would run.
 	DryRun bool
 	// Report receives one line per change applied (or, under DryRun, per
-	// change that would be), per finding, per owner this release is older
-	// for, and one when the run ends. Nil reports nothing. PlanDB, Check and
-	// Inspect return what they found and report nothing.
+	// change that would be), per legacy row adopted (or that would be), per
+	// finding, per owner this release is older for, and one when the run
+	// ends. Nil reports nothing. PlanDB, Check and Inspect return what they
+	// found and report nothing.
 	Report *slog.Logger
 	// Clock is the time a ledger row records as applied_at; nil is
 	// time.Now. A test passes a fixed clock to compare rows byte for byte.
@@ -140,16 +160,18 @@ var errNoDatabase = errors.New("migrate: a run needs a database, and the *sql.DB
 // table brought to its shape, then each owner, in foreign-key order, planned
 // and applied one change at a time, each change in a transaction of its own
 // with its ledger row where the engine allows it, and the owner's state
-// recorded last. Two processes starting together take turns change by change,
-// and the second finds the work done. It returns what it applied, what it
-// left in place and reported, and every owner for which this release is older
-// than the database.
+// recorded last; an owner with entries in Config.Legacy has their rows
+// adopted first. Two processes starting together take turns change by change,
+// and the second finds the work done. It returns what it applied and adopted,
+// what it left in place and reported, and every owner for which this release
+// is older than the database.
 //
 // It stops at the first owner it cannot bring to its definitions and returns
 // the error with what it applied before: ErrRefused for a refused plan,
 // ErrNewerDatabase or ErrUnknownMigration for a database a newer release
-// migrated (under Config.Newer), and the error of a change that failed, whose
-// transaction rolled back. Every change before the failure is applied and
+// migrated (under Config.Newer), ErrChecksumMismatch or a Translate's error
+// for a legacy ledger that cannot be adopted, and the error of a change that
+// failed, whose transaction rolled back. Every change before the failure is applied and
 // recorded, and a later run continues from there; nothing is retried.
 //
 // Under Config.DryRun it changes nothing and applies nothing, and reports
@@ -178,8 +200,9 @@ func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Resu
 // hand-written migration is listed, and the definitions are planned against
 // the database as it is before the migration runs, which Auto does not do:
 // Auto plans them again after the migration, so its plan may be shorter.
-// It returns the error Auto would stop with: ErrRefused, ErrNewerDatabase or
-// ErrUnknownMigration naming the owner. An owner this release is older than
+// It returns the error Auto would stop with: ErrRefused, ErrNewerDatabase,
+// ErrUnknownMigration or the error adopting its legacy ledgers would stop
+// with, naming the owner. An owner this release is older than
 // the database for has nothing in the plan.
 func PlanDB(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Changes, error) {
 	s, err := open(ctx, db, cfg, cs)
@@ -283,11 +306,32 @@ func open(ctx context.Context, db *sql.DB, cfg Config, cs []Contribution) (*sess
 	if err != nil {
 		return nil, err
 	}
+	if err := validLegacy(cfg.Legacy, l, owners); err != nil {
+		return nil, err
+	}
 	conn, err := l.pinConn(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("migrate: a connection for the run: %w", err)
 	}
 	return &session{cfg: cfg, ledger: l, owners: owners, conn: conn, runner: newRunner(l, conn, cfg), report: reporter{cfg.Report}}, nil
+}
+
+// validLegacy refuses an entry of Config.Legacy AdoptLedger would refuse,
+// and one whose owner no contribution in owners has.
+func validLegacy(legacy []LegacyLedger, l Ledger, owners []owned) error {
+	contributed := map[string]bool{}
+	for _, o := range owners {
+		contributed[o.c.Owner] = true
+	}
+	for _, f := range legacy {
+		if err := f.valid(l.table.Name); err != nil {
+			return err
+		}
+		if !contributed[f.Owner] {
+			return fmt.Errorf("%w: %s: Config.Legacy names an owner no contribution has, so its rows would be adopted under an owner no run judges", errBadLegacyLedger, f.Owner)
+		}
+	}
+	return nil
 }
 
 // close gives the run's connection back to its pool.
@@ -329,6 +373,10 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 		return err
 	}
 	for _, o := range s.owners {
+		// adopted is whether this run adopted the owner's legacy rows: once
+		// per owner, so a row a legacy ledger gains after it is counted by
+		// the plan and adopted by the next start.
+		adopted := false
 	planning:
 		for {
 			var p ownerPlan
@@ -345,6 +393,20 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 					return p.stop
 				}
 				break
+			}
+			// Adoption comes before anything else the owner's plan holds,
+			// and the owner is planned again from the adopted ledger.
+			if len(p.adopting) > 0 && !adopted {
+				adopted = true
+				rows, err := s.ledger.adoptInTx(ctx, s.conn, s.legacy(o), s.runner.appliedBy)
+				if err != nil {
+					return err
+				}
+				for _, a := range rows {
+					res.Adopted = append(res.Adopted, a)
+					s.report.adopted(ctx, a)
+				}
+				continue
 			}
 			// Hand-written migrations run first and alone: the definitions
 			// are planned only once the catalogue shows what they made.
@@ -383,6 +445,9 @@ func (s *session) dryRun(ctx context.Context, res *Result) error {
 	plans, err := s.plans(ctx)
 	for _, p := range plans {
 		s.keep(ctx, res, p)
+		for _, a := range p.adopting {
+			s.report.wouldAdopt(ctx, a)
+		}
 		for _, c := range p.pending() {
 			s.report.planned(ctx, c)
 		}
@@ -471,8 +536,12 @@ type ownerPlan struct {
 	// at is where the ledger stood when the plan read it: the runner applies
 	// the plan's first change only if it still stands there.
 	at fingerprint
-	// rows is the owner's ledger rows, oldest first.
+	// rows is the owner's ledger rows, oldest first, as the ledger holds
+	// them.
 	rows []AppliedMigration
+	// adopting is every row the owner's legacy ledgers would adopt, which
+	// the plan already counts as baseline rows.
+	adopting []AdoptedRow
 	// judged is the release's generation judged against the ledger's.
 	judged judgement
 	// unknown is every hand-written migration the ledger records for the
@@ -507,19 +576,35 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 		return ownerPlan{}, err
 	}
 	p := ownerPlan{o: o, at: fingerprintOf(rows)}
+	for _, r := range rows {
+		if r.Owner == owner {
+			p.rows = append(p.rows, r)
+		}
+	}
+	// history is the ledger as it reads once the owner's legacy ledgers are
+	// adopted: what the owner is judged by before Auto has adopted them.
+	history := rows
+	if legacy := s.legacy(o); len(legacy) > 0 {
+		sources, err := s.ledger.readLegacy(ctx, q, legacy)
+		if err != nil {
+			return ownerPlan{}, err
+		}
+		if p.adopting, p.stop = adoption(rows, sources); p.stop == nil {
+			history = asAdopted(rows, p.adopting)
+		}
+	}
 	listed := map[string]bool{}
 	for _, m := range o.c.Migrations {
 		listed[m.Name] = true
 	}
 	// recorded is every migration the ledger says ran for the owner: its own
-	// rows, and the baseline rows AdoptLedger made, which count as applied
-	// for a migration of the same name and are never judged unknown.
+	// rows, and the baseline rows adopting made or will make, which count as
+	// applied for a migration of the same name and are never judged unknown.
 	recorded := map[string]AppliedMigration{}
-	for _, r := range rows {
+	for _, r := range history {
 		if r.Owner != owner {
 			continue
 		}
-		p.rows = append(p.rows, r)
 		switch r.Kind {
 		case RowMigration:
 			recorded[r.Name] = r
@@ -530,7 +615,11 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 			recorded[r.Name] = r
 		}
 	}
-	p.judged, p.stop = judgeOwner(owner, rows, o.c.Generation, s.cfg.Newer)
+	judged, stop := judgeOwner(owner, rows, o.c.Generation, s.cfg.Newer)
+	p.judged = judged
+	if p.stop == nil {
+		p.stop = stop
+	}
 	p.older = p.judged.verdict == ownerOlder || len(p.unknown) > 0
 	if len(p.unknown) > 0 && p.stop == nil && s.cfg.Newer != NewerAllow {
 		p.stop = fmt.Errorf("%w: %s: the ledger records %s, which Contribution.Migrations does not list, so a newer release migrated the database; nothing changed for the owner", ErrUnknownMigration, owner, strings.Join(rowNames(p.unknown), ", "))
@@ -619,6 +708,17 @@ func (s *session) withoutDirect(owner string, changes []change) []Finding {
 	return out
 }
 
+// legacy is Config.Legacy's entries for owner o, in their order.
+func (s *session) legacy(o owned) []LegacyLedger {
+	var out []LegacyLedger
+	for _, f := range s.cfg.Legacy {
+		if f.Owner == o.c.Owner {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 // leftAsNewer is what an older release reports for an owner it changes
 // nothing for: every change its plan holds and every finding, as a report
 // that names both generations, so the difference the newer release made is
@@ -662,7 +762,7 @@ func (p ownerPlan) status() OwnerStatus {
 	return OwnerStatus{
 		Owner: p.o.c.Owner, Generation: p.o.c.Generation, Recorded: p.judged.recorded,
 		Newer: p.older, Breaking: p.judged.breaking, Unknown: p.unknown,
-		Applied: p.rows, Changed: p.changed, Pending: p.pending(), Findings: p.findings, Refusal: p.stop,
+		Applied: p.rows, Adopting: p.adopting, Changed: p.changed, Pending: p.pending(), Findings: p.findings, Refusal: p.stop,
 	}
 }
 

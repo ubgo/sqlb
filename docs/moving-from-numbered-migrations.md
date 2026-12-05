@@ -9,9 +9,11 @@ A module whose tables were made by numbered migrations, each run once through `m
 - [Step 1: declare the tables the migrations made](#step-1-declare-the-tables-the-migrations-made)
 - [Step 2: prove the declaration equals the migrations](#step-2-prove-the-declaration-equals-the-migrations)
 - [Step 3: deploy the bridge first](#step-3-deploy-the-bridge-first)
-- [Step 4: adopt, then Auto, on every start](#step-4-adopt-then-auto-on-every-start)
+- [Step 4: name the old ledger once, in Config.Legacy](#step-4-name-the-old-ledger-once-in-configlegacy)
+- [Step 5: a status gate before migrating](#step-5-a-status-gate-before-migrating)
 - [A ledger table of the module's own](#a-ledger-table-of-the-modules-own)
 - [What adoption does to the ledger](#what-adoption-does-to-the-ledger)
+- [Rolling deploys, half-adopted ledgers and changed checksums](#rolling-deploys-half-adopted-ledgers-and-changed-checksums)
 - [What the switch does not do yet](#what-the-switch-does-not-do-yet)
 
 ## Before
@@ -50,17 +52,16 @@ func Contribution() migrate.Contribution {
 	return migrate.Contribution{Owner: "acme/shop", Generation: 1, Tables: []migrate.Table{widgets, orders}}
 }
 
+// config names the old ledger once; every call reads it from here.
+var config = migrate.Config{Dialect: pg.Dialect{}, Legacy: []migrate.LegacyLedger{{Owner: "acme/shop"}}}
+
 func start(ctx context.Context, db *sql.DB) error {
-	cfg := migrate.Config{Dialect: pg.Dialect{}}
-	if _, err := migrate.AdoptLedger(ctx, db, cfg, migrate.LegacyLedger{Owner: "acme/shop"}); err != nil {
-		return err
-	}
-	_, err := migrate.Auto(ctx, db, cfg, Contribution())
+	_, err := migrate.Auto(ctx, db, config, Contribution())
 	return err
 }
 ```
 
-On the first start `AdoptLedger` turns the five rows into baseline rows and `Auto` finds nothing to change: it records the owner's state and returns. Every later start adopts nothing and applies nothing. The next change to the schema is a change to the declaration and a raised `Generation`, and `Auto` makes it.
+On the first start `Auto` turns the five rows into baseline rows, finds nothing to change, records the owner's state and returns. Every later start adopts nothing and applies nothing. The next change to the schema is a change to the declaration and a raised `Generation`, and `Auto` makes it.
 
 ## Step 1: declare the tables the migrations made
 
@@ -119,13 +120,9 @@ func TestShop_SwitchChangesNothing(t *testing.T) {
 	}
 	migratetest.FromScript(t, db, old, migrations()...)
 
-	cfg := migrate.Config{Dialect: pg.Dialect{}}
-	if _, err := migrate.AdoptLedger(t.Context(), db, cfg, migrate.LegacyLedger{Owner: "acme/shop"}); err != nil {
-		t.Fatal(err)
-	}
-	res, err := migrate.Auto(t.Context(), db, cfg, Contribution())
-	if err != nil || len(res.Applied) != 0 || len(res.Findings) != 0 {
-		t.Fatalf("the switch applied\n%sand found %v: %v", res.Applied.Text(), res.Findings, err)
+	res, err := migrate.Auto(t.Context(), db, config, Contribution())
+	if err != nil || len(res.Adopted) != 5 || len(res.Applied) != 0 || len(res.Findings) != 0 {
+		t.Fatalf("the switch adopted %v, applied\n%sand found %v: %v", res.Adopted, res.Applied.Text(), res.Findings, err)
 	}
 }
 ```
@@ -146,15 +143,44 @@ Both releases must also take the same lock. `Config.Ledger.Lock.Name` defaults t
 cfg := migrate.Config{Dialect: pg.Dialect{}, Ledger: migrate.LedgerConfig{Lock: migrate.LockConfig{Name: "acme/shop"}}}
 ```
 
-## Step 4: adopt, then Auto, on every start
+## Step 4: name the old ledger once, in Config.Legacy
 
-`AdoptLedger` runs before `Auto` on every start: on the first it converts the rows, on every later one it finds nothing and returns an empty list. Without it `Auto` refuses, because the module no longer lists the migrations its rows name, and a migration in the ledger that the code does not list is how a newer release is recognised:
+`Config.Legacy` lists the ledgers the module's numbered migrations were recorded in; `migrate.LegacyLedger{Owner: "acme/shop"}`, with no `Table`, is the owner's own rows in the central ledger. Every call reads it there: `Auto`, `PlanDB`, `Check`, `Inspect` and `AdoptLedger`. Without it `Auto` refuses, because the module no longer lists the migrations its rows name, and a migration in the ledger that the code does not list is how a newer release is recognised:
 
 ```text
 migrate: the database has a migration this code does not know: acme/shop: the ledger records acme/shop/0001_widgets, acme/shop/0002_widgets_sku, acme/shop/0003_orders, acme/shop/0004_widgets_deleted_at, acme/shop/0005_orders_status, which Contribution.Migrations does not list, so a newer release migrated the database; nothing changed for the owner
 ```
 
+With it, `Auto` adopts the rows first: for each owner with an entry, before it changes anything else for that owner, it turns the rows the entry would adopt into baseline rows, under the ledger's lock in one transaction, and plans the owner again from the adopted ledger. `Result.Adopted` lists each row it adopted, and `Config.Report` gets one `migrate: adopted` line per row. A start that finds nothing to adopt takes no lock and writes nothing for it, so the entry can stay as long as any database may still hold rows it has not adopted; once every database is adopted it costs one read per plan. Each entry must name the owner of a contribution, so a misspelt owner is refused before the database is read rather than adopting nothing.
+
 A module may keep listing some of its migrations in `Contribution.Migrations` for a while: a baseline row counts as applied for a migration of the same name, so `Auto` does not run it again, and its checksum is not compared, since a baseline was verified when it was adopted.
+
+`migrate.AdoptLedger(ctx, db, config)` is the same adoption alone, for every entry at once in one transaction: for a release job that adopts as a step of its own. A start path that calls `Auto` does not need it.
+
+## Step 5: a status gate before migrating
+
+An application that gates its start on status before it migrates (refuse to start when the database is newer than this release, then migrate) reads `Inspect` before anything has been adopted. Every status call counts the rows `Config.Legacy` would adopt as baseline rows already, and writes nothing: `Inspect`, `PlanDB`, `Check` and `Auto` under `DryRun` judge the owner as `Auto` will once it has adopted, so the gate passes on the database the numbered migrations made, with no count of the old migrations anywhere in the code:
+
+```go
+func start(ctx context.Context, db *sql.DB) error {
+	statuses, err := migrate.Inspect(ctx, db, config, Contribution())
+	if err != nil {
+		return err
+	}
+	for _, st := range statuses {
+		if st.Refusal != nil {
+			return st.Refusal
+		}
+		if st.Newer {
+			return fmt.Errorf("%s: the database is newer than this release", st.Owner)
+		}
+	}
+	_, err = migrate.Auto(ctx, db, config, Contribution())
+	return err
+}
+```
+
+`OwnerStatus.Adopting` is the adoption's dry run: every row `Auto` would adopt for the owner, with where it comes from (`From`, empty in place). The rows are not in `Pending` or in `PlanDB`'s `Changes`, which hold changes to the schema: an adoption changes only the ledger, so `Check`, the gate for servers that do not migrate, passes on a database whose tables are already what the release declares, adopted or not. `OwnerStatus.Applied` is the ledger as it is, so before adoption it still shows the five rows as migrations. A dry run reports one `migrate: would adopt` line per row.
 
 ## A ledger table of the module's own
 
@@ -174,19 +200,21 @@ translate := func(r migrate.LegacyRow) (migrate.LegacyRow, error) {
 	}
 	return migrate.LegacyRow{Owner: "acme/widgets", Name: r.Name, Checksum: migrate.Checksum(m.Script), AppliedAt: at.Format(time.RFC3339)}, nil
 }
-_, err := migrate.AdoptLedger(ctx, db, cfg, migrate.LegacyLedger{Table: "widgets_migrations", Owner: "acme/widgets", Translate: translate})
+config := migrate.Config{Dialect: pg.Dialect{}, Legacy: []migrate.LegacyLedger{{Table: "widgets_migrations", Owner: "acme/widgets", Translate: translate}}}
 ```
 
-A row `Translate` gives another owner is not adopted under this `LegacyLedger`, so a table that holds several owners' rows is adopted with one `LegacyLedger` per owner, the same table and translator in each. An error from `Translate` stops the adoption, and nothing is recorded.
+A row `Translate` gives another owner is not adopted under this `LegacyLedger`, so a table that holds several owners' rows is adopted with one `LegacyLedger` per owner, the same table and translator in each. An error from `Translate` is a refusal of the owner, as a changed checksum is (below). `Translate` runs on every plan while an entry has rows to adopt, so it must give the same row each time it is handed one.
+
+The table's rows count as applied in every status call too: a migration the module still lists, and that the table records, is not pending before the adoption, where without the entry it would read as pending and `Auto` would run it a second time.
 
 ## What adoption does to the ledger
 
-Everything happens under the ledger's lock, in one transaction, after the ledger table is brought to its current shape, so two processes starting together adopt each row once and `Auto` never sees half an adoption.
+Everything happens under the ledger's lock, in one transaction, after the ledger table is brought to its current shape, so two processes starting together adopt each row once and a plan never sees half an adoption. `Auto` adopts one owner's entries per transaction, just before it plans that owner's changes; `AdoptLedger` adopts every entry in one.
 
 - **In place** (`Table` empty): each of the owner's migration rows gets the kind `baseline` and the detail `adopted in place`. Its name, checksum, `applied_at`, sequence and generation stay, so the ledger's order is unchanged and anything that reads the original four columns sees the same rows.
 - **From a table**: each row is inserted as kind `baseline` with the next sequence number, oldest first, no generation, and the detail `adopted from <table>`. A row the central ledger already holds with the same checksum is skipped; with another checksum the adoption stops with `migrate.ErrChecksumMismatch`, naming both checksums, and nothing at all is recorded.
 
-`AdoptLedger` returns each row it recorded as an `AdoptedRow`: owner, name, checksum, when it ran, and `From`, the table it came from, empty in place. After the first `Auto` the example's ledger reads:
+`Result.Adopted`, `AdoptLedger` and `OwnerStatus.Adopting` give each row as an `AdoptedRow`: owner, name, checksum, when it ran, and `From`, the table it came from, empty in place. After the first `Auto` the example's ledger reads:
 
 | owner | name | kind | generation | detail |
 |---|---|---|---|---|
@@ -197,10 +225,18 @@ Everything happens under the ledger's lock, in one transaction, after the ledger
 | acme/shop | 0005_orders_status | baseline | | adopted in place |
 | acme/shop | state/1 | state | 1 | state: 2 tables |
 
+## Rolling deploys, half-adopted ledgers and changed checksums
+
+- **Two releases during a rolling deploy.** The release that still runs `Ledger.Apply` (on the bridge, step 3) counts a baseline row as applied, so it keeps starting whether or not the new release has adopted yet. Two processes of the new release starting together take the ledger's lock in turn: the first adopts, the second judges again under the lock, finds every row there and adopts nothing.
+- **A half-adopted ledger.** Rows a legacy ledger gains after an adoption (an old release that recorded one more row in its own table) are counted as baseline by every status call and adopted by the next start, alone; rows already adopted are skipped. `Auto` adopts once per owner per run, so a row that appears while it runs is the next start's.
+- **A changed checksum.** A row of a legacy table whose checksum differs from the row the central ledger holds under the same name means the history disagrees with itself. It refuses the owner in every call, with `migrate.ErrChecksumMismatch` naming both checksums: `Inspect` sets that owner's `Refusal` and goes on to the next owner, `PlanDB` and `Check` return it, and `Auto` stops at that owner, every owner before it applied, nothing of that owner adopted or changed. A `Translate` error is the same.
+
 ## What the switch does not do yet
 
 - **Renames.** A declaration whose index or constraint names differ from the database's is refused; declare the live names.
 - **Raw types are not compared.** A column declared with `ddl.RawType` (a `varchar(64)`, a `numeric(12,2)`) is not checked against the live type, so a declaration that spells it differently from the database passes. Columns with a portable type are compared strictly.
 - **Only additions and index changes are made.** After the switch `Auto` creates tables and adds columns, and on Postgres adds, rebuilds and replaces indexes; every other difference is refused with what to do. The [contrib/migrate README](../contrib/migrate/README.md#auto-mode) lists what it changes and what it refuses.
+
+`TestStatusBeforeAdoption_AGatedStartSwitches` is step 5 on the same database, on Postgres 17 and 18: the gate refuses without `Config.Legacy`; with it `Inspect` lists the five rows in `Adopting` and nothing unknown or pending, `PlanDB` is empty, `Check` and a dry run pass, and none of them writes to the ledger; the gated start adopts the five rows and writes the table above; the second start writes nothing; and the older release still starts. `TestStatusBeforeAdoption_FromAnotherTable`, on every engine, counts a library's own table as applied while the library still lists its migration, adopts a row the table gains later on its own, and refuses a changed checksum in every call with nothing recorded.
 
 The milestone this page describes is `TestAdoptLedger_TheConsumerCanSwitch` in `contrib/migrate/enginetest`, run on Postgres 17 and 18: the five migrations through `Ledger.Apply`, `Auto` refusing before adoption, adoption in place, one state row and nothing else, a second start writing nothing, and the older release's `Ledger` with `RefuseUnknown` still starting. `TestAdoptLedger_RenamedIndexesAreRefused` builds the same database with two index names changed and requires the refusal above.
