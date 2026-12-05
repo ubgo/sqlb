@@ -21,6 +21,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Engines](#engines)
 - [Checksums](#checksums)
 - [Generations](#generations)
+- [Contributions](#contributions)
 - [Why this is a separate module](#why-this-is-a-separate-module)
 
 ## Deliberately narrow
@@ -42,7 +43,7 @@ script, err := migrate.Install(
 )
 ```
 
-A `migrate.Table` is anything with `Build` and `Describe`, which `pg.CreateTable(...)`, `sqlite.CreateTable(...)` and `mysql.CreateTable(...)` all are once they have a column. Each `Contribution` names its owner. The order is `schema.Set.Sorted` over the descriptions, so it is deterministic and cycle-checked. A table two contributors both create is refused with `schema.ErrDuplicateTable`, naming both owners. A foreign key to a table no contribution creates is refused with `schema.ErrMissingTable`, because `Install` is for a whole database installed together. A nil entry in `Tables` is `migrate.ErrNilTable` naming its owner, not a panic, and a statement whose `Build` fails cannot be described, so it fails `Install` with `Build`'s error. A foreign key to a table in a schema, `auth.users`, resolves to exactly that table. The same contributions in any order give the same script.
+A `migrate.Table` is anything with `Build` and `Describe`, which `pg.CreateTable(...)`, `sqlite.CreateTable(...)` and `mysql.CreateTable(...)` all are once they have a column. Each `Contribution` names its owner. The order is `schema.Set.Sorted` over the descriptions, so it is deterministic and cycle-checked. A table two contributors both create is refused with `schema.ErrDuplicateTable`, naming both owners. A foreign key to a table no contribution creates is refused with `schema.ErrMissingTable`, because `Install` is for a whole database installed together. A nil entry in `Tables` is `migrate.ErrNilTable` naming its owner, not a panic, and a statement whose `Build` fails cannot be described, so it fails `Install` with `Build`'s error. A foreign key to a table in a schema, `auth.users`, resolves to exactly that table. The same contributions in any order give the same script. `Install` reads each contribution's `Owner` and `Tables` only; the other fields ([Contributions](#contributions)) describe a database that already exists and its history, which a fresh install has none of, so they are ignored rather than refused.
 
 This is the converged form: the table is declared once, as DDL, and the description that orders it is derived from that DDL rather than written beside it. `Plan`, below, is the older form that starts from a hand-written `schema.Set`. [Declare a table once](../../docs/declare-once.md) walks a whole library through it, with a run-time table prefix, numbered migrations on the ledger and adopting databases that hand-written `CREATE TABLE IF NOT EXISTS` strings created.
 
@@ -390,9 +391,10 @@ schema "app" table "orders" index "orders_recent" orders [{direction "DESC" null
 - Tables are sorted by schema then name, and columns, indexes, foreign keys, checks and engine indexes by name, so declaration order does not matter. List values (key columns, referenced columns) keep their order, because there it is meaning.
 - An unnamed index or foreign key is written as `index #1`, `#2` after sorting the unnamed ones by their own lines, so two of them never read as one. Two tables, columns, or named indexes or foreign keys of one name are refused.
 - A table's `Alias` is not encoded: it names the table in queries and is not part of what the database holds.
+- An owner's rename and retirement hints ([Contributions](#contributions)) are lines at the path of the object they are about: `renamed_from ["name"]` after the object's own fields, listing every old name sorted, and `retired true` alone at the path of an object no longer declared, sorted among the declared objects of its kind (a retired constraint, whose kind is gone with it, under `constraint` after the checks). An owner with no hints writes none, which is why adding them moved no existing checksum; `v1-hints.txt` pins them.
 - A column's `Identity` and `Collation` are a line each, and its `Generated` is one line with a braced value, `generated {expr "(\"n\" * 2)" stored true}`, so a column's generation is added or removed as a whole. A check is `check "<name>" expr "<predicate>"`; an engine index, which `schema` describes by name alone, is `engine_index "<name>" declared true`, so it still leaves a line.
 
-The tests pin the format byte for byte against fixtures in `testdata/canonical`: `v1-frozen.txt` may never change, `v1-full.txt` only gains lines as `schema` gains fields, and `v1-minimal.txt` covers zero values. A test reflects over `schema.Table`, `Column`, `Index`, `KeyOrder`, `ForeignKey`, `Generated`, `Check` and `EngineIndexRef` and fails on any field that is neither encoded nor listed as skipped with a reason.
+The tests pin the format byte for byte against fixtures in `testdata/canonical`: `v1-frozen.txt` may never change, `v1-full.txt` only gains lines as `schema` gains fields, and `v1-minimal.txt` covers zero values, and `v1-hints.txt` a hint of every kind. A test reflects over `schema.Table`, `Column`, `Index`, `KeyOrder`, `ForeignKey`, `Generated`, `Check` and `EngineIndexRef` and fails on any field that is neither encoded nor listed as skipped with a reason.
 
 ## Generations
 
@@ -445,6 +447,54 @@ func TestGenerations(t *testing.T) {
 - Lines are keyed by owner and engine, so one file serves a library tested on several engines; a call rewrites only its own engine's lines, and must pass every contribution the file records for that engine.
 
 **Tests.** `judgeOwner`, the rule, is a pure function, tested in fifteen cases under each of the three policies: no rows, rows without a generation, the same generation, a higher one, a lower one after additive rows, after a breaking row, with a breaking row only at its own generation, a run that stopped before its state row, another owner's newer rows, and four releases around an A to B to A history. A policy outside the three is refused. On Postgres 17 and 18, SQLite and MySQL 8.4 the engine tests apply a change and then the owner's state, refuse a state planned before the change, read the state row back with SQL of their own (name, seq, generation, checksum equal to `StateChecksum` and to the SHA-256 of the stored encoding, no effect), then write by hand what a newer release would, an additive change and a breaking one with its detail, and judge the owner at each generation under each policy from the rows each engine returns. `Ledger.ApplyTestState` and `Ledger.JudgeTestOwner` are how those tests reach the writer and the rule; like `ApplyTestChange` they go when the planner's call runs. `migratetest`'s own tests write a record, refuse a changed state and a lowered generation with the variable set, keep each engine's lines apart, drop an owner no longer contributed, and refuse malformed input. Each guard was verified by breaking it with the packages still compiling: `<` made `<=` in either comparison, the effect ignored, the highest generation read from state rows only, the state row named or checksummed as a change, and the helper writing without the variable or recording a changed state each fail a named test.
+
+## Contributions
+
+A library hands the application one `Contribution`; the application passes every contribution to one run, so two runs never judge one owner against different sets. Beside `Owner`, `Tables` and `Generation` it carries what the definitions alone cannot say:
+
+```go
+func Contribution() migrate.Contribution {
+	return migrate.Contribution{
+		Owner:      "acme/widgets",
+		Generation: 3,
+		Tables:     []migrate.Table{widgetsTable},
+		Engines:    []migrate.Engine{migrate.EnginePostgres, migrate.EngineSQLite},
+		Requires:   []string{"pg_trgm"},
+		Migrations: []migrate.Migration{{Name: "0001_backfill_titles", Script: backfill}},
+		Renames: []migrate.Rename{
+			migrate.RenameColumn(Title, "name"),
+			migrate.RenameIndex(widgetsByTitle, "widgets_by_name"),
+		},
+		Retired: []migrate.Retirement{migrate.RetireTable(sqlb.Table{Name: "widget_tags"})},
+	}
+}
+```
+
+- `Engines` lists the engines the tables are written for, from the closed set `EnginePostgres`, `EngineSQLite` and `EngineMySQL`; empty means every engine.
+- `Requires` names the extensions the tables need. The application declares each extension once, with its schema and version, and the run checks every required name against that; a library never installs one itself.
+- `Migrations` are the owner's hand-written migrations, run before its definitions and recorded in the same ledger as `Ledger.Apply` records them. A migration's `Owner` is empty, meaning the contribution's, or equal to it.
+- `Renames` say which declared object had another name, since a plan never guesses one: `RenameTable(to, from)`, `RenameColumn(to, from)`, `RenameIndex(to, from)` and `RenameConstraint(to, from)`. Each takes the declared object itself, the `sqlb.Table`, the `Col[T]` the queries use, the index builder the table carries (any `NamedIndex`: a value with `IndexName` and `ClauseTable`, as every engine's `CREATE INDEX` builder is) or the `ddl.TableConstraint`, so the new name cannot be misspelt; the old name is a string because nothing declares it any more.
+- `Retired` names objects the owner declared once and no longer declares: `RetireTable(t)`, `RetireColumn(t, name)`, `RetireIndex(t, name)` and `RetireConstraint(c)`. A retired object may be dropped only when the application allows drops; one that is simply missing from the definitions is never dropped.
+
+Renames and retirements are part of the owner's state ([Checksums](#checksums)), so adding one is a change of definitions and needs a new generation, which `migratetest.Generations` enforces.
+
+**Validation.** Before a run uses a connection it checks every contribution against the run's `Config.Dialect` and reports every refusal at once, each naming the owner and the object (`migrate: refused acme/widgets: table "widgets" column "Note": the name "Note" must be lower case`). It refuses:
+
+- a dialect other than Postgres, SQLite and MySQL, and a table that is nil or does not describe itself;
+- an empty owner, the owner `app` (reserved for the rows the run writes for the application's own extensions), and an owner two contributions share;
+- a generation below 1;
+- an engine outside the closed set, and a run on an engine a contribution's `Engines` leaves out;
+- a table written for another engine than the run's, or one that cannot say which engine it is written for (every `CREATE TABLE` builder says, through `Dialect()`), since its defaults and predicates are text in its own dialect;
+- a name with an upper-case letter, since engines fold case differently;
+- a name longer than the engine keeps, Postgres 63 bytes, MySQL 64 characters, SQLite no limit, an index's temporary name `<name>_sqlb_new` included, because Postgres truncates a longer name with only a notice and the run would then plan it again every time;
+- an unnamed index or foreign key, because a plan matches them by name;
+- a table or index name another table or index in the same schema has, in any contribution;
+- a retirement of an object still declared, or on a table the owner does not declare, and a foreign key of any owner to a retired table;
+- a rename whose new name the owner does not declare, whose old name it still declares, or that renames an object to its own name;
+- a migration whose `Owner` is another owner;
+- a table that builds an index `CONCURRENTLY` with `IF NOT EXISTS`, which would skip the invalid index a failed concurrent build leaves, on every later run. It reads the statements the table builds, so it holds for any `Table`.
+
+Validation has no exported entry point yet: the run that calls it is the auto mode this module is growing. Its tests hold one refusal case or more per rule, each naming the owner and the object, and a detector walks the list of rules and fails on a rule with no case.
 
 ## Why this is a separate module
 

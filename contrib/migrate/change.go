@@ -8,6 +8,7 @@ import (
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/render"
 )
 
 // A change is one step the migrator takes to bring an owner's tables to their
@@ -86,13 +87,20 @@ const (
 	replan
 )
 
-// Config is how a run reaches the database and how long a change may wait
-// for a table's lock. Its zero value is the default: no direct connection and
-// a lock_timeout of DefaultLockTimeout.
+// Config is the database a run is for, how it reaches it and how long a
+// change may wait for a table's lock. Its zero value is the default apart
+// from Dialect, which a run needs: no direct connection and a lock_timeout of
+// DefaultLockTimeout.
 //
-// It holds the fields the change runner reads; the planner and the run that
-// call it complete it.
+// It holds the fields validation and the change runner read; the planner and
+// the run that call them complete it.
 type Config struct {
+	// Dialect is the database's dialect, Postgres, SQLite or MySQL.
+	// Validation refuses a table written for another, because its defaults
+	// and predicates are text in its own dialect and would be compared and
+	// recorded under the wrong engine, and refuses a run with any other
+	// engine, which has no ledger.
+	Dialect render.Dialect
 	// Direct is a pool that reaches Postgres without a transaction pooler.
 	// A Postgres change with a statement that cannot run in a transaction,
 	// CREATE INDEX CONCURRENTLY, runs on one of its connections under the

@@ -1,0 +1,25 @@
+sqlb-def 1
+engine "postgres"
+table "audit" retired true
+table "widgets" column "id" type "bigint"
+table "zz_old" retired true
+schema "app" table "order_notes" retired true
+schema "app" table "orders" renamed_from ["purchases"]
+schema "app" table "orders" column "a_first" retired true
+schema "app" table "orders" column "id" type "bigint"
+schema "app" table "orders" column "legacy" retired true
+schema "app" table "orders" column "title" type "text"
+schema "app" table "orders" column "title" renamed_from ["label" "name"]
+schema "app" table "orders" index "orders_by_day" retired true
+schema "app" table "orders" index "orders_by_title" columns ["title"]
+schema "app" table "orders" index "orders_by_title" renamed_from ["orders_title_idx"]
+schema "app" table "orders" index "orders_code_key" columns ["title"]
+schema "app" table "orders" index "orders_code_key" unique true
+schema "app" table "orders" index "orders_code_key" renamed_from ["orders_code_uniq"]
+schema "app" table "orders" foreign_key "orders_widget_fk" columns ["id"]
+schema "app" table "orders" foreign_key "orders_widget_fk" ref_table "widgets"
+schema "app" table "orders" foreign_key "orders_widget_fk" ref_columns ["id"]
+schema "app" table "orders" foreign_key "orders_widget_fk" renamed_from ["orders_widgets_fk"]
+schema "app" table "orders" check "orders_id_ok" expr "\"id\" > 0"
+schema "app" table "orders" check "orders_id_ok" renamed_from ["orders_id_check"]
+schema "app" table "orders" constraint "orders_old_ck" retired true

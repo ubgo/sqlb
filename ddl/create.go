@@ -148,6 +148,16 @@ func (c *CreateTableReady[D]) Clause(cs ...TableClause[D]) *CreateTableReady[D] 
 // CREATE TABLE into a larger script, as SQLite's table rebuild does.
 func (c *CreateTableReady[D]) Table() expr.Table { return c.core.table }
 
+// Dialect is the dialect the statement was started with, the value NewCreateTable
+// (or an engine's CreateTable) was given. It returns render.Dialect rather than
+// D because its caller holds the statement behind an interface that cannot name
+// D: contrib/migrate takes every table as a Build-and-Describe value and refuses
+// one written for another engine than the database it runs against, since its
+// defaults and predicates are text in this dialect. A statement started with a
+// runtime dialect (D is render.Dialect) gives back the value it was given; a
+// zero statement gives back D's zero value, nil for that form.
+func (c *CreateTableReady[D]) Dialect() render.Dialect { return c.core.dialect }
+
 // The four readers below give back the parts of the statement, so a caller
 // that must render other statements from what the author declared, such as
 // contrib/migrate's planner writing ADD COLUMN or ADD CONSTRAINT for a table

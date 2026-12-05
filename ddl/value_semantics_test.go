@@ -10,6 +10,7 @@ import (
 
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/dialect/postgres"
+	"github.com/ubgo/sqlb/dialect/sqlite"
 	"github.com/ubgo/sqlb/render"
 )
 
@@ -255,6 +256,25 @@ func TestCreateTableReady_ReadersReturnCopies(t *testing.T) {
 	}
 	if got := b.CarriedIndexes()[0].IndexName(); got != "users_id" {
 		t.Errorf("CarriedIndexes after a write: %q, want users_id", got)
+	}
+}
+
+// TestCreateTableReady_DialectIsTheOneGiven pins that Dialect gives back the
+// dialect the statement started with, for a typed dialect, for a runtime one
+// holding another engine, and through every derivation, since contrib/migrate
+// reads it to refuse a table written for another engine than its database.
+func TestCreateTableReady_DialectIsTheOneGiven(t *testing.T) {
+	if got := render.DialectName(baseReady().Column(ddl.Column(stat)).Dialect()); got != render.DialectPostgres {
+		t.Errorf("typed: Dialect names %q, want postgres", got)
+	}
+	var d render.Dialect = sqlite.Dialect{}
+	rt := ddl.NewCreateTable(d, users).Column(ddl.Column(id)).IfNotExists()
+	if got := rt.Dialect(); got != d {
+		t.Errorf("runtime: Dialect = %#v, want the value given", got)
+	}
+	var z ddl.CreateTableReady[render.Dialect]
+	if z.Dialect() != nil {
+		t.Errorf("zero runtime statement: Dialect = %#v, want nil", z.Dialect())
 	}
 }
 

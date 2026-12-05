@@ -133,7 +133,7 @@ Executed in each driver module: the table installed twice, the unique index enfo
 
 ## Reading a table's parts
 
-A complete `CREATE TABLE` gives back what it was built from: `ColumnSpecs()` its columns, `Constraints()` its universal constraints, `TableClauses()` its engine clauses and `CarriedIndexes()` the indexes it carries, each in the order given. They exist for a tool that renders other statements from the table an application declares, such as `contrib/migrate` writing an `ADD COLUMN` for a column the live table lacks, so the statement it writes uses the author's own typed values instead of re-deriving SQL text. They decide nothing: what to write stays with the caller (ADR-0003).
+A complete `CREATE TABLE` gives back what it was built from: `ColumnSpecs()` its columns, `Constraints()` its universal constraints, `TableClauses()` its engine clauses and `CarriedIndexes()` the indexes it carries, each in the order given. They exist for a tool that renders other statements from the table an application declares, such as `contrib/migrate` writing an `ADD COLUMN` for a column the live table lacks, so the statement it writes uses the author's own typed values instead of re-deriving SQL text. They decide nothing: what to write stays with the caller (ADR-0003). `Dialect()` gives back the dialect the statement was started with, as a `render.Dialect`, so a caller holding the statement behind an interface that cannot name its type parameter, as `contrib/migrate` holds every table, can refuse one written for another engine.
 
 ```go
 widgets := expr.Table{Name: "widgets"}

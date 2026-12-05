@@ -271,7 +271,7 @@ func TestStateChecksum_IsTheCanonicalChecksumOfTheDescriptions(t *testing.T) {
 		d, _ := tb.Describe()
 		descs = append(descs, d)
 	}
-	enc, err := canonicalEncoding(postgres.Dialect{}, descs)
+	enc, err := canonicalEncoding(postgres.Dialect{}, descs, hints{})
 	if err != nil {
 		t.Fatal(err)
 	}
