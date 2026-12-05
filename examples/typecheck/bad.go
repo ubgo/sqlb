@@ -27,6 +27,8 @@ var (
 	at   = sqlb.Col[time.Time](t, "at")
 	flag = sqlb.Col[bool](t, "flag")
 	emb  = sqlb.Col[vector.Vector](t, "emb")
+	// ref is an optional reference: a nullable integer foreign key.
+	ref = sqlb.Col[*int64](t, "ref")
 )
 
 func main() {
@@ -73,6 +75,10 @@ func main() {
 	_ = sqlite.CreateTable(t).Column(ddl.Column(name)).Clause(pg.PrimaryKey(name))                                                          // a Postgres key on a SQLite table
 	_ = pg.RefPair(name, flag)                                                                                                              // a text column referencing a boolean one
 	_ = pg.References(name, at)                                                                                                             // a text column referencing a timestamp
+	_ = pg.RefPair(ref, sqlb.Nullable(name))                                                                                                // a nullable integer referencing a text key viewed as nullable
+	_ = sqlite.References(ref, sqlb.Nullable(name))                                                                                         // the same on SQLite
+	_ = mysql.RefPair(ref, sqlb.Nullable(at))                                                                                               // a nullable integer referencing a timestamp key on MySQL
+	_ = sqlb.EqExpr(ref, sqlb.Nullable(name))                                                                                               // a nullable integer foreign key joined to a text key
 	_ = pg.Identity(name, pg.Always)                                                                                                        // an identity on a text column
 	_ = pg.GeneratedStored(name, flag)                                                                                                      // a generated value of another Go type
 	_ = pg.ColumnCollate(flag, "C")                                                                                                         // a collation on a boolean column

@@ -100,7 +100,9 @@ func Upper(e Expr[string]) Expr[string] { return expr.Upper(e) }
 // Literal is a constant SQL fragment typed as T.
 func Literal[T any](sql string) Expr[T] { return expr.Literal[T](sql) }
 
-// Nullable reinterprets an expression of T as *T without changing the SQL.
+// Nullable reinterprets an expression of T as *T without changing the SQL. It
+// is how a LEFT join's column scans into a pointer, and how a nullable
+// foreign key meets the Col[T] key it references, in a join or a RefPair.
 func Nullable[T any](e Expr[T]) Expr[*T] { return expr.Nullable[T](e) }
 
 // AssertNotNull reinterprets a nullable expression as T without changing the
@@ -223,7 +225,10 @@ func Greater[T any](e Expr[T], v T) Predicate { return expr.Greater[T](e, v) }
 // GreaterEq renders e >= $n.
 func GreaterEq[T any](e Expr[T], v T) Predicate { return expr.GreaterEq[T](e, v) }
 
-// EqExpr compares two expressions of the same Go type. It is the join
+// EqExpr compares two expressions of the same Go type: the join condition, so
+// a join between a string column and a bool column does not compile. A
+// nullable foreign key, a Col[*T], joins the Col[T] key it references as
+// EqExpr(orders.WidgetID, Nullable(widgets.ID)).
 func EqExpr[T any](left, right Expr[T]) Predicate { return expr.EqExpr[T](left, right) }
 
 // NotEqExpr renders left <> right.

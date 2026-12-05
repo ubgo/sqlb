@@ -93,7 +93,8 @@ func createDatabase(dsn string) (func(), error) {
 // (app.Config, app.Release1): the run adopts the two migration rows as
 // history (Config.Legacy), creates pg_trgm before any owner
 // (Config.Extensions), adds the status column, its check and a comment to
-// orders, creates widgets and then search_documents, which references it,
+// orders, creates widgets and then search_documents, which references it
+// twice (its key, and an optional second widget through a nullable column),
 // and runs the orders backfill once, marking the two paid orders paid.
 //
 // The next release adds widgets.color and raises the module's generation to
@@ -167,8 +168,8 @@ func Example() {
 	//     COMMENT ON TABLE "widgets" IS 'every widget acme sells'
 	//     CREATE INDEX "widgets_by_name" ON "widgets" ("name")
 	// acme/search generation 1
-	//   table "search_documents": create table, 2 columns, 1 indexes
-	//     CREATE TABLE "search_documents" ("widget_id" BIGINT NOT NULL, "body" TEXT NOT NULL, PRIMARY KEY ("widget_id"), CONSTRAINT "search_documents_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") ON DELETE CASCADE)
+	//   table "search_documents": create table, 3 columns, 1 indexes
+	//     CREATE TABLE "search_documents" ("widget_id" BIGINT NOT NULL, "body" TEXT NOT NULL, "see_also_id" BIGINT, PRIMARY KEY ("widget_id"), CONSTRAINT "search_documents_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") ON DELETE CASCADE, CONSTRAINT "search_documents_see_also_fk" FOREIGN KEY ("see_also_id") REFERENCES "widgets" ("id") ON DELETE SET NULL)
 	//     COMMENT ON TABLE "search_documents" IS 'the text each widget is found by'
 	//     CREATE INDEX "search_documents_body_trgm" ON "search_documents" USING "gin" ("body" "gin_trgm_ops")
 	// orders by status: paid=2 pending=1
