@@ -35,7 +35,8 @@ func tiTable() *pg.CreateTableReady {
 // indexes twice in one transaction, as a library does on every boot, proves
 // the unique index is enforced, and reads the indexes back from pg_indexes
 // against the table's description, the expression index included in the
-// catalogue and left out of the description.
+// catalogue and named in the description's EngineIndexes rather than its
+// Indexes.
 func TestTask_CreateATableWithItsIndexesOnPostgres(t *testing.T) {
 	inTx(t, func(tx *sql.Tx) {
 		ctx := context.Background()
@@ -59,6 +60,9 @@ func TestTask_CreateATableWithItsIndexesOnPostgres(t *testing.T) {
 		}
 		if !reflect.DeepEqual(described, []string{"ti_widgets_serial", "ti_widgets_org_made"}) {
 			t.Fatalf("described %v", described)
+		}
+		if len(d.EngineIndexes) != 1 || d.EngineIndexes[0].Name != "ti_widgets_lower_org" {
+			t.Fatalf("engine indexes %+v", d.EngineIndexes)
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'ti_widgets' AND indexname <> 'ti_widgets_pkey' ORDER BY indexname`)
 		if err != nil {

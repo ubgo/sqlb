@@ -419,6 +419,8 @@ CREATE TEMPORARY TABLE "items" (..., "body" TEXT STORAGE external COMPRESSION "p
 
 Until that date the statement wrote them in the order given, so `WITH (...)` before `USING heap` built cleanly and failed on the server. Each clause now carries a rank from one table in `pg`, and `ddl` sorts by it. A clause you make yourself with `ddl.NewTableClause` has no rank and stays exactly where you put it, so a raw `TABLESPACE` belongs last in your list. The reasoning, including why the statement sorts rather than refusing a wrong order, is in [Clause order is the engine's](../ddl/README.md#clause-order-is-the-engines-not-the-callers); `ExampleOptionRank` in `examples/packages` is the compiled version, and `contrib/driver-pgx` runs the reversed statement on a real server.
 
+**A `CREATE TABLE` describes its identities, generated columns, collations and checks.** `Describe()` on `pg.CreateTable` (see [Describing a table](../ddl/README.md#describing-a-table)) sets a column's `Identity` from `Identity`, `schema.IdentityAlways` or `schema.IdentityByDefault`, and describes it `NOT NULL`, because Postgres makes every identity column `NOT NULL` whatever its definition says (measured on 17 and 18); its `Generated` from `GeneratedStored` and `GeneratedVirtual`, the expression exactly as `Build` writes it, with the column described nullable since no `NOT NULL` is written on one; and its `Collation` from `ColumnCollate`, by the name given, or `ColumnCollation`, as `schema.name`. `Check` adds a `schema.Check`, its predicate in the statement's text; `NoInherit` and `NotEnforced` are not described. An expression or operator-class index the table carries is named in `EngineIndexes`. `contrib/driver-pgx` creates one table using every one of them and reads each back from `pg_attribute`, `pg_constraint` and `pg_indexes`. `ColumnStorage`, `ColumnCompression`, `Exclude`, `Unlogged`, `Temporary`, `OnCommit`, `Inherits`, `TableAccessMethod`, `TableStorage` and the partitioning clauses describe nothing.
+
 **A trigger can see what the statement changed.** Transition tables are the difference between one call per statement and one per row:
 
 ```go
@@ -780,6 +782,7 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.CreateIndexQuery` | a CREATE INDEX with no key yet, which has no Build |
 | `pg.CreateIndexReady` | a CREATE INDEX with at least one key |
 | `pg.CreateIndex` | CreateIndex starts an index ix on table t |
+| `pg.ErrConcurrentIfNotExists` | returned by Build for a CREATE TABLE that is IfNotExists carrying an index built Concurrently |
 | `pg.RenameIndexStatement` | ALTER INDEX .. |
 | `pg.RenameIndex` | RenameIndex renames an index; its schema is unchanged |
 | `pg.DropIndexStatement` | DROP INDEX |
@@ -1673,6 +1676,6 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.UpdateFrom` | UPDATE .. |
 | `pg.DeleteUsing` | DELETE FROM t USING sources |
 
-978 exported names.
+979 exported names.
 
 <!-- END GENERATED REFERENCE -->

@@ -94,6 +94,72 @@ type Column struct {
 	Raw string
 	// Comment is carried through to DDL by renderers that support it.
 	Comment string
+	// Identity says whether the engine draws the column's value from a
+	// sequence it owns, a Postgres identity or a MySQL AUTO_INCREMENT. The
+	// zero value, IdentityNone, is a column whose value the application
+	// writes, which is what every column meant before the field existed.
+	Identity IdentityKind
+	// Generated is the expression a generated column is computed from. The
+	// zero value is a column that is not generated.
+	Generated Generated
+	// Collation is the collation the column's definition states, as the
+	// engine names it, qualified as schema.name when it was declared with a
+	// schema. Empty means the definition states none and the column takes
+	// the table's or the database's default, so a comparison does not judge
+	// it, which is how a column declared before this field existed keeps
+	// its meaning.
+	Collation string
+}
+
+// IdentityKind is whether, and how, the engine supplies a column's value.
+type IdentityKind string
+
+// The identity kinds. ByDefault takes an explicit value when an INSERT gives
+// one, as a Postgres BY DEFAULT identity and a MySQL AUTO_INCREMENT do;
+// Always refuses one unless the INSERT overrides it, which only Postgres
+// offers. The empty IdentityKind is IdentityNone.
+const (
+	IdentityNone      IdentityKind = ""
+	IdentityByDefault IdentityKind = "BY DEFAULT"
+	IdentityAlways    IdentityKind = "ALWAYS"
+)
+
+// Generated is a generated column's expression and whether it is stored.
+//
+// Expr is the engine's SQL with columns bare, a string for the reason
+// Column.Default is one: its spelling belongs to the engine. Stored is false
+// for a virtual column, computed when it is read; a description says which
+// because the two take different statements to change and only a stored one
+// can be indexed everywhere. The zero value, an empty Expr, is a column that
+// is not generated.
+type Generated struct {
+	Expr   string
+	Stored bool
+}
+
+// Check is a named CHECK constraint of the table.
+//
+// Expr is the predicate inside CHECK ( ), written as the engine's SQL with
+// columns bare, a string for the reason Index.Where is one. It says which
+// rule is declared under which name and nothing else: whether the engine
+// enforces it (Postgres 18 and MySQL can declare a check NOT ENFORCED) and
+// whether a Postgres child table inherits it are not described.
+type Check struct {
+	Name string
+	Expr string
+}
+
+// EngineIndexRef names an index of the table that schema.Index cannot
+// describe, one with an expression key, an operator class or a MySQL
+// FULLTEXT kind.
+//
+// It holds the name only, on purpose. The index's definition is the engine's,
+// and describing it partly would be describing something it is not; but a
+// tool comparing a declaration with a live database must still know the
+// index was declared, or it would judge every such index undeclared. A tool
+// matches it by name and does not compare its definition.
+type EngineIndexRef struct {
+	Name string
 }
 
 // Index is a secondary index declaration. The primary key is on Table, because
@@ -176,6 +242,12 @@ type Table struct {
 	Indexes     []Index
 	ForeignKeys []ForeignKey
 	Comment     string
+	// Checks is the table's named CHECK constraints. Nil is a table that
+	// declares none.
+	Checks []Check
+	// EngineIndexes is the table's indexes Indexes cannot describe, by name.
+	// Nil is a table that declares none.
+	EngineIndexes []EngineIndexRef
 }
 
 // Ref returns the expr.Table for this declaration, so a schema and the queries
@@ -321,9 +393,75 @@ func (t Table) Validate() error {
 		if c.Raw != "" && c.Type != "" {
 			errs = append(errs, fmt.Errorf("column %s.%s sets both Type and Raw; Raw would win silently", t.Name, c.Name))
 		}
+		errs = append(errs, t.checkValueSource(c)...)
 	}
+	errs = append(errs, t.checkChecks()...)
+	errs = append(errs, t.checkEngineIndexes()...)
 	errs = append(errs, t.checkRefs(seen)...)
 	return errors.Join(errs...)
+}
+
+// checkValueSource validates a column's identity and generated expression,
+// and refuses the pairs no engine accepts: a column takes its value from one
+// source, the application's default, a sequence or an expression.
+func (t Table) checkValueSource(c Column) []error {
+	var errs []error
+	switch c.Identity {
+	case IdentityNone, IdentityByDefault, IdentityAlways:
+	default:
+		errs = append(errs, fmt.Errorf("column %s.%s has an unknown identity kind %q", t.Name, c.Name, c.Identity))
+	}
+	if c.Generated.Stored && c.Generated.Expr == "" {
+		errs = append(errs, fmt.Errorf("column %s.%s is a stored generated column with no expression", t.Name, c.Name))
+	}
+	generated := c.Generated.Expr != ""
+	if generated && c.Identity != IdentityNone {
+		errs = append(errs, fmt.Errorf("column %s.%s is both an identity and generated", t.Name, c.Name))
+	}
+	if c.Default != "" && (generated || c.Identity != IdentityNone) {
+		errs = append(errs, fmt.Errorf("column %s.%s has a default and a generated value", t.Name, c.Name))
+	}
+	return errs
+}
+
+// checkChecks validates the table's checks: each has a name, since a tool
+// matches a check by it, and an expression, and no name is used twice.
+func (t Table) checkChecks() []error {
+	var errs []error
+	seen := map[string]bool{}
+	for _, ck := range t.Checks {
+		switch {
+		case ck.Name == "":
+			errs = append(errs, fmt.Errorf("table %q has a check with no name", t.Name))
+		case seen[ck.Name]:
+			errs = append(errs, fmt.Errorf("table %q declares check %q twice", t.Name, ck.Name))
+		}
+		seen[ck.Name] = true
+		if ck.Expr == "" {
+			errs = append(errs, fmt.Errorf("check %q on %q has no expression", ck.Name, t.Name))
+		}
+	}
+	return errs
+}
+
+// checkEngineIndexes validates the engine indexes: each is matched by its
+// name, so it must have one, and the name must not be another index's.
+func (t Table) checkEngineIndexes() []error {
+	var errs []error
+	seen := map[string]bool{}
+	for _, ix := range t.Indexes {
+		seen[ix.Name] = ix.Name != ""
+	}
+	for _, ix := range t.EngineIndexes {
+		switch {
+		case ix.Name == "":
+			errs = append(errs, fmt.Errorf("table %q has an engine index with no name", t.Name))
+		case seen[ix.Name]:
+			errs = append(errs, fmt.Errorf("table %q declares index %q twice", t.Name, ix.Name))
+		}
+		seen[ix.Name] = true
+	}
+	return errs
 }
 
 // checkRefs validates every place a declaration names one of its own columns.

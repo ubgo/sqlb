@@ -89,8 +89,8 @@ func TestDescribe_MySQLCreateIndex(t *testing.T) {
 
 // TestCreateTable_CarriesMySQLIndexes pins fix three on MySQL: the table and
 // its indexes in order, IF NOT EXISTS reaching each index as the catalogue
-// SkipIf MySQL needs, a FULLTEXT index built but left out of the description,
-// and the refusals.
+// SkipIf MySQL needs, a FULLTEXT index built and named in the description's
+// EngineIndexes rather than its Indexes, and the refusals.
 func TestCreateTable_CarriesMySQLIndexes(t *testing.T) {
 	q := mysql.CreateTable(myWidgets).Column(ddl.Column(myID), ddl.Column(myOrg), ddl.Column(myNote)).IfNotExists().Index(
 		mysql.CreateIndex(mysql.Index{Name: "w_org"}, myWidgets).OnColumns(myOrg),
@@ -108,8 +108,9 @@ func TestCreateTable_CarriesMySQLIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(d.Indexes, []schema.Index{{Name: "w_org", Columns: []string{"org"}, Orders: []schema.KeyOrder{{}}}}) {
-		t.Fatalf("described %+v", d.Indexes)
+	if !reflect.DeepEqual(d.Indexes, []schema.Index{{Name: "w_org", Columns: []string{"org"}, Orders: []schema.KeyOrder{{}}}}) ||
+		!reflect.DeepEqual(d.EngineIndexes, []schema.EngineIndexRef{{Name: "w_note"}}) {
+		t.Fatalf("described %+v, engine indexes %+v", d.Indexes, d.EngineIndexes)
 	}
 	base := mysql.CreateTable(myWidgets).Column(ddl.Column(myID))
 	for name, tc := range map[string]struct {

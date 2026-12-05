@@ -1,6 +1,7 @@
 package mysql
 
 import (
+	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/schema"
 )
@@ -24,8 +25,9 @@ func schemaAction(r RefAction) schema.Action {
 }
 
 // DescribeInto sets the primary key, or adds a unique or plain index. A
-// FULLTEXT index is not a schema.Index, which has no kind for it, so it is
-// left out of the description.
+// FULLTEXT or SPATIAL index is not a schema.Index, which has no kind for it,
+// so it is named in the table's EngineIndexes instead, as a carried index
+// schema.Index cannot describe is.
 func (k KeyClause) DescribeInto(t *schema.Table) {
 	switch k.kw {
 	case kwPrimaryKey:
@@ -34,7 +36,20 @@ func (k KeyClause) DescribeInto(t *schema.Table) {
 		t.Indexes = append(t.Indexes, schema.Index{Name: k.name, Columns: names(k.cols), Unique: true})
 	case kwIndex:
 		t.Indexes = append(t.Indexes, schema.Index{Name: k.name, Columns: names(k.cols)})
+	case kwFulltext + " " + kwIndex, kwSpatial + " " + kwIndex:
+		t.EngineIndexes = append(t.EngineIndexes, schema.EngineIndexRef{Name: k.name})
 	}
+}
+
+// DescribeRendered adds the check, its predicate written as in the statement.
+// Whether it is NOT ENFORCED is not described; see schema.Check.
+func (c CheckClause) DescribeRendered(t *schema.Table, a *sqlb.Args) {
+	d, ok := c.c.(ddl.RenderingDescriber)
+	if !ok {
+		a.Fail(ddl.ErrZeroValue)
+		return
+	}
+	d.DescribeRendered(t, a)
 }
 
 // DescribeInto adds the foreign key.

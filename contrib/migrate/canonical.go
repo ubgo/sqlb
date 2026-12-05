@@ -30,8 +30,9 @@ import (
 // A path is one or more segments, each a kind word and a name: `table
 // "widgets"`, `schema "app" table "orders" column "id"`. A field is a fixed
 // lower-case word. A value is a quoted string, a list of them in brackets
-// (`["a" "b"]`), `true`, or for index key orders a list of braced values
-// (`[{direction "DESC"} {}]`). Names and strings are written with
+// (`["a" "b"]`), `true`, a braced value for a generated column
+// (`{expr "(price * 2)" stored true}`), or for index key orders a list of
+// braced values (`[{direction "DESC"} {}]`). Names and strings are written with
 // strconv.QuoteToASCII rather than strconv.Quote: Quote leaves a printable
 // non-ASCII rune as it is, and which runes are printable follows the Unicode
 // tables of the Go release, so a comment holding a newly assigned character
@@ -43,8 +44,9 @@ import (
 //
 //   - A field equal to its zero value writes no line, so a field schema adds
 //     later is absent from every encoding until a definition uses it.
-//   - Tables are sorted by schema then name, and columns, indexes and foreign
-//     keys by name, all by byte order, so declaration order never matters.
+//   - Tables are sorted by schema then name, and columns, indexes, foreign
+//     keys, checks and engine indexes by name, all by byte order, so
+//     declaration order never matters.
 //   - The engine is in the header (decision A4): an expression such as a
 //     default or a partial-index predicate is encoded as the text Describe
 //     gave, which is in the definition's own dialect.
@@ -104,9 +106,9 @@ func checksumD1(encoding string) string {
 	return checksumPrefix + hex.EncodeToString(sum[:])
 }
 
-// table writes a table's own fields, then its columns, indexes and foreign
-// keys. Alias is not written: it names the table in queries and is not part
-// of what the database holds.
+// table writes a table's own fields, then its columns, indexes, foreign keys,
+// checks and engine indexes. Alias is not written: it names the table in
+// queries and is not part of what the database holds.
 func (e *encoder) table(t schema.Table) error {
 	path := tablePath(t)
 	e.text(path, "comment", t.Comment)
@@ -117,7 +119,13 @@ func (e *encoder) table(t schema.Table) error {
 	if err := writeObjects(e, path, "index", true, t.Indexes, func(ix schema.Index) string { return ix.Name }, writeIndex); err != nil {
 		return err
 	}
-	return writeObjects(e, path, "foreign_key", true, t.ForeignKeys, func(fk schema.ForeignKey) string { return fk.Name }, writeForeignKey)
+	if err := writeObjects(e, path, "foreign_key", true, t.ForeignKeys, func(fk schema.ForeignKey) string { return fk.Name }, writeForeignKey); err != nil {
+		return err
+	}
+	if err := writeObjects(e, path, "check", false, t.Checks, func(c schema.Check) string { return c.Name }, writeCheck); err != nil {
+		return err
+	}
+	return writeObjects(e, path, "engine_index", false, t.EngineIndexes, func(ix schema.EngineIndexRef) string { return ix.Name }, writeEngineIndex)
 }
 
 // tablePath is a table's path: its schema segment when it has one, then its
@@ -169,6 +177,37 @@ func writeColumn(e *encoder, path string, c schema.Column) {
 	e.text(path, "default", c.Default)
 	e.text(path, "raw", c.Raw)
 	e.text(path, "comment", c.Comment)
+	e.text(path, "identity", string(c.Identity))
+	if c.Generated != (schema.Generated{}) {
+		e.line(path, "generated", generatedValue(c.Generated))
+	}
+	e.text(path, "collation", c.Collation)
+}
+
+// generatedValue is a generated column's expression and storage as one
+// braced value, its zero fields left out, so the two are one line and a
+// column's generation is added or removed as a whole.
+func generatedValue(g schema.Generated) string {
+	var fields []string
+	if g.Expr != "" {
+		fields = append(fields, "expr "+quote(g.Expr))
+	}
+	if g.Stored {
+		fields = append(fields, "stored true")
+	}
+	return "{" + strings.Join(fields, " ") + "}"
+}
+
+// writeCheck writes a check's predicate. Its name is in its path.
+func writeCheck(e *encoder, path string, c schema.Check) {
+	e.text(path, "expr", c.Expr)
+}
+
+// writeEngineIndex writes the one line an engine index has. It is described
+// by its name alone, which is in its path, so the line says only that it is
+// declared; without it the index would leave no trace in the encoding.
+func writeEngineIndex(e *encoder, path string, _ schema.EngineIndexRef) {
+	e.line(path, "declared", "true")
 }
 
 // writeIndex writes an index's fields. Its name is in its path. Orders is

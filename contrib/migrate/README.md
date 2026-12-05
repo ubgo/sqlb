@@ -386,11 +386,12 @@ schema "app" table "orders" index "orders_recent" orders [{direction "DESC" null
 - The second line names the engine. Expressions (a default, a partial index's predicate) are encoded as the text `Describe` gives, which is in the definition's own dialect, so each engine's definitions have their own encoding.
 - Every other line is `<path> <field> <value>`. Names and strings are quoted with Go's `strconv.QuoteToASCII`, which escapes every non-ASCII character by its value, so no Go release changes the bytes.
 - A field at its zero value writes no line, so a field `schema` gains later leaves every existing checksum as it was until a definition uses it.
-- Tables are sorted by schema then name, and columns, indexes and foreign keys by name, so declaration order does not matter. List values (key columns, referenced columns) keep their order, because there it is meaning.
+- Tables are sorted by schema then name, and columns, indexes, foreign keys, checks and engine indexes by name, so declaration order does not matter. List values (key columns, referenced columns) keep their order, because there it is meaning.
 - An unnamed index or foreign key is written as `index #1`, `#2` after sorting the unnamed ones by their own lines, so two of them never read as one. Two tables, columns, or named indexes or foreign keys of one name are refused.
 - A table's `Alias` is not encoded: it names the table in queries and is not part of what the database holds.
+- A column's `Identity` and `Collation` are a line each, and its `Generated` is one line with a braced value, `generated {expr "(\"n\" * 2)" stored true}`, so a column's generation is added or removed as a whole. A check is `check "<name>" expr "<predicate>"`; an engine index, which `schema` describes by name alone, is `engine_index "<name>" declared true`, so it still leaves a line.
 
-The tests pin the format byte for byte against fixtures in `testdata/canonical`: `v1-frozen.txt` may never change, `v1-full.txt` only gains lines as `schema` gains fields, and `v1-minimal.txt` covers zero values. A test reflects over `schema.Table`, `Column`, `Index`, `KeyOrder` and `ForeignKey` and fails on any field that is neither encoded nor listed as skipped with a reason.
+The tests pin the format byte for byte against fixtures in `testdata/canonical`: `v1-frozen.txt` may never change, `v1-full.txt` only gains lines as `schema` gains fields, and `v1-minimal.txt` covers zero values. A test reflects over `schema.Table`, `Column`, `Index`, `KeyOrder`, `ForeignKey`, `Generated`, `Check` and `EngineIndexRef` and fails on any field that is neither encoded nor listed as skipped with a reason.
 
 ## Why this is a separate module
 
