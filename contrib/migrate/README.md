@@ -11,6 +11,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 ## Contents
 
 - [Auto mode](#auto-mode)
+- [Moving from numbered migrations](#moving-from-numbered-migrations)
 - [Installing from DDL](#installing-from-ddl)
 - [Running a script](#running-a-script)
 - [A ledger and a lock](#a-ledger-and-a-lock)
@@ -107,7 +108,7 @@ acme/widgets generation 2
 
 A typical deploy runs `Auto` in a release job and starts its servers with `Check`, so a server never runs against a schema older than its own definitions.
 
-**Hand-written migrations.** `Contribution.Migrations` run before the owner's definitions, in their order, each in a change of its own. Each is recorded as a `migration` row under its name, the same row `Ledger.Apply` writes, so a library can move from `Ledger.Apply` to a contribution and keep its history. If a migration's script changed after it ran, the run reports it as a finding and leaves it as it ran; it does not refuse. If the ledger records a migration the contribution does not list, a newer release wrote it. The owner is then treated as older, and the run refuses with `ErrUnknownMigration` unless `Config.Newer` is `NewerAllow`.
+**Hand-written migrations.** `Contribution.Migrations` run before the owner's definitions, in their order, each in a change of its own. Each is recorded as a `migration` row under its name, the same row `Ledger.Apply` writes, so a library can move from `Ledger.Apply` to a contribution and keep its history. If a migration's script changed after it ran, the run reports it as a finding and leaves it as it ran; it does not refuse. If the ledger records a migration the contribution does not list, a newer release wrote it. The owner is then treated as older, and the run refuses with `ErrUnknownMigration` unless `Config.Newer` is `NewerAllow`. A baseline row, which `AdoptLedger` makes ([Moving from numbered migrations](#moving-from-numbered-migrations)), is never judged unknown, and counts as applied for a listed migration of the same name without its checksum being compared.
 
 **Not built yet.** Auto mode makes two kinds of change: a table created and a column added. It refuses every other difference and names it. It does not act on these yet:
 
@@ -130,6 +131,37 @@ The ledger's own API (`Ledger.Apply`, `Adopt`, `Script`, `Applied`) stays for an
 - `TestChangeCreateTable_<Engine>` and `TestChangeAddColumn_<Engine>` are the engine cases the ratchet asks for.
 
 The generation rule, the fingerprint check, the unknown-migration rule, the state row written only when the state moved, and the replan after hand-written migrations were each broken with the package still compiling, and each failed a named test.
+
+## Moving from numbered migrations
+
+A module whose tables were made by numbered migrations has their rows in a ledger: in the central `sqlb_migrations`, written by `Ledger.Apply` under its owner, or in a ledger table of its own. Once it declares its tables and stops listing the migrations, `Auto` judges those rows migrations a newer release ran and refuses (`ErrUnknownMigration`). `AdoptLedger` turns them into baseline rows, which record that the migration ran and are never judged unknown. The application calls it on every start, before `Auto`:
+
+```go
+cfg := migrate.Config{Dialect: pg.Dialect{}}
+if _, err := migrate.AdoptLedger(ctx, db, cfg, migrate.LegacyLedger{Owner: "acme/shop"}); err != nil {
+	return err
+}
+res, err := migrate.Auto(ctx, db, cfg, shop.Contribution())
+```
+
+A `LegacyLedger` names one source and the owner its rows are recorded under:
+
+| Field | What it is |
+|---|---|
+| `Table` | the ledger table to copy from, read through its four original columns and never written; empty means the central ledger itself, whose rows of `Owner` are converted in place; a table that is not there adopts nothing |
+| `Owner` | the owner the rows are recorded under, the contribution's owner; required |
+| `Translate` | `func(LegacyRow) (LegacyRow, error)`, for a table whose rows are not what `Ledger.Apply` writes: it returns each row with the contribution's owner, `Checksum` of the migration's script and `applied_at` in RFC 3339, and verifies the old checksum while the old scripts exist; a row it gives another owner is left for that owner's `LegacyLedger`, and an error stops the adoption; nil takes the rows of `Owner` as they are; refused in place |
+
+Everything runs under the ledger's lock, in one transaction after the ledger table is brought to its current shape:
+
+- **In place**, each of the owner's migration rows becomes kind `baseline` with the detail `adopted in place`; its name, checksum, `applied_at`, sequence and generation stay, so readers of the original four columns, and the bridge `Ledger`, which judges only migration rows, see nothing they would refuse.
+- **From a table**, each row is inserted as kind `baseline` at the next sequence number, oldest first, with no generation and the detail `adopted from <table>`. A row already in the ledger with the same checksum is skipped; another checksum is `ErrChecksumMismatch`, naming both, and nothing is recorded.
+
+It returns every row it recorded as an `AdoptedRow` (owner, name, checksum, `AppliedAt`, and `From`, the source table, empty in place), and an empty list when there was nothing left to adopt. A `LegacyLedger` with no owner, a `Translate` in place, or the central ledger named as `Table` is refused before a connection is used.
+
+Two helpers in `migratetest` let a module prove the switch before it ships. `migratetest.Postgres(t, open, dsn)` is a pool on a schema of its own, created for the test and dropped after it; it adds `options=-csearch_path=<schema>` to the DSN, so the schema holds on every connection the pool opens, checks that it does, and skips the test, saying so, when the DSN is empty. `migratetest.FromScript(t, db, ledger, migrations...)` builds the database an older release left by running its numbered migrations through the `Ledger` it ran them with. The test then adopts and runs `Auto`, which must apply nothing. The guide is [Moving from numbered migrations](../../docs/moving-from-numbered-migrations.md).
+
+**Tests.** `TestAdoptLedger_TheConsumerCanSwitch` is phase 1's milestone, run on Postgres 17 and 18 in a `migratetest.Postgres` schema: five numbered migrations through `Ledger.Apply` build widgets and orders with a unique index, a partial index, a foreign key, a check and two defaults; `Auto` with the same tables declared through `pg.CreateTable` refuses before adoption; after adoption in place it applies nothing and writes one state row; a second `Auto` writes nothing, `Check` passes and a second adoption adopts nothing; and the older release's `Ledger` with `RefuseUnknown` still starts and reports its migrations current. `TestAdoptLedger_RenamedIndexesAreRefused` builds the same database with two indexes named otherwise and requires the refusal naming both live indexes. `TestAdoptLedger_FromAnotherTable`, on all three engines, copies a table holding two owners' rows in a foreign checksum and time layout through a translator, one owner at a time, leaves the source unchanged, adopts nothing the second time or from a missing table, and refuses a changed checksum with nothing recorded. `TestAdoptLedger_InPlaceOnEveryEngine` converts one owner's rows and leaves another's. Judging a baseline row unknown, not counting it as applied, verifying its checksum, skipping a checksum mismatch, converting another owner's rows, reading a missing source table and keeping a row `Translate` gave another owner were each broken with the package still compiling, and each failed a named test.
 
 ## Installing from DDL
 
