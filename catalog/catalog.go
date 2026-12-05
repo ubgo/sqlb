@@ -3,8 +3,9 @@
 // expressions, collations and comments, and their primary keys, indexes with
 // their validity, foreign keys, checks and the objects that depend on them,
 // beside the extensions the database has. It also holds the comparers that
-// judge a declared default, partial-index predicate or collation against what
-// a catalogue reported.
+// judge a declared default, partial-index predicate, collation, type, key
+// order, referenced table or referential action against what a catalogue
+// reported.
 //
 // It exists so that the tools which compare declared tables with a database
 // read that database one way. contrib/vet checks a library's tables at boot

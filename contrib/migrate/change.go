@@ -29,6 +29,9 @@ type change struct {
 	// the database, RowState for an owner's state written after its last
 	// change. Every change sets it.
 	kind RowKind
+	// changeKind is what a RowChange does to the database, the planner's
+	// kind; zero for a row the planner did not plan, a state row.
+	changeKind ChangeKind
 	// path names the object the change is about, in the canonical
 	// encoding's form (table "widgets" column "note"). It names the change in
 	// an error and starts the row's detail.
@@ -50,6 +53,10 @@ type change struct {
 	// narrowing over values that do not fit. It runs where the statements do,
 	// so what it read is what they change.
 	check func(ctx context.Context, q sqlb.DBTX) error
+	// rewrites is true when the engine rewrites the whole table to make
+	// the change, holding its strongest lock throughout, which a plan says
+	// beside the change; detail says why.
+	rewrites bool
 	// state is a RowState change's canonical encoding of the owner's
 	// definitions, written to the row's state column and checksummed for
 	// its checksum; empty for every other kind.

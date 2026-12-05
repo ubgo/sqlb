@@ -18,6 +18,7 @@ It exists so the tools that compare declared tables with a database read that da
 - [Comparing a default](#comparing-a-default)
 - [Comparing a partial index's predicate](#comparing-a-partial-indexs-predicate)
 - [Comparing a collation](#comparing-a-collation)
+- [Comparing types, key orders and references](#comparing-types-key-orders-and-references)
 - [Errors](#errors)
 - [Where it sits](#where-it-sits)
 
@@ -155,6 +156,26 @@ same := catalog.SameCollation(declared.Collation, live) // declared is a schema.
 ```
 
 A declaration and the catalogue spell one collation differently. `pg.ColumnCollate("widgets_ci")` describes `widgets_ci`, the name found through `search_path`, and `pg.ColumnCollation` describes `schema.name`; Postgres always reports `schema.name`. `catalog.SameCollation` compares both in the qualified form: a declared name is live's collation when it equals live's qualified name, or when it equals live's bare name and live's collation is visible, the one Postgres would find by that bare name. So the same name in two schemas is told apart by which one the path finds, and a bare name holding a dot, a libc collation's `en_US.utf8`, is never split. MySQL's collation names have no schema and are compared without case. An empty declared collation is always the same: a definition that states none takes the table's or the database's default and is not judged.
+
+## Comparing types, key orders and references
+
+```go
+switch catalog.CompareType(engine, declared, live) { // engine is render.DialectName(d); declared a schema.Column, live a catalog.Column
+case catalog.TypeDiffers:
+	// the column is not the type its DDL creates
+case catalog.TypeSame, catalog.TypeNotCompared:
+}
+wantKeys, haveKeys := catalog.OrderDifference(declaredIndex, liveIndex) // nil, nil when nothing differs
+sameTable := catalog.SameReference(fk.RefTable, liveFK.RefTable, snap.DefaultSchema)
+sameAction := catalog.NormalAction(fk.OnDelete) == liveFK.OnDelete
+```
+
+The parts of a declared table that are names and spellings rather than expressions are compared here, so `contrib/vet`, which reports a difference, and `contrib/migrate`, which must tell an object it may adopt from one whose shape differs, give the same answer.
+
+- `CompareType` returns a `TypeVerdict`. It is strict, because the question is whether the column is the type the DDL created: a `timestamp` is not a `timestamptz` and a `json` is not a `jsonb`. Postgres's type is read from `data_type`, MySQL's from `column_type` (where `BOOLEAN` is `tinyint(1)`), SQLite's from the declared type, compared without case or spaces. `TypeSame` and `TypeDiffers` are the answers; `TypeNotCompared` is a declaration with a raw engine spelling, whose length or precision is not read, or none at all, and an engine with no spelling table, and is never a difference.
+- `OrderDifference` compares an index's key orders when the declaration states them, an unstated direction being ascending and an unstated `NULLS` placement Postgres's default for the direction; the placement is judged only where the catalogue reports one. It returns each differing key as declared and as the database has it (`name DESC NULLS LAST`).
+- `SameReference` tells whether a declared foreign key's referenced table, bare or qualified, is the one the catalogue reports as `schema.table`, a bare name meaning the connection's default schema.
+- `NormalAction` spells a referential action as the catalogues do, upper case, with an unstated one as `NO ACTION`, so actions compare by equality.
 
 ## Errors
 

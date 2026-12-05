@@ -164,15 +164,15 @@ func compareKeys(tables []schema.Table, keys KeyCatalogue, samePredicate catalog
 			}
 			usedFK[i] = true
 			g := got.ForeignKeys[i]
-			if !sameTable(want.RefTable, g.RefTable, keys.DefaultSchema) || !slices.Equal(want.RefColumns, g.RefColumns) {
+			if !catalog.SameReference(want.RefTable, g.RefTable, keys.DefaultSchema) || !slices.Equal(want.RefColumns, g.RefColumns) {
 				finding(pos, fmt.Sprintf("the foreign key on %s references %s%s in the DDL and %s%s in the database",
 					cols(want.Columns), want.RefTable, cols(want.RefColumns), g.RefTable, cols(g.RefColumns)), false)
 			}
-			if action(want.OnDelete) != action(g.OnDelete) {
-				finding(pos, fmt.Sprintf("the foreign key on %s is ON DELETE %s in the DDL and %s in the database", cols(want.Columns), action(want.OnDelete), action(g.OnDelete)), false)
+			if catalog.NormalAction(want.OnDelete) != catalog.NormalAction(g.OnDelete) {
+				finding(pos, fmt.Sprintf("the foreign key on %s is ON DELETE %s in the DDL and %s in the database", cols(want.Columns), catalog.NormalAction(want.OnDelete), catalog.NormalAction(g.OnDelete)), false)
 			}
-			if action(want.OnUpdate) != action(g.OnUpdate) {
-				finding(pos, fmt.Sprintf("the foreign key on %s is ON UPDATE %s in the DDL and %s in the database", cols(want.Columns), action(want.OnUpdate), action(g.OnUpdate)), false)
+			if catalog.NormalAction(want.OnUpdate) != catalog.NormalAction(g.OnUpdate) {
+				finding(pos, fmt.Sprintf("the foreign key on %s is ON UPDATE %s in the DDL and %s in the database", cols(want.Columns), catalog.NormalAction(want.OnUpdate), catalog.NormalAction(g.OnUpdate)), false)
 			}
 		}
 		for i, g := range got.ForeignKeys {
@@ -217,77 +217,15 @@ func matchIndex(want schema.Index, got []schema.Index, used map[int]bool) int {
 	return found
 }
 
-// orderDifference compares the key orders of a declared index and the
-// database's, when the declaration states them. An unstated direction is
-// ascending; a NULLS placement is judged only when the catalogue reports one,
-// an unstated one being Postgres's default for the direction.
+// orderDifference describes how the key orders of a declared index differ
+// from the database's, through catalog.OrderDifference, when the declaration
+// states them.
 func orderDifference(want, got schema.Index) (string, bool) {
-	if want.Orders == nil {
-		return "", false
-	}
-	var ddlSide, dbSide []string
-	for i, col := range want.Columns {
-		w := schema.KeyOrder{}
-		if i < len(want.Orders) {
-			w = want.Orders[i]
-		}
-		g := schema.KeyOrder{}
-		if i < len(got.Orders) {
-			g = got.Orders[i]
-		}
-		wDir, gDir := direction(w.Direction), direction(g.Direction)
-		same := wDir == gDir
-		wNulls, gNulls := "", ""
-		if g.Nulls != "" {
-			wNulls, gNulls = " "+string(nulls(w.Nulls, wDir)), " "+string(g.Nulls)
-			same = same && wNulls == gNulls
-		}
-		if !same {
-			ddlSide = append(ddlSide, col+" "+string(wDir)+wNulls)
-			dbSide = append(dbSide, col+" "+string(gDir)+gNulls)
-		}
-	}
+	ddlSide, dbSide := catalog.OrderDifference(want, got)
 	if ddlSide == nil {
 		return "", false
 	}
 	return fmt.Sprintf("the DDL's %s sorts %s, the database's sorts %s", indexWord(want), strings.Join(ddlSide, ", "), strings.Join(dbSide, ", ")), true
-}
-
-// direction is an index key's direction with the unstated one as ascending,
-// which is what every engine does with it.
-func direction(d schema.Direction) schema.Direction {
-	if d == "" {
-		return schema.Ascending
-	}
-	return d
-}
-
-// nulls is a key's NULLS placement with the unstated one as Postgres's
-// default for the direction: last ascending, first descending.
-func nulls(n schema.NullsOrder, d schema.Direction) schema.NullsOrder {
-	switch {
-	case n != "":
-		return n
-	case d == schema.Descending:
-		return schema.NullsFirst
-	}
-	return schema.NullsLast
-}
-
-// sameTable reports whether a DDL reference and a catalogue's qualified name
-// are the same table: exactly, or the DDL's unqualified name in the default
-// schema.
-func sameTable(ddlRef, catRef, defaultSchema string) bool {
-	return ddlRef == catRef || (!strings.Contains(ddlRef, ".") && defaultSchema+"."+ddlRef == catRef)
-}
-
-// action is a referential action as the catalogues spell it; an unstated one
-// is NO ACTION, which is what every engine reports for it.
-func action(a schema.Action) schema.Action {
-	if a == "" {
-		return schema.NoAction
-	}
-	return schema.Action(strings.ToUpper(string(a)))
 }
 
 func cols(c []string) string { return "(" + strings.Join(c, ", ") + ")" }

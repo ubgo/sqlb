@@ -22,13 +22,14 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Checksums](#checksums)
 - [Generations](#generations)
 - [Contributions](#contributions)
+- [What auto mode changes and refuses](#what-auto-mode-changes-and-refuses)
 - [Why this is a separate module](#why-this-is-a-separate-module)
 
 ## Deliberately narrow
 
 It orders the statements to create a database that does not yet exist, and it runs a script correctly, and it stops there.
 
-It does **not diff against a live database**; `contrib/vet`'s `CompareTables` does that, and reports rather than repairs. Its **ledger is opt-in and records, nothing more**: `Ledger.Apply` runs the migrations it is handed, once each, under a lock, `Ledger.Adopt` records ones that already ran without running them (`Ledger.AdoptPrepared` when deciding which ran means reading the database), `Ledger.Script` writes what `Apply` would run as statements, and `Ledger.Applied` reads back what it recorded. Which migrations exist, what they are called, what order they come in and when a deploy runs them stay the application's decision, per ADR-0003: there is no migration directory, no file loader, no command line and no down migration.
+It does **not yet change a live database to match definitions**: the comparison auto mode will run exists ([What auto mode changes and refuses](#what-auto-mode-changes-and-refuses)), but no call an application makes runs it; `contrib/vet`'s `CompareTables` compares too, and reports rather than repairs. Its **ledger is opt-in and records, nothing more**: `Ledger.Apply` runs the migrations it is handed, once each, under a lock, `Ledger.Adopt` records ones that already ran without running them (`Ledger.AdoptPrepared` when deciding which ran means reading the database), `Ledger.Script` writes what `Apply` would run as statements, and `Ledger.Applied` reads back what it recorded. Which migrations exist, what they are called, what order they come in and when a deploy runs them stay the application's decision, per ADR-0003: there is no migration directory, no file loader, no command line and no down migration.
 
 So today this is not a migration tool in the golang-migrate or Atlas sense. That is changing on purpose: an auto mode is planned for this module, where each module hands over its table definitions and the application makes one call that compares them with the live database and applies the safe changes (new tables and columns, wider types, new indexes) under one central ledger, never dropping anything it was not told to. Until it ships, everything below is what exists. The root module stays as it is: `ddl` and the engine packages render the statement they are given and decide nothing.
 
@@ -495,6 +496,42 @@ Renames and retirements are part of the owner's state ([Checksums](#checksums)),
 - a table that builds an index `CONCURRENTLY` with `IF NOT EXISTS`, which would skip the invalid index a failed concurrent build leaves, on every later run. It reads the statements the table builds, so it holds for any `Table`.
 
 Validation has no exported entry point yet: the run that calls it is the auto mode this module is growing. Its tests hold one refusal case or more per rule, each naming the owner and the object, and a detector walks the list of rules and fails on a rule with no case.
+
+## What auto mode changes and refuses
+
+Auto mode, still being built, compares each owner's definitions with the live database and turns every difference into a change it makes, a refusal that stops the run, or a finding it reports and leaves alone. This release has the comparison, the diff; the call that runs its changes comes next. What it does today, on each engine:
+
+| Difference | Postgres | SQLite | MySQL 8 |
+|---|---|---|---|
+| a declared table the database lacks | created, with the indexes the table carries | created | created |
+| a declared column the table lacks, nullable or with a default | added | added, when SQLite's `ADD COLUMN` takes it | added |
+| any other difference | refused: not built yet | refused: `ErrNotInPhase1` | refused: `ErrNotInPhase1` |
+| an object no definition declares | reported, left in place | reported, left in place | reported, left in place |
+
+A table is created by its own `Build`, so the statement is exactly the one the author wrote. A column is added through the engine's `AddColumn` (`pg.AddColumn`, `sqlite.AddColumn`, `mysql.AddColumn`) with the column clauses its `CREATE TABLE` gave it, so an identity, a collation or a generated expression comes with it.
+
+**Changes that rewrite the table are flagged.** Adding a column is cheap until the engine has to write every row. Postgres stores a default once when it is a constant or stable (a literal, `now()`, `CURRENT_TIMESTAMP`) and computes it for every row when it is volatile (`random()`, `clock_timestamp()`, `gen_random_uuid()`); an identity and a stored generated column always number or compute every row. Auto mode asks the server rather than guessing: before the diff, in one transaction on the run's connection that it always rolls back, it adds each such column to a temporary one-row table and reads whether Postgres stored the default once. A default it could not measure is flagged too. On MySQL a default written as an expression in parentheses makes the engine copy the table; a literal or `CURRENT_TIMESTAMP` does not. A flagged change still runs; the flag is in its detail, `add column, rewrites the table: the default is volatile, so Postgres computes it for every row`.
+
+**What it refuses, naming the owner and the object:**
+
+- a `NOT NULL` column with no default (nor an identity or a generated expression), because a table that has rows cannot take it; give it a default or make it nullable;
+- adopting an object whose live shape differs: the first time a definition declares a column, index, foreign key or check the database already has, and it has another type, nullability, default, key order or predicate, the plan does not convert something no definition owned; declare it as the database has it, or change the database first. Once the owner's recorded state declares the object, a difference is a change to make, and refused only while that change is not built;
+- a declared index the database has under another name: when an index no definition declares has the same columns, uniqueness, order and predicate, building the declared one would make a second copy, so the plan names both and suggests `RenameIndex` (decision A12);
+- a column for a table that is not the engine's own `CREATE TABLE` builder (`pg.CreateTable`, `sqlite.CreateTable`, `mysql.CreateTable`): any `Table` can be created, by its `Build`, but an `ADD COLUMN` needs the column definitions and clauses only the builder hands back;
+- a primary key that differs, which a plan never changes, and a change of identity or generated expression, which needs the column dropped and added;
+- on SQLite, a column its `ADD COLUMN` cannot add (`NOT NULL` without a default, an expression default, a constraint, a stored generated column), which needs the table rebuilt, not made in phase 1.
+
+Any refusal means none of the owner's changes run. A predicate or default the engine could not compare is not acted on; when an object holding one is adopted, a finding says so and asks for a look.
+
+**Matching.** Tables, columns, indexes, foreign keys and checks match by name (spec 7.3), never by shape, so nothing is renamed by guesswork: a rename is a `Rename` hint, and a retired object a `Retirement`. Two engine habits are matched past: SQLite reports a unique constraint as the index `sqlite_autoindex_<table>_<n>`, matched by its columns, and names no foreign key, so its foreign keys match by columns and referenced table; MySQL makes an index for every foreign key, named after the constraint or the column, which is not reported as undeclared. A Postgres identity column reads `NOT NULL`, collations compare through `catalog.SameCollation`, and what the catalogue does not read on an engine (checks, comments, identity and generated columns on SQLite) is not compared there.
+
+**Change kinds.** Every change is one of a closed set, `ChangeKind`: `ChangeCreateTable`, `ChangeAddColumn`, `ChangeAddIndex`, `ChangeRebuildIndex`, `ChangeReplaceIndex`, `ChangeSetDefault`, `ChangeDropDefault`, `ChangeSetNotNull`, `ChangeDropNotNull`, `ChangeAlterType`, `ChangeAddForeignKey`, `ChangeAddCheck`, `ChangeReplaceCheck`, `ChangeValidateConstraint`, `ChangeRenameTable`, `ChangeRenameColumn`, `ChangeRenameIndex`, `ChangeRenameConstraint`, `ChangeDropTable`, `ChangeDropColumn`, `ChangeDropIndex`, `ChangeDropConstraint`, `ChangeComment`, `ChangeCreateExtension` and `ChangeUpdateExtension`. Each has a class (safe, checked against the data, a type change, a rename or a drop) and a line saying what happens to it on each engine: made, skipped because the engine has no such object (a comment on SQLite, an extension outside Postgres), refused with `ErrNotInPhase1` because the engine makes it only by rebuilding the table (decision A21), or not built yet. `ChangeKind.String` is the kind's name in a message.
+
+**Findings.** Each refusal and report is a `Finding`: the `Owner`, the `Object` it is about in the canonical path form (`table "widgets" column "sku"`), whether it is `Refused`, the `Message`, and an `Err` to test with `errors.Is` (`ErrNotInPhase1`). `Finding.String` is the line a run prints, `refused acme/widgets: table "widgets" column "qty": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable`.
+
+**Order.** Owners are planned after every owner their foreign keys reference, ties by owner name, so the order does not depend on the order the application lists them; two owners whose tables reference each other are refused with `ErrOwnerCycle`, naming both. Within an owner, tables to create come first in foreign-key order, then the changes to existing tables by table name.
+
+**Tests.** The diff is pure: a golden file, `testdata/diff/plans.golden`, holds the plan of 26 definition pairs on every engine each applies to, the changes with their SQL and every finding, regenerated with `go test -run TestDiff_GoldenPlans -update-diff` and read before committing; the same plans are made a hundred times and compared byte for byte. `TestChangeKinds_MapToThemselves` holds every kind to one unique name, a class and a line per engine. `TestChangeKinds_HaveEngineCases` is a ratchet: a kind runs only once `enginetest` has a case `TestChange<Kind>_<Engine>` for it on each engine that makes it, every kind is on its list of kinds still to come until then, and a kind with a case must come off the list. On Postgres 17 and 18, `enginetest` plans a table holding a row through `PlanTest`, which like `ApplyTestChange` exists only for those tests and goes when auto mode runs: the reprinted partial-index predicate is judged the same by the server, only the `random()` default is flagged, and the table, the probe table and the connection's transaction are left as they were. The `NOT NULL` refusal, the duplicate-index refusal, the predicate question, the rewrite answer, the probe's rollback and the ratchet were each broken with the package still compiling, and each failed its test.
 
 ## Why this is a separate module
 

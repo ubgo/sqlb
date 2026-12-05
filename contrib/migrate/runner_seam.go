@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/ddl"
 )
 
@@ -15,7 +17,7 @@ import (
 // reach it, and they live in contrib/migrate/enginetest, a module of their own
 // so the database drivers they open stay out of this one, where an unexported
 // name cannot be reached. TestChange, Ledger.ApplyTestChange,
-// Ledger.ApplyTestState and Ledger.JudgeTestOwner are that reach, and nothing
+// Ledger.ApplyTestState, Ledger.JudgeTestOwner and PlanTest are that reach, and nothing
 // else: they exist for those tests, carry no compatibility promise, and go
 // when Auto runs changes and judges generations.
 
@@ -94,4 +96,60 @@ func (l Ledger) applyTest(ctx context.Context, conn *sql.Conn, cfg Config, ch ch
 		return err
 	})
 	return out == applied && err == nil, err
+}
+
+// PlanTest is the plan auto mode makes for c on conn under cfg, without
+// running it: c validated, the tables its plan reads taken from the
+// catalogue, the engine asked what text cannot judge in a transaction it
+// rolls back, and the diff against the state recorded, which is recorded's
+// state row or none when recorded is nil. Each change comes back as its kind,
+// its path and its detail, then each statement on a line of its own; each
+// finding as Finding.String. It exists for this module's engine tests only;
+// see TestChange.
+func PlanTest(ctx context.Context, conn *sql.Conn, cfg Config, c Contribution, recorded *Contribution) (changes, findings []string, err error) {
+	if err := validateContributions(cfg, []Contribution{c}); err != nil {
+		return nil, nil, err
+	}
+	o := owned{c: c, label: c.Owner}
+	for _, t := range c.Tables {
+		desc, err := t.Describe()
+		if err != nil {
+			return nil, nil, err
+		}
+		o.tables = append(o.tables, ownedTable{def: t, desc: desc})
+	}
+	var prev recordedState
+	if recorded != nil {
+		text, err := ownerState(cfg.Dialect, *recorded)
+		if err != nil {
+			return nil, nil, err
+		}
+		if prev, err = parseState(text); err != nil {
+			return nil, nil, err
+		}
+	}
+	h, err := newHints(descriptions(o.tables), c.Renames, c.Retired)
+	if err != nil {
+		return nil, nil, err
+	}
+	live, err := catalog.Read(ctx, conn, cfg.Dialect, liveNames(o, h))
+	if err != nil {
+		return nil, nil, err
+	}
+	canon, err := canonicalise(ctx, conn, cfg.Dialect, o, live)
+	if err != nil {
+		return nil, nil, err
+	}
+	cs, fs := diff(o, live, canon, prev, cfg)
+	for _, ch := range cs {
+		lines := []string{ch.changeKind.String() + " " + ch.path + ": " + ch.detail}
+		for _, st := range ch.script {
+			lines = append(lines, "    "+st.SQL)
+		}
+		changes = append(changes, strings.Join(lines, "\n"))
+	}
+	for _, f := range fs {
+		findings = append(findings, f.String())
+	}
+	return changes, findings, nil
 }
