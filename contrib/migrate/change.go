@@ -1,0 +1,126 @@
+package migrate
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/ddl"
+)
+
+// A change is one step the migrator takes to bring an owner's tables to their
+// definitions: a table created, a column added, an index built. Each change
+// is applied on its own, in a transaction of its own with its ledger row where
+// the engine allows it, so a failure undoes only that change and every change
+// before it stays applied and recorded; the next start continues from there.
+// One transaction for a whole plan was measured not to hold: SQLite ignores
+// PRAGMA foreign_keys inside one, and a Postgres NOT VALID constraint
+// validated in the same transaction keeps the table locked throughout.
+
+// change is one step of a plan, as the runner applies it.
+type change struct {
+	// owner is the contribution the change belongs to, and the owner of its
+	// ledger row.
+	owner string
+	// path names the object the change is about, in the canonical
+	// encoding's form (table "widgets" column "note"). It names the change in
+	// an error and starts the row's detail.
+	path string
+	// table is the relation the change locks, as Postgres resolves it,
+	// quoted and qualified: what a lock_timeout error asks pg_locks about to
+	// name the sessions holding it. Empty names no blockers.
+	table string
+	// effect is what the change does to code that does not know it.
+	effect Effect
+	// generation is the owner's generation the change is applied under.
+	generation int64
+	// detail says what the change does, in one line, after its path.
+	detail string
+	// script is the change's statements, run in order.
+	script ddl.Script
+	// check, when set, runs before the statements and refuses the change by
+	// returning an error: a unique index on a column holding duplicates, a
+	// narrowing over values that do not fit. It runs where the statements do,
+	// so what it read is what they change.
+	check func(ctx context.Context, q sqlb.DBTX) error
+}
+
+// rowDetail is the change in one line for the ledger's detail column, which
+// starts with the object's path.
+func (c change) rowDetail() string {
+	if c.detail == "" {
+		return c.path
+	}
+	return c.path + ": " + c.detail
+}
+
+// fingerprint is where the ledger stands: the last seq, zero when no row has
+// one, and how many rows it holds. A plan is made against one; the runner
+// reads it again under the lock before each change and applies the change
+// only when nothing moved. The count is what notices a row written without a
+// seq, which every Ledger.Apply of an earlier release writes, so a hand-written
+// migration another process recorded meanwhile makes the plan stale too.
+type fingerprint struct {
+	seq, count int64
+}
+
+// outcome is what applying one change came to when it did not fail.
+type outcome uint8
+
+const (
+	// applied is a change run and recorded.
+	applied outcome = iota + 1
+	// replan is a change not run, because the ledger moved since the plan:
+	// another process recorded something, so the plan may be stale and the
+	// owner is planned again.
+	replan
+)
+
+// Config is how a run reaches the database and how long a change may wait
+// for a table's lock. Its zero value is the default: no direct connection and
+// a lock_timeout of DefaultLockTimeout.
+//
+// It holds the fields the change runner reads; the planner and the run that
+// call it complete it.
+type Config struct {
+	// Direct is a pool that reaches Postgres without a transaction pooler.
+	// A Postgres change with a statement that cannot run in a transaction,
+	// CREATE INDEX CONCURRENTLY, runs on one of its connections under the
+	// session form of the migration lock, which a transaction pooler could
+	// leave held on a server connection nobody owns. Without it such a change
+	// is refused with ErrPoolerNeedsDirect, unless the ledger's lock is a
+	// plain Locker held on the run's own connection (LockSession), which the
+	// caller already declared direct. An application that connects to
+	// Postgres directly passes its own pool. Other engines do not read it.
+	Direct *sql.DB
+	// LockTimeout bounds how long each Postgres change waits for a lock on a
+	// table it changes, set as lock_timeout after the migration lock is taken
+	// and only for that change; zero or negative is DefaultLockTimeout. A
+	// change that waits longer fails fast with ErrLockTimeout, rather than
+	// queueing every other query on the table behind its own wait.
+	LockTimeout time.Duration
+}
+
+// DefaultLockTimeout is a change's lock_timeout when Config.LockTimeout is
+// zero: long enough for a lock held by an ordinary short transaction, short
+// enough that a change stuck behind a long one does not stall the table for
+// everyone queued behind it.
+const DefaultLockTimeout = 5 * time.Second
+
+// The change runner's errors.
+var (
+	// ErrLockTimeout is a change that waited past Config.LockTimeout for a
+	// lock on a table it changes. It is rolled back; the error names the
+	// sessions that held the table when it gave up, read best effort after
+	// the rollback. Nothing retries it: running again later, when the
+	// blocking transaction has ended, is the caller's decision.
+	ErrLockTimeout = errors.New("migrate: a change waited too long for a table's lock")
+	// ErrPoolerNeedsDirect is a Postgres change that cannot run in a
+	// transaction, CREATE INDEX CONCURRENTLY, with no Config.Direct and a
+	// transaction-level migration lock: the lock that covers it is a session
+	// lock, which a transaction pooler can leave held, so it needs a
+	// connection that reaches Postgres directly.
+	ErrPoolerNeedsDirect = errors.New("migrate: a change that cannot run in a transaction needs Config.Direct, a connection without a transaction pooler")
+)

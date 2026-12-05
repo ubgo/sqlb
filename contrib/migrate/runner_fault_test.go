@@ -1,0 +1,356 @@
+package migrate_test
+
+import (
+	"context"
+	"database/sql/driver"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/contrib/migrate"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/render"
+)
+
+// The change runner's failure branches, driven with the fault driver: every
+// statement the runner sends can be made to fail, and each case checks what
+// ran, in order, so a failure is seen to roll back the change with its row,
+// reset lock_timeout and release a session lock, and never to commit.
+
+// sqlStateErr is a database error carrying a SQLSTATE, as pgx's and lib/pq's
+// errors do.
+type sqlStateErr string
+
+func (e sqlStateErr) Error() string    { return "SQLSTATE " + string(e) }
+func (e sqlStateErr) SQLState() string { return string(e) }
+
+// lockTimedOut is Postgres giving up on lock_timeout.
+const lockTimedOut = sqlStateErr("55P03")
+
+// stepNames names each statement the runner sends by its part in the
+// protocol, so a case reads as the protocol rather than as SQL. A statement
+// that matches none, a change's own or BEGIN, COMMIT and ROLLBACK, is kept as
+// it ran.
+var stepNames = []struct{ match, name string }{
+	{"pg_try_advisory_xact_lock", "try-xact-lock"},
+	{"pg_try_advisory_lock", "try-session-lock"},
+	{"pg_advisory_unlock", "unlock"},
+	{"GET_LOCK", "get-lock"},
+	{"RELEASE_LOCK", "release-lock"},
+	{"coalesce(max(", "read-ledger"},
+	{"set_config('lock_timeout'", "set-timeout"},
+	{"RESET lock_timeout", "reset-timeout"},
+	{"pg_locks", "read-blockers"},
+	{"INSERT INTO", "record"},
+}
+
+// steps is what f ran, named.
+func steps(f *faultDB) string {
+	out := make([]string, 0, len(f.log))
+	for _, s := range f.log {
+		name := s
+		for _, n := range stepNames {
+			if strings.Contains(s, n.match) {
+				name = n.name
+				break
+			}
+		}
+		out = append(out, name)
+	}
+	return strings.Join(out, " | ")
+}
+
+// runnerCase is one run of a change against a fault database.
+type runnerCase struct {
+	name   string
+	edit   func(pinned, direct *faultDB, c *migrate.TestChange)
+	direct bool // pass the direct database as Config.Direct
+	want   error
+	// applied is the expected report; pinned and direct are what each
+	// database ran.
+	applied        bool
+	pinned, onDial string
+	// says is a fragment the error must contain.
+	says string
+}
+
+// ledgerAt is where every case's ledger stands when the change was planned.
+var ledgerAt = []driver.Value{int64(3), int64(5)}
+
+// blockerRow is one session holding the change's table.
+var blockerRow = []driver.Value{int64(42), "AccessExclusiveLock", "widgets-admin", "idle in transaction"}
+
+// fresh is a fault database on which every statement the runner sends on
+// Postgres succeeds.
+func fresh() *faultDB {
+	return &faultDB{
+		exec: map[string]error{
+			"set_config": nil, "ALTER": nil, "CREATE INDEX": nil, "INSERT INTO": nil, "RESET": nil, "pg_advisory_unlock": nil,
+		},
+		query: map[string]fakeQuery{
+			"pg_try_advisory_xact_lock": {rows: 1},
+			"pg_try_advisory_lock":      {rows: 1},
+			"coalesce(max(":             {rows: 1, values: ledgerAt},
+			"pg_locks":                  {rows: 1, values: blockerRow},
+		},
+	}
+}
+
+// runCases runs each case with a fresh pair of databases through l.
+func runCases(t *testing.T, l migrate.Ledger, base migrate.TestChange, cases []runnerCase) {
+	t.Helper()
+	ctx := context.Background()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pinned, direct := fresh(), fresh()
+			c := base
+			if tc.edit != nil {
+				tc.edit(pinned, direct, &c)
+			}
+			var cfg migrate.Config
+			if tc.direct {
+				cfg.Direct = direct.open()
+			}
+			conn, err := pinned.open().Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := l.ApplyTestChange(ctx, conn, cfg, c)
+			// A transaction left open keeps its connection, and closing the
+			// connection would wait for it for ever, so it is a failure here
+			// and the connection is left to the test's end.
+			if n := pinned.openTx() + direct.openTx(); n > 0 {
+				t.Fatalf("%d transactions left open (%v); ran %s", n, err, steps(pinned))
+			}
+			_ = conn.Close()
+			switch {
+			case errors.Is(err, errUnexpected):
+				t.Fatalf("the case sent a statement the fake was not told about: %v", err)
+			case tc.want == nil && err != nil:
+				t.Fatalf("got %v, want no error", err)
+			case tc.want != nil && !errors.Is(err, tc.want):
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if tc.says != "" && (err == nil || !strings.Contains(err.Error(), tc.says)) {
+				t.Errorf("the error %v does not say %q", err, tc.says)
+			}
+			if got != tc.applied {
+				t.Errorf("applied = %v, want %v", got, tc.applied)
+			}
+			if s := steps(pinned); s != tc.pinned {
+				t.Errorf("the run's connection ran\n  %s\nwant\n  %s", s, tc.pinned)
+			}
+			if s := steps(direct); s != tc.onDial {
+				t.Errorf("the direct connection ran\n  %s\nwant\n  %s", s, tc.onDial)
+			}
+		})
+	}
+}
+
+// failExec makes the statement matching match fail with err.
+func failExec(match string, err error) func(pinned, direct *faultDB, c *migrate.TestChange) {
+	return func(pinned, direct *faultDB, _ *migrate.TestChange) {
+		pinned.exec[match], direct.exec[match] = err, err
+	}
+}
+
+// failQuery makes the query matching match fail as q says.
+func failQuery(match string, q fakeQuery) func(pinned, direct *faultDB, c *migrate.TestChange) {
+	return func(pinned, direct *faultDB, _ *migrate.TestChange) {
+		pinned.query[match], direct.query[match] = q, q
+	}
+}
+
+// refuse is a change's check that refuses it.
+func refuse(_, _ *faultDB, c *migrate.TestChange) {
+	c.Check = func(context.Context, sqlb.DBTX) error { return errBoom }
+}
+
+// widgetsChange is a transactional change planned at ledgerAt.
+func widgetsChange() migrate.TestChange {
+	return migrate.TestChange{
+		Owner: "acme/widgets", Path: `table "widgets" column "note"`, Table: `"widgets"`, Detail: "add column",
+		Effect: migrate.EffectAdditive, Generation: 1,
+		Script:     ddl.Script{{SQL: "ALTER A", Transactional: true}},
+		PlannedSeq: 3, PlannedCount: 5,
+	}
+}
+
+// concurrentChange is widgetsChange as a statement that cannot run in a
+// transaction.
+func concurrentChange() migrate.TestChange {
+	c := widgetsChange()
+	c.Script = ddl.Script{{SQL: "CREATE INDEX CONCURRENTLY widgets_note"}}
+	return c
+}
+
+func newLedger(t *testing.T, d render.Dialect, lock migrate.Locker) migrate.Ledger {
+	t.Helper()
+	l, err := migrate.NewLedger(d, "ledger", lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// TestChangeRunner_InOneTransactionRollsBackOnEveryFailure covers a change
+// that runs in one transaction under Postgres's transaction lock: each
+// failure after BEGIN rolls the change and its row back and commits nothing,
+// a moved ledger rolls back and asks for a new plan, and lock_timeout names
+// who held the table.
+func TestChangeRunner_InOneTransactionRollsBackOnEveryFailure(t *testing.T) {
+	pg := sqlb.PostgresDialect{}
+	before := "BEGIN | try-xact-lock | read-ledger | set-timeout"
+	runCases(t, newLedger(t, pg, migrate.EngineLock(pg, "ledger")), widgetsChange(), []runnerCase{
+		{name: "control", applied: true, pinned: before + " | ALTER A | record | COMMIT"},
+		{name: "BEGIN fails", edit: func(p, _ *faultDB, _ *migrate.TestChange) { p.beginErr = errBoom }, want: errBoom},
+		{name: "the lock's try fails", edit: failQuery("pg_try_advisory_xact_lock", fakeQuery{err: errBoom}), want: errBoom,
+			pinned: "BEGIN | ROLLBACK"},
+		{name: "reading the ledger fails", edit: failQuery("coalesce(max(", fakeQuery{err: errBoom}), want: errBoom,
+			pinned: "BEGIN | try-xact-lock | ROLLBACK"},
+		{name: "the ledger moved", edit: failQuery("coalesce(max(", fakeQuery{rows: 1, values: []driver.Value{int64(3), int64(6)}}),
+			pinned: "BEGIN | try-xact-lock | read-ledger | ROLLBACK"},
+		{name: "setting lock_timeout fails", edit: failExec("set_config", errBoom), want: errBoom,
+			pinned: "BEGIN | try-xact-lock | read-ledger | ROLLBACK"},
+		{name: "the check refuses", edit: refuse, want: errBoom, pinned: before + " | ROLLBACK"},
+		{name: "a statement fails", edit: failExec("ALTER", errBoom), want: errBoom, pinned: before + " | ROLLBACK", says: "ALTER A"},
+		{name: "the row fails", edit: failExec("INSERT INTO", errBoom), want: errBoom, pinned: before + " | ALTER A | ROLLBACK"},
+		{name: "COMMIT fails", edit: func(p, _ *faultDB, _ *migrate.TestChange) { p.commitErr = errBoom }, want: errBoom,
+			pinned: before + " | ALTER A | record"},
+		{name: "lock_timeout names who held the table", edit: failExec("ALTER", lockTimedOut), want: migrate.ErrLockTimeout,
+			pinned: before + " | ROLLBACK | read-blockers",
+			says:   `"widgets" is held by pid 42 (AccessExclusiveLock, application "widgets-admin", idle in transaction)`},
+		{name: "lock_timeout when who held it cannot be read",
+			edit: func(p, d *faultDB, c *migrate.TestChange) {
+				failExec("ALTER", lockTimedOut)(p, d, c)
+				failQuery("pg_locks", fakeQuery{err: errBoom})(p, d, c)
+			},
+			want: migrate.ErrLockTimeout, pinned: before + " | ROLLBACK", says: "could not be read: boom"},
+		{name: "lock_timeout on a change naming no table",
+			edit: func(p, d *faultDB, c *migrate.TestChange) { failExec("ALTER", lockTimedOut)(p, d, c); c.Table = "" },
+			want: migrate.ErrLockTimeout, pinned: before + " | ROLLBACK", says: "names no table"},
+	})
+
+	// A held lock is tried once and given up on, rolled back, when the lock
+	// says not to wait.
+	held := newLedger(t, pg, migrate.PostgresXactLock{Key: 1, Wait: migrate.LockNoWait})
+	runCases(t, held, widgetsChange(), []runnerCase{
+		{name: "the lock is held", edit: failQuery("pg_try_advisory_xact_lock", fakeQuery{rows: 1, values: []driver.Value{false}}),
+			want: migrate.ErrLocked, pinned: "BEGIN | try-xact-lock | ROLLBACK"},
+	})
+}
+
+// TestChangeRunner_AloneReleasesEverythingOnEveryFailure covers a Postgres
+// change that cannot run in a transaction: it runs on Config.Direct under the
+// session lock, its row follows in its own transaction, and every failure
+// resets lock_timeout once it was set and releases the session lock once it
+// was taken. Without Direct it is refused before anything runs.
+func TestChangeRunner_AloneReleasesEverythingOnEveryFailure(t *testing.T) {
+	pg := sqlb.PostgresDialect{}
+	locked := "try-session-lock | read-ledger | set-timeout"
+	after := "reset-timeout | unlock"
+	runCases(t, newLedger(t, pg, migrate.EngineLock(pg, "ledger")), concurrentChange(), []runnerCase{
+		{name: "control", direct: true, applied: true,
+			onDial: locked + " | CREATE INDEX CONCURRENTLY widgets_note | BEGIN | record | COMMIT | " + after},
+		{name: "no Direct", want: migrate.ErrPoolerNeedsDirect},
+		{name: "Direct cannot connect", direct: true, edit: func(_, d *faultDB, _ *migrate.TestChange) { d.connectErr = errBoom }, want: errBoom},
+		{name: "the session lock's try fails", direct: true, edit: failQuery("pg_try_advisory_lock", fakeQuery{err: errBoom}), want: errBoom},
+		{name: "reading the ledger fails", direct: true, edit: failQuery("coalesce(max(", fakeQuery{err: errBoom}), want: errBoom,
+			onDial: "try-session-lock | unlock"},
+		{name: "the ledger moved", direct: true, edit: failQuery("coalesce(max(", fakeQuery{rows: 1, values: []driver.Value{int64(4), int64(6)}}),
+			onDial: "try-session-lock | read-ledger | unlock"},
+		{name: "setting lock_timeout fails", direct: true, edit: failExec("set_config", errBoom), want: errBoom,
+			onDial: "try-session-lock | read-ledger | unlock"},
+		{name: "the check refuses", direct: true, edit: refuse, want: errBoom, onDial: locked + " | " + after},
+		{name: "the statement fails", direct: true, edit: failExec("CREATE INDEX", errBoom), want: errBoom, onDial: locked + " | " + after},
+		{name: "the row's BEGIN fails", direct: true, edit: func(_, d *faultDB, _ *migrate.TestChange) { d.beginErr = errBoom }, want: errBoom,
+			onDial: locked + " | CREATE INDEX CONCURRENTLY widgets_note | " + after},
+		{name: "the row fails", direct: true, edit: failExec("INSERT INTO", errBoom), want: errBoom,
+			onDial: locked + " | CREATE INDEX CONCURRENTLY widgets_note | BEGIN | ROLLBACK | " + after},
+		{name: "the row's COMMIT fails", direct: true, edit: func(_, d *faultDB, _ *migrate.TestChange) { d.commitErr = errBoom }, want: errBoom,
+			onDial: locked + " | CREATE INDEX CONCURRENTLY widgets_note | BEGIN | record | " + after},
+		{name: "RESET fails", direct: true, edit: failExec("RESET", errBoom), want: errBoom,
+			onDial: locked + " | CREATE INDEX CONCURRENTLY widgets_note | BEGIN | record | COMMIT | unlock"},
+		{name: "the unlock fails", direct: true, edit: failExec("pg_advisory_unlock", errBoom), want: errBoom,
+			onDial: locked + " | CREATE INDEX CONCURRENTLY widgets_note | BEGIN | record | COMMIT | reset-timeout"},
+		{name: "lock_timeout names who held the table", direct: true, edit: failExec("CREATE INDEX", lockTimedOut), want: migrate.ErrLockTimeout,
+			onDial: locked + " | read-blockers | " + after, says: "pid 42"},
+	})
+}
+
+// TestChangeRunner_APlainLockIsHeldForTheRun covers a ledger whose lock is a
+// plain Locker, Postgres's session lock: it is taken before the change and
+// released after it, whatever happened, and a change that cannot run in a
+// transaction runs on the run's own connection under it, since that lock is
+// chosen only for a direct connection.
+func TestChangeRunner_APlainLockIsHeldForTheRun(t *testing.T) {
+	pg := sqlb.PostgresDialect{}
+	l := newLedger(t, pg, migrate.PostgresAdvisoryLock{Key: 1})
+	runCases(t, l, widgetsChange(), []runnerCase{
+		{name: "in one transaction", applied: true,
+			pinned: "try-session-lock | BEGIN | read-ledger | set-timeout | ALTER A | record | COMMIT | unlock"},
+		{name: "the lock fails", edit: failQuery("pg_try_advisory_lock", fakeQuery{err: errBoom}), want: errBoom},
+		{name: "a statement fails", edit: failExec("ALTER", errBoom), want: errBoom,
+			pinned: "try-session-lock | BEGIN | read-ledger | set-timeout | ROLLBACK | unlock"},
+		{name: "the unlock fails after the change", edit: failExec("pg_advisory_unlock", errBoom), want: errBoom,
+			pinned: "try-session-lock | BEGIN | read-ledger | set-timeout | ALTER A | record | COMMIT"},
+	})
+	runCases(t, l, concurrentChange(), []runnerCase{
+		{name: "alone, on the run's connection", applied: true,
+			pinned: "try-session-lock | read-ledger | set-timeout | CREATE INDEX CONCURRENTLY widgets_note | BEGIN | record | COMMIT | reset-timeout | unlock"},
+	})
+}
+
+// TestChangeRunner_MySQLRunsEveryChangeAlone covers MySQL, which commits
+// each DDL statement implicitly: the change runs under the named lock held
+// for the run, as Execute runs a script, and its row follows in a
+// transaction of its own, so a failed statement leaves no row. MySQL has no
+// lock_timeout step.
+func TestChangeRunner_MySQLRunsEveryChangeAlone(t *testing.T) {
+	my := sqlb.MySQLDialect{}
+	edit := func(more func(p, d *faultDB, c *migrate.TestChange)) func(p, d *faultDB, c *migrate.TestChange) {
+		return func(p, d *faultDB, c *migrate.TestChange) {
+			p.query["GET_LOCK"] = fakeQuery{rows: 1}
+			p.exec["RELEASE_LOCK"] = nil
+			if more != nil {
+				more(p, d, c)
+			}
+		}
+	}
+	runCases(t, newLedger(t, my, migrate.EngineLock(my, "ledger")), widgetsChange(), []runnerCase{
+		{name: "control", edit: edit(nil), applied: true, pinned: "get-lock | read-ledger | BEGIN | ALTER A | COMMIT | BEGIN | record | COMMIT | release-lock"},
+		{name: "a statement fails", edit: edit(failExec("ALTER", errBoom)), want: errBoom, pinned: "get-lock | read-ledger | BEGIN | ROLLBACK | release-lock"},
+		{name: "the row fails", edit: edit(failExec("INSERT INTO", errBoom)), want: errBoom,
+			pinned: "get-lock | read-ledger | BEGIN | ALTER A | COMMIT | BEGIN | ROLLBACK | release-lock"},
+	})
+}
+
+// TestChangeRunner_SQLiteBeginsImmediate covers SQLite: the change and its
+// row run in one transaction begun IMMEDIATE, ended by statements, and a
+// failure rolls both back.
+func TestChangeRunner_SQLiteBeginsImmediate(t *testing.T) {
+	lite := sqlb.SQLiteDialect{}
+	edit := func(more func(p, d *faultDB, c *migrate.TestChange)) func(p, d *faultDB, c *migrate.TestChange) {
+		return func(p, d *faultDB, c *migrate.TestChange) {
+			p.exec["BEGIN IMMEDIATE"], p.exec["COMMIT"], p.exec["ROLLBACK"] = nil, nil, nil
+			if more != nil {
+				more(p, d, c)
+			}
+		}
+	}
+	runCases(t, newLedger(t, lite, nil), widgetsChange(), []runnerCase{
+		{name: "control", edit: edit(nil), applied: true, pinned: "BEGIN IMMEDIATE | read-ledger | ALTER A | record | COMMIT"},
+		{name: "a statement fails", edit: edit(failExec("ALTER", errBoom)), want: errBoom, pinned: "BEGIN IMMEDIATE | read-ledger | ROLLBACK"},
+		{name: "the row fails", edit: edit(failExec("INSERT INTO", errBoom)), want: errBoom,
+			pinned: "BEGIN IMMEDIATE | read-ledger | ALTER A | ROLLBACK"},
+	})
+}
+
+// TestApplyTestChange_RefusesAZeroLedger pins that the seam fails rather than
+// panics on a Ledger not made by NewLedger.
+func TestApplyTestChange_RefusesAZeroLedger(t *testing.T) {
+	if _, err := (migrate.Ledger{}).ApplyTestChange(context.Background(), nil, migrate.Config{}, widgetsChange()); !errors.Is(err, migrate.ErrNoLedgerDialect) {
+		t.Fatalf("got %v, want ErrNoLedgerDialect", err)
+	}
+}
