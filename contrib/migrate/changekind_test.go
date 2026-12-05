@@ -72,10 +72,6 @@ var kindsToCome = map[ChangeKind]string{
 	ChangeRenameColumn:     "PR 18",
 	ChangeRenameIndex:      "PR 18",
 	ChangeRenameConstraint: "PR 18",
-	ChangeDropTable:        "PR 19",
-	ChangeDropColumn:       "PR 19",
-	ChangeDropIndex:        "PR 19",
-	ChangeDropConstraint:   "PR 19",
 	ChangeCreateExtension:  "PR 20",
 	ChangeUpdateExtension:  "PR 20",
 }

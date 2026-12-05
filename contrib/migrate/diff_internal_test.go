@@ -187,7 +187,9 @@ type diffCase struct {
 	engines []string
 	// allowTypeChange is the run's Config.AllowTypeChange.
 	allowTypeChange bool
-	build           func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState)
+	// allowDrop is the run's Config.AllowDrop.
+	allowDrop bool
+	build     func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState)
 }
 
 // snapshot is a snapshot of the given tables in the fixture's default schema.
@@ -395,6 +397,20 @@ var diffCases = []diffCase{
 		lt.ForeignKeys = append(lt.ForeignKeys, fk)
 		c.Retired = []Retirement{RetireColumn(widgetsT, "legacy")}
 		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "retired objects under AllowDrop: the drop phase's, so not reported; the undeclared ones are", allowDrop: true, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns = append(lt.Columns, catalog.Column{Name: "legacy", Type: "text", Nullable: true}, catalog.Column{Name: "notes", Type: "text", Nullable: true})
+		lt.Indexes = append(lt.Indexes, schema.Index{Name: "widgets_by_legacy", Columns: []string{"legacy"}}, schema.Index{Name: "widgets_legacy_key", Columns: []string{"legacy"}, Unique: true})
+		lt.Checks = append(lt.Checks, schema.Check{Name: "widgets_name_ok", Expr: "name <> ''"})
+		c.Retired = []Retirement{
+			RetireColumn(widgetsT, "legacy"), RetireIndex(widgetsT, "widgets_by_legacy"),
+			RetireConstraint(ddl.TableConstraint{Table: widgetsT, Name: "widgets_name_ok"}), RetireConstraint(ddl.TableConstraint{Table: widgetsT, Name: "widgets_legacy_key"}),
+			RetireTable(sqlb.Table{Name: "widget_tags"}),
+		}
+		tags := catalog.Table{Name: "widget_tags", Schema: f.defaultSchema, Columns: []catalog.Column{{Name: "id", Type: "integer"}}}
+		return c, snapshot(f, lt, tags), noCanon, recordedState{}
 	}},
 	{name: "an index the database has under another name: refused, RenameIndex suggested", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
 		c := widgetsOwner(f.widgets(nil))
@@ -793,7 +809,7 @@ func allPlans(t *testing.T) string {
 				continue
 			}
 			c, live, canon, prev := dc.build(t, f)
-			changes, findings := diff(ownedOf(t, c), live, canon, prev, Config{Dialect: f.d, AllowTypeChange: dc.allowTypeChange})
+			changes, findings := diff(ownedOf(t, c), live, canon, prev, Config{Dialect: f.d, AllowTypeChange: dc.allowTypeChange, AllowDrop: dc.allowDrop})
 			b.WriteString("== " + dc.name + " (" + f.engine + ")\n")
 			b.WriteString(planText(changes, findings))
 			b.WriteString("\n")

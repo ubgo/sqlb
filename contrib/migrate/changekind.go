@@ -84,14 +84,18 @@ const (
 	// ChangeRenameConstraint renames a check, foreign key or unique
 	// constraint (RenameConstraint).
 	ChangeRenameConstraint
-	// ChangeDropTable drops a table the owner retired (RetireTable).
+	// ChangeDropTable drops a table the owner retired (RetireTable), under
+	// Config.AllowDrop, after the retired tables that reference it.
 	ChangeDropTable
-	// ChangeDropColumn drops a column the owner retired (RetireColumn).
+	// ChangeDropColumn drops a column the owner retired (RetireColumn),
+	// under Config.AllowDrop.
 	ChangeDropColumn
-	// ChangeDropIndex drops an index the owner retired (RetireIndex).
+	// ChangeDropIndex drops an index the owner retired (RetireIndex), under
+	// Config.AllowDrop: in the change's transaction, or CONCURRENTLY and
+	// alone when the retirement says Concurrently.
 	ChangeDropIndex
-	// ChangeDropConstraint drops a constraint the owner retired
-	// (RetireConstraint).
+	// ChangeDropConstraint drops a foreign key, check or UNIQUE constraint
+	// the owner retired (RetireConstraint), under Config.AllowDrop.
 	ChangeDropConstraint
 	// ChangeComment sets a table's or column's comment to the declared one.
 	// A comment the database has and no definition declares is reported,
@@ -259,10 +263,10 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeRenameColumn:       {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeRenameIndex:        {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeRenameConstraint:   {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropTable:          {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropColumn:         {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropIndex:          {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropConstraint:     {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
+	ChangeDropTable:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeDropColumn:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeDropIndex:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeDropConstraint:     {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeComment:            {supportRuns, supportSkipped, supportNotInPhase1},
 	ChangeCreateExtension:    {supportNotBuilt, supportSkipped, supportSkipped},
 	ChangeUpdateExtension:    {supportNotBuilt, supportSkipped, supportSkipped},

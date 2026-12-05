@@ -84,10 +84,11 @@ type Contribution struct {
 	// adding one is a change of definitions and needs a new Generation.
 	Renames []Rename
 	// Retired names objects the owner declared once and no longer declares,
-	// which a run may drop only when the application allows it; an object
-	// that is simply missing from the definitions is never dropped.
-	// Validation refuses a retired object that is still declared, and a
-	// foreign key of any owner that references a retired table. Like
+	// which a run drops only under Config.AllowDrop, at the end of the run;
+	// without it one the database still has is reported and left in place,
+	// and an object that is simply missing from the definitions is never
+	// dropped. Validation refuses a retired object that is still declared,
+	// and a foreign key of any owner that references a retired table. Like
 	// Renames, the list is part of the owner's state.
 	Retired []Retirement
 }
@@ -194,16 +195,19 @@ func RenameConstraint(to ddl.TableConstraint, from string) Rename {
 }
 
 // Retirement is a hint that the owner declared an object once and declares it
-// no longer, so a run may drop it when the application allows drops; without
-// it a missing object is reported and left in place. Make it with
-// RetireTable, RetireColumn, RetireIndex or RetireConstraint; the zero value
-// names no object and is refused.
+// no longer, so a run may drop it when the application allows drops
+// (Config.AllowDrop); without it a missing object is reported and left in
+// place. Make it with RetireTable, RetireColumn, RetireIndex or
+// RetireConstraint; the zero value names no object and is refused.
 type Retirement struct {
 	kind objectKind
 	// table is the retired table, or the declared table the object was on.
 	table sqlb.Table
 	// name is the retired object's name.
 	name string
+	// concurrently is an index retirement whose drop runs as DROP INDEX
+	// CONCURRENTLY (Concurrently); false for every other kind.
+	concurrently bool
 }
 
 // RetireTable says the owner no longer declares table t, which keeps its
@@ -217,9 +221,25 @@ func RetireColumn(t sqlb.Table, name string) Retirement {
 	return Retirement{kind: kindColumn, table: t, name: name}
 }
 
-// RetireIndex says the owner's table t no longer declares the index name.
+// RetireIndex says the owner's table t no longer declares the index name. Its
+// drop is a plain DROP INDEX in the change's own transaction, which holds the
+// table's strongest lock for the moment the drop takes; an index that was
+// declared Concurrently() is retired with Concurrently too.
 func RetireIndex(t sqlb.Table, name string) Retirement {
 	return Retirement{kind: kindIndex, table: t, name: name}
+}
+
+// Concurrently makes an index retirement's drop DROP INDEX CONCURRENTLY, as
+// the index's declaration said Concurrently() for its build: the drop then
+// waits for the queries using the index instead of blocking the table, and so
+// runs alone, outside a transaction, on Config.Direct (refused in the plan
+// without it), as a concurrent build does. Retire with it an index on a table
+// too large or too busy to lock even briefly. It says how the drop runs, not
+// what the schema is, so it is not part of the owner's state. Validation
+// refuses it on a retirement of anything but an index.
+func (r Retirement) Concurrently() Retirement {
+	r.concurrently = true
+	return r
 }
 
 // RetireConstraint says the owner's table no longer declares the constraint

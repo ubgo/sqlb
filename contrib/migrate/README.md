@@ -25,6 +25,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Contributions](#contributions)
 - [Statements and steps](#statements-and-steps)
 - [What auto mode changes and refuses](#what-auto-mode-changes-and-refuses)
+- [Retiring and dropping](#retiring-and-dropping)
 - [Why this is a separate module](#why-this-is-a-separate-module)
 
 ## Auto mode
@@ -45,9 +46,11 @@ res, err := migrate.Auto(ctx, db, cfg, widgets.Contribution(), orders.Contributi
 5. It runs the owner's statements and Go steps the ledger does not record as run, after the definitions' changes, in the order written, each as one change ([Statements and steps](#statements-and-steps)).
 6. It writes the owner's state row last, and only when the owner's definitions or generation moved, so a second run with nothing to do applies nothing and writes no row.
 
+Under `Config.AllowDrop`, once every owner is done, it drops what the owners retired and the database still has ([Retiring and dropping](#retiring-and-dropping)).
+
 Two processes that start together take turns change by change, and the second finds the work done. `Auto` stops at the first owner it cannot bring to its definitions, with what it applied before in its `Result`:
 
-- `ErrRefused` names the owner and every refusal, and none of that owner's changes ran.
+- `ErrRefused` names the owner and every refusal, and none of that owner's changes ran; for a refused drop it names every refused drop, and no drop ran.
 - `ErrNewerDatabase` or `ErrUnknownMigration` means a newer release migrated the database, under `Config.Newer`.
 - Otherwise it is the error of the change that failed, whose transaction rolled back: `ErrLockTimeout`, `ErrValueDoesNotConvert` for a type change under `AllowTypeChange` over a value that does not convert, `ErrDuplicateKeys` for a unique index over a key held twice, `ErrColumnHoldsNull` for a column made `NOT NULL` over a row holding `NULL`, `ErrOrphanRows` or `ErrCheckViolated` for a foreign key or check over rows it would refuse, or the database's own error.
 
@@ -63,6 +66,7 @@ Every change before the stop is applied and recorded, and the next run continues
 | `Direct` | a pool that reaches Postgres without a transaction pooler, for a change that cannot run in a transaction | none: such a change is refused with `ErrPoolerNeedsDirect` |
 | `LockTimeout` | how long a Postgres change waits for a lock on a table it changes | `DefaultLockTimeout`, five seconds |
 | `AllowTypeChange` | change a Postgres column's type in a way that is not a widening, after checking every value converts | off: such a change is refused |
+| `AllowDrop` | drop, on Postgres, the objects a contribution retired that the database still has, at the end of the run ([Retiring and dropping](#retiring-and-dropping)) | off: a retired object is reported and left in place |
 | `Newer` | what to do at an owner for which the database is newer than this release | `NewerRefuseBreaking` |
 | `DryRun` | plan and report, change nothing | off |
 | `Report` | a `*slog.Logger` that gets one line per change, legacy row adopted, finding and older owner, and one at the end | nothing reported |
@@ -73,7 +77,7 @@ The lock's name defaults to the table's (decision A11). Two runs on one ledger t
 **What a run returns.** `Result.Applied` is every change applied, in order, as `Changes`. `Result.Adopted` is every row adopted from `Config.Legacy`. `Result.Findings` is everything left in place and reported:
 
 - objects no definition declares;
-- retired objects;
+- retired objects the database still has, when `AllowDrop` is off;
 - hand-written migrations whose script changed after they ran, and `Once` statements whose text did;
 - what differs at an owner this release is older for;
 - the refusal the run stopped on, when it stopped on one.
@@ -115,10 +119,7 @@ A typical deploy runs `Auto` in a release job and starts its servers with `Check
 
 **Hand-written migrations.** `Contribution.Migrations` run before the owner's definitions, in their order, each in a change of its own. Each is recorded as a `migration` row under its name, the same row `Ledger.Apply` writes, so a library can move from `Ledger.Apply` to a contribution and keep its history. If a migration's script changed after it ran, the run reports it as a finding and leaves it as it ran; it does not refuse. If the ledger records a migration the contribution does not list, a newer release wrote it. The owner is then treated as older, and the run refuses with `ErrUnknownMigration` unless `Config.Newer` is `NewerAllow`. A baseline row, which `AdoptLedger` makes ([Moving from numbered migrations](#moving-from-numbered-migrations)), is never judged unknown, and counts as applied for a listed migration of the same name without its checksum being compared.
 
-**Not built yet.** Auto mode creates tables and adds columns, and on Postgres adds, rebuilds and replaces indexes ([what it changes and refuses](#what-auto-mode-changes-and-refuses)). It refuses every other difference and names it. It does not act on these yet:
-
-- extensions: `Contribution.Requires` is not read;
-- drops of retired objects: a retired object is reported and left in place.
+**Not built yet.** Auto mode creates tables and adds columns, and on Postgres adds, rebuilds and replaces indexes ([what it changes and refuses](#what-auto-mode-changes-and-refuses)). It refuses every other difference and names it. It does not act on extensions yet: `Contribution.Requires` is not read.
 
 The ledger's own API (`Ledger.Apply`, `Adopt`, `Script`, `Applied`) stays for an application that runs its migrations itself. Per ADR-0003 there is no migration directory, no file loader, no command line and no down migration.
 
@@ -617,7 +618,7 @@ func Contribution() migrate.Contribution {
 - `Migrations` are the owner's hand-written migrations, run by `Auto` before its definitions and recorded in the same ledger as `Ledger.Apply` records them ([Auto mode](#auto-mode)). A migration's `Owner` is empty, meaning the contribution's, or equal to it.
 - `Statements` are the owner's statements and Go steps, run after its definitions in the order written ([Statements and steps](#statements-and-steps)): the home of a backfill, which needs the tables to exist.
 - `Renames` say which declared object had another name, since a plan never guesses one: `RenameTable(to, from)`, `RenameColumn(to, from)`, `RenameIndex(to, from)` and `RenameConstraint(to, from)`. Each takes the declared object itself, the `sqlb.Table`, the `Col[T]` the queries use, the index builder the table carries (any `NamedIndex`: a value with `IndexName` and `ClauseTable`, as every engine's `CREATE INDEX` builder is) or the `ddl.TableConstraint`, so the new name cannot be misspelt; the old name is a string because nothing declares it any more.
-- `Retired` names objects the owner declared once and no longer declares: `RetireTable(t)`, `RetireColumn(t, name)`, `RetireIndex(t, name)` and `RetireConstraint(c)`. A retired object may be dropped only when the application allows drops; one that is simply missing from the definitions is never dropped.
+- `Retired` names objects the owner declared once and no longer declares: `RetireTable(t)`, `RetireColumn(t, name)`, `RetireIndex(t, name)` (with `.Concurrently()` for an index dropped `CONCURRENTLY`) and `RetireConstraint(c)`. A retired object is dropped only when the application sets `Config.AllowDrop`; one that is simply missing from the definitions is never dropped ([Retiring and dropping](#retiring-and-dropping)).
 
 Renames, retirements and statements are part of the owner's state ([Checksums](#checksums)), so adding one is a change of definitions and needs a new generation, which `migratetest.Generations` enforces.
 
@@ -632,7 +633,7 @@ Renames, retirements and statements are part of the owner's state ([Checksums](#
 - a name longer than the engine keeps, Postgres 63 bytes, MySQL 64 characters, SQLite no limit, an index's temporary name `<name>_sqlb_new` included, because Postgres truncates a longer name with only a notice and the run would then plan it again every time;
 - an unnamed index or foreign key, because a plan matches them by name;
 - a table or index name another table or index in the same schema has, in any contribution;
-- a retirement of an object still declared, or on a table the owner does not declare, and a foreign key of any owner to a retired table;
+- a retirement of an object still declared, or on a table the owner does not declare, one marked `Concurrently` that is not an index's, and a foreign key of any owner to a retired table;
 - a rename whose new name the owner does not declare, whose old name it still declares, or that renames an object to its own name;
 - a migration whose `Owner` is another owner;
 - a table that builds an index `CONCURRENTLY` with `IF NOT EXISTS`, which would skip the invalid index a failed concurrent build leaves, on every later run. It reads the statements the table builds, so it holds for any `Table`;
@@ -740,6 +741,7 @@ The type is `EngineScript`, not `Script`, because in this package `Migration.Scr
 | a column's nullability | `DROP NOT NULL`; `SET NOT NULL` as three changes, through a check added `NOT VALID` and validated, after a check that no row holds `NULL` | refused: `ErrNotInPhase1` | refused: `ErrNotInPhase1` |
 | a declared foreign key or check the table lacks | added `NOT VALID` by one change and validated by the next, each after a check of the rows it would refuse; one declared `NOT ENFORCED` added plainly, with nothing to validate | refused: `ErrNotInPhase1` | refused: `ErrNotInPhase1` |
 | a named check whose predicate changed since the owner last declared it; a foreign key or check the database holds `NOT VALID` | the check dropped and added `NOT VALID` in one change, then validated; a constraint held `NOT VALID` validated, never added again | refused: `ErrNotInPhase1` | refused: `ErrNotInPhase1` |
+| an object the owner retired (`Contribution.Retired`) that the database still has | reported, left in place; under `AllowDrop` dropped at the end of the run, never `CASCADE`, refused while something it does not drop depends on it | reported, left in place; under `AllowDrop` refused: `ErrNotInPhase1` | reported, left in place; under `AllowDrop` refused: `ErrNotInPhase1` |
 | any other difference | refused: not built yet | refused: `ErrNotInPhase1` | refused: `ErrNotInPhase1` |
 | an object no definition declares, a comment included | reported, left in place | reported, left in place | reported, left in place |
 
@@ -791,7 +793,42 @@ Any refusal means none of the owner's changes run. A predicate or default the en
 
 **Order.** Owners are planned after every owner their foreign keys reference, ties by owner name, so the order does not depend on the order the application lists them; two owners whose tables reference each other are refused with `ErrOwnerCycle`, naming both. Within an owner, tables to create come first in foreign-key order, then the changes to existing tables by table name, then the foreign key and check changes in the same table order.
 
-**Tests.** The diff is pure: a golden file, `testdata/diff/plans.golden`, holds the plan of 47 definition pairs on every engine each applies to, the changes with their SQL and every finding, regenerated with `go test -run TestDiff_GoldenPlans -update-diff` and read before committing; the same plans are made a hundred times and compared byte for byte. `TestChangeKinds_MapToThemselves` holds every kind to one unique name, a class and a line per engine. `TestChangeKinds_HaveEngineCases` is a ratchet: a kind runs only once `enginetest` has a case `TestChange<Kind>_<Engine>` for it on each engine that makes it, every kind is on its list of kinds still to come until then, and a kind with a case must come off the list. `ChangeCreateTable` and `ChangeAddColumn` are off it: `enginetest` runs each through `Auto` on Postgres, SQLite and MySQL and reads the table back. On Postgres 17 and 18, `enginetest` plans a table holding a row through `PlanDB` and `Inspect`: the reprinted partial-index predicate is judged the same by the server, only the `random()` default is flagged, and the table, the probe table and the connection's transaction are left as they were, with no ledger created. The `NOT NULL` refusal, the duplicate-index refusal, the predicate question, the rewrite answer, the probe's rollback and the ratchet were each broken with the package still compiling, and each failed its test. `ChangeAddIndex`, `ChangeRebuildIndex` and `ChangeReplaceIndex` are off it too: on Postgres 17 and 18 `enginetest` adds a plain, a partial, a unique and an engine index to a table holding rows, rebuilds a unique index a real failed `CREATE UNIQUE INDEX CONCURRENTLY` left invalid, and replaces an index, plainly, concurrently and after two interrupted replaces, each read back from `pg_index` by name, with the rows intact and an empty plan after; through PgBouncer a column and a concurrent index are refused together without `Direct` and applied with it. The refusal without `Direct`, the rule against `CONCURRENTLY` with `IF NOT EXISTS`, the duplicates check, the leftover rule and the breaking effect of a unique index were each broken and each failed its test. `ChangeAlterType` is off it on Postgres, the one engine that makes it: `TestChangeAlterType_Postgres` takes a table holding rows through five generations (widenings in place with the file node unmoved and the collation kept; a refusal while a view uses the column, then a widening that rewrites, the file node moved; a conversion refused without `AllowTypeChange`, refused under it naming a value that is not a number, then made; a narrowing refused while a value is longer), reading each type back by `attname`, checking the rows and requiring an empty plan; `TestAuto_PostgresRawTypeAdoptedIsCompared` refuses an `integer` declared over a live `bigint` and adopts `int8`. The value check, the `varchar` widening, the rewrite flag, the raw comparison and the kept collation were each broken with the package still compiling, and each failed its test. `ChangeComment` is off it as well: on Postgres 17 and 18 `enginetest` creates a table with a comment holding a quote and a backslash, changes it, adds a column with one and leaves a comment set by hand, reporting it, each read back from `obj_description` and `col_description` by name, with the rows intact and an empty plan after; on MySQL it creates and adds commented columns and refuses a changed comment with `ErrNotInPhase1`. Removing the report of an undeclared comment, the comment of an added Postgres column, the inline MySQL comment of an added column, and the Postgres change itself each failed its test, and so did refusing a comment on adoption or judging comments on SQLite.
+**Tests.** The diff is pure: a golden file, `testdata/diff/plans.golden`, holds the plan of 66 definition pairs on every engine each applies to, the changes with their SQL and every finding, regenerated with `go test -run TestDiff_GoldenPlans -update-diff` and read before committing; the same plans are made a hundred times and compared byte for byte. `TestChangeKinds_MapToThemselves` holds every kind to one unique name, a class and a line per engine. `TestChangeKinds_HaveEngineCases` is a ratchet: a kind runs only once `enginetest` has a case `TestChange<Kind>_<Engine>` for it on each engine that makes it, every kind is on its list of kinds still to come until then, and a kind with a case must come off the list. `ChangeCreateTable` and `ChangeAddColumn` are off it: `enginetest` runs each through `Auto` on Postgres, SQLite and MySQL and reads the table back. On Postgres 17 and 18, `enginetest` plans a table holding a row through `PlanDB` and `Inspect`: the reprinted partial-index predicate is judged the same by the server, only the `random()` default is flagged, and the table, the probe table and the connection's transaction are left as they were, with no ledger created. The `NOT NULL` refusal, the duplicate-index refusal, the predicate question, the rewrite answer, the probe's rollback and the ratchet were each broken with the package still compiling, and each failed its test. `ChangeAddIndex`, `ChangeRebuildIndex` and `ChangeReplaceIndex` are off it too: on Postgres 17 and 18 `enginetest` adds a plain, a partial, a unique and an engine index to a table holding rows, rebuilds a unique index a real failed `CREATE UNIQUE INDEX CONCURRENTLY` left invalid, and replaces an index, plainly, concurrently and after two interrupted replaces, each read back from `pg_index` by name, with the rows intact and an empty plan after; through PgBouncer a column and a concurrent index are refused together without `Direct` and applied with it. The refusal without `Direct`, the rule against `CONCURRENTLY` with `IF NOT EXISTS`, the duplicates check, the leftover rule and the breaking effect of a unique index were each broken and each failed its test. `ChangeAlterType` is off it on Postgres, the one engine that makes it: `TestChangeAlterType_Postgres` takes a table holding rows through five generations (widenings in place with the file node unmoved and the collation kept; a refusal while a view uses the column, then a widening that rewrites, the file node moved; a conversion refused without `AllowTypeChange`, refused under it naming a value that is not a number, then made; a narrowing refused while a value is longer), reading each type back by `attname`, checking the rows and requiring an empty plan; `TestAuto_PostgresRawTypeAdoptedIsCompared` refuses an `integer` declared over a live `bigint` and adopts `int8`. The value check, the `varchar` widening, the rewrite flag, the raw comparison and the kept collation were each broken with the package still compiling, and each failed its test. `ChangeComment` is off it as well: on Postgres 17 and 18 `enginetest` creates a table with a comment holding a quote and a backslash, changes it, adds a column with one and leaves a comment set by hand, reporting it, each read back from `obj_description` and `col_description` by name, with the rows intact and an empty plan after; on MySQL it creates and adds commented columns and refuses a changed comment with `ErrNotInPhase1`. Removing the report of an undeclared comment, the comment of an added Postgres column, the inline MySQL comment of an added column, and the Postgres change itself each failed its test, and so did refusing a comment on adoption or judging comments on SQLite.
+
+## Retiring and dropping
+
+A release that stops using an object does not drop it by leaving it out of its definitions: an undeclared object is reported and left alone, because a plan never guesses that a missing column was meant to go rather than declared elsewhere. The owner says so with a retirement, and the application says drops may run:
+
+```go
+func Contribution() migrate.Contribution {
+	return migrate.Contribution{
+		Owner:      "acme/widgets",
+		Generation: 4,
+		Tables:     []migrate.Table{widgetsTable},
+		Retired: []migrate.Retirement{
+			migrate.RetireIndex(widgets, "widgets_by_sku"),
+			migrate.RetireColumn(widgets, "legacy_code"),
+			migrate.RetireTable(sqlb.Table{Name: "widget_tags"}),
+		},
+	}
+}
+
+res, err := migrate.Auto(ctx, db, migrate.Config{Dialect: pg.Dialect{}, AllowDrop: true}, widgets.Contribution())
+```
+
+The case it exists for: a database still at an older release keeps a unique index a later release stopped declaring, and that index refuses writes the new release makes. Retiring it and setting `AllowDrop` drops it on the next start.
+
+- **Without `AllowDrop`** a retired object the database still has is a finding, reported on every start and left in place. A retired object the database does not have is nothing to do and no finding.
+- **At the end of the run.** The drops run after every owner's other changes, statements included, planned from one snapshot of the catalogue: constraints first, then indexes, then columns, then tables, and a table only after every retired table whose foreign key references it (reverse foreign-key order). Each drop is a change of its own with its ledger row, recorded as `EffectBreaking`, so an older release whose queries would fail on the schema does not start on it under `NewerRefuseBreaking`. An owner this release is older than the database for drops nothing.
+- **Never `CASCADE`.** A drop is refused while an object it does not drop itself depends on what it drops, read from `pg_depend` (`catalog.Table.Dependents`) and named in the refusal: for a table, a view on it or a foreign key from another table; for a column, a view, an index, a check or a foreign key using it, which Postgres would otherwise drop with the column without a word (an index on `(a, b)` goes when `b` does); for a unique index or `UNIQUE` constraint, a foreign key referencing its columns. A dependent that an earlier drop of the same run removes does not refuse, so retiring an index together with the column it is on drops the index, then the column. Any refused drop means no drop runs, with `ErrRefused` naming each; the owners' other changes before it are applied.
+- **Indexes.** `RetireIndex` drops with a plain `DROP INDEX` inside the change's transaction: the table's strongest lock, held only for the moment the drop takes, under the change's `lock_timeout`. Whether an index is large or its table busy cannot be decided from the catalogue, so the planner does not guess; an index declared `Concurrently()` is retired with `RetireIndex(t, name).Concurrently()`, which makes it `DROP INDEX CONCURRENTLY`, run alone, outside a transaction, on `Config.Direct`, and refused in the plan with `ErrPoolerNeedsDirect` without it, as a concurrent build is.
+- **Constraints.** `RetireConstraint` drops a foreign key, a check or a `UNIQUE` constraint with `ALTER TABLE ... DROP CONSTRAINT`. An index built by `CREATE UNIQUE INDEX` is retired with `RetireIndex`; Postgres refuses the other way round, naming the right statement.
+- **Estimated rows.** The plan's line for a dropped table or column gives the table's estimated rows (`pg_class.reltuples`), or says the table was never analysed; it is for whoever reads the plan and decides nothing.
+- **Postgres only in phase 1.** On SQLite and MySQL a retired object is reported as on Postgres, and with `AllowDrop` the drop is refused with `ErrNotInPhase1`.
+
+The safe way to ship a drop is two releases: the first stops using the object, the second retires it. `PlanDB`, `Check`, `Inspect` and a dry run include the drops under `AllowDrop`.
+
+**Tests.** The planner is pure and tested without a database: every kind's order and statement (no `CASCADE`), a refusal per kind of dependent, dependents an earlier drop removes, retired objects the database does not have, a concurrent drop and the refusal on SQLite. `enginetest` runs each kind through `Auto` on Postgres 17 and 18 on tables holding rows, reading the result back with SQL of its own: a retired unique index left in place and refusing a write without `AllowDrop`, then dropped, after which the write goes in; a concurrent drop refused without `Direct` and run on it; a retired column refused by a view and by an index nobody retired, nothing dropped, then dropped with its index once the view is gone and the index retired; a foreign key and a check dropped; two retired tables refused while a table made by hand references the parent, left alone by an older release, then dropped child first. The `AllowDrop` guard, the dependents check and its readings, the excusal of earlier drops, stopping every drop on a refusal, the reverse foreign-key order, an older release dropping nothing, the concurrent drop's refusal without `Direct`, `Concurrently` only on an index, the report without `AllowDrop` and the absence of `CASCADE` were each broken with the packages compiling, and each failed a named test.
 
 ## Why this is a separate module
 

@@ -42,8 +42,10 @@ import (
 //     generated expression or collation, or a kind the engine does not make
 //     (ErrNotInPhase1) or this release does not write yet.
 //   - A finding reports an object the database has and no definition
-//     declares, a comment included, or one the owner retired, and leaves it
-//     in place.
+//     declares, a comment included, or one the owner retired while
+//     Config.AllowDrop is not set, and leaves it in place. With AllowDrop a
+//     retired object is the drop phase's (drop.go), which runs after every
+//     owner, and the diff says nothing of it.
 
 // Finding is one thing a plan found that is not a change: an object left in
 // place and reported, or a refusal that stops the owner's plan. Owner and
@@ -165,7 +167,7 @@ func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, c
 	}
 	for _, rt := range h.retiredTables {
 		if _, ok := live.Tables[catalog.Key(rt.Schema, rt.Name)]; ok {
-			p.report(tablePath(schema.Table{Schema: rt.Schema, Name: rt.Name}), "retired; left in place, since dropping a table is not built yet")
+			p.retiredLeft(tablePath(schema.Table{Schema: rt.Schema, Name: rt.Name}))
 		}
 	}
 	return append(p.changes, p.constraintChanges...), p.findings
@@ -211,18 +213,39 @@ func (p *planner) report(object, message string) {
 	p.findings = append(p.findings, Finding{Owner: p.o.c.Owner, Object: object, Message: message})
 }
 
+// retiredLeft handles a retired object the database still has: without
+// Config.AllowDrop it is reported and left in place; with it the run's drop
+// phase drops it or refuses (drop.go), so the diff says nothing.
+func (p *planner) retiredLeft(object string) {
+	if !p.cfg.AllowDrop {
+		p.report(object, "retired; left in place, since Config.AllowDrop is not set")
+	}
+}
+
 // notPlanned handles a difference of kind k the planner does not write as a
 // change: nothing when the engine has no such object, otherwise a refusal
 // naming the kind, wrapping ErrNotInPhase1 when the engine does not make it
 // in phase 1. A kind the engine runs never reaches it.
 func (p *planner) notPlanned(k ChangeKind, object, why string) {
-	switch changeEngines[k].on(p.engine) {
-	case supportSkipped, supportRuns:
-	case supportNotInPhase1:
-		p.refuse(object, fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has", k, why, p.engine), ErrNotInPhase1)
-	default:
-		p.refuse(object, fmt.Sprintf("%s (%s) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has", k, why), nil)
+	if f, ok := notMade(k, p.engine, p.o.c.Owner, object, why); ok {
+		p.findings = append(p.findings, f)
 	}
+}
+
+// notMade is the refusal of a difference of kind k at object, owner's, that
+// the engine does not make, and whether there is one: none when the engine
+// runs the kind or has no such object.
+func notMade(k ChangeKind, engine, owner, object, why string) (Finding, bool) {
+	f := Finding{Owner: owner, Object: object, Refused: true}
+	switch changeEngines[k].on(engine) {
+	case supportSkipped, supportRuns:
+		return Finding{}, false
+	case supportNotInPhase1:
+		f.Message, f.Err = fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has", k, why, engine), ErrNotInPhase1
+	default:
+		f.Message = fmt.Sprintf("%s (%s) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has", k, why)
+	}
+	return f, true
 }
 
 // compareTable compares a declared table the database has with its live
@@ -329,7 +352,7 @@ func (p *planner) compareColumns(t ownedTable, lt catalog.Table) {
 		}
 		cp := tp + " column " + quote(c.Name)
 		if slices.Contains(retired, c.Name) {
-			p.report(cp, "retired; left in place, since dropping a column is not built yet")
+			p.retiredLeft(cp)
 			continue
 		}
 		p.report(cp, "the database has this column and no definition declares it; left in place")
@@ -579,11 +602,13 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.planIndex(c)
 	}
-	retired := p.h.retired[tp+" index"]
+	// A UNIQUE constraint is listed as its index, so one retired with
+	// RetireConstraint is found here too.
+	retired := slices.Concat(p.h.retired[tp+" index"], p.h.retired[tp+" constraint"])
 	for _, name := range undeclaredNames(lt, undeclared, matched) {
 		ip := tp + " index " + quote(name)
 		if slices.Contains(retired, name) {
-			p.report(ip, "retired; left in place, since dropping an index is not built yet")
+			p.retiredLeft(ip)
 			continue
 		}
 		p.report(ip, "the database has this index and no definition declares it; left in place")
@@ -783,7 +808,7 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 		}
 		fp := tp + " foreign_key " + quote(name)
 		if slices.Contains(retired, g.Name) {
-			p.report(fp, "retired; left in place, since dropping a constraint is not built yet")
+			p.retiredLeft(fp)
 			continue
 		}
 		p.report(fp, fmt.Sprintf("the database has a foreign key %s to %s and no definition declares it; left in place", cols(g.Columns), g.RefTable))
@@ -883,7 +908,7 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 	for _, n := range names {
 		cp := tp + " check " + quote(n)
 		if slices.Contains(retired, n) {
-			p.report(cp, "retired; left in place, since dropping a constraint is not built yet")
+			p.retiredLeft(cp)
 			continue
 		}
 		p.report(cp, "the database has this check and no definition declares it; left in place")

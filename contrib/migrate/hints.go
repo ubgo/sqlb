@@ -145,9 +145,9 @@ func objectPath(tp, word, to, from string, names []string) (path, problem string
 
 // resolveRetirement is where r's retired name is written, the table's path, a
 // space and the kind's word, or why it has no place: r was not made by a
-// constructor or names nothing, or, for anything but a table, the owner does
-// not declare its table or still declares the object. A retired table that
-// is still declared is the encoder's two tables of one name, and one another
+// constructor, names nothing or is concurrent and not an index's, or, for
+// anything but a table, the owner does not declare its table or still
+// declares the object. A retired table that is still declared is the encoder's two tables of one name, and one another
 // owner declares is validation's to find; for a table the key is empty.
 func resolveRetirement(byName map[string]*schema.Table, r Retirement) (key, problem string) {
 	if r.kind == 0 {
@@ -155,6 +155,9 @@ func resolveRetirement(byName map[string]*schema.Table, r Retirement) (key, prob
 	}
 	if r.name == "" || r.table.Name == "" {
 		return "", fmt.Sprintf("the %s retirement names no %s", r.kind.word(), r.kind.word())
+	}
+	if r.concurrently && r.kind != kindIndex {
+		return "", fmt.Sprintf("retires %s %q concurrently, which only an index's drop can be", r.kind.word(), r.name)
 	}
 	if r.kind == kindTable {
 		return "", ""
