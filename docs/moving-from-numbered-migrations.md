@@ -18,7 +18,8 @@ The switch inside a whole application, runnable, is the [acme example](../contri
 - [What adoption does to the ledger](#what-adoption-does-to-the-ledger)
 - [Rolling deploys, half-adopted ledgers and changed checksums](#rolling-deploys-half-adopted-ledgers-and-changed-checksums)
 - [The release after the switch: a column and its backfill](#the-release-after-the-switch-a-column-and-its-backfill)
-- [What the switch does not do yet](#what-the-switch-does-not-do-yet)
+- [What the switch leaves to you](#what-the-switch-leaves-to-you)
+- [Tests](#tests)
 
 ## Before
 
@@ -109,7 +110,7 @@ migrate: refused, nothing changed for acme/shop:
   index "widgets_sku_key": the database has index "widgets_sku_uq" with the same shape and no definition declares it; building "widgets_sku_key" would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, "widgets_sku_uq")
 ```
 
-Renaming an index is not a change this release makes yet, so declare the name the database has.
+Declare the name the database has. The hint the refusal suggests is how an index gets a new name, and on Postgres `Auto` renames it; but a rename is a breaking change, which the release before the switch refuses to start beside (step 3), so it belongs in a release after the switch, once no older release runs ([What the switch leaves to you](#what-the-switch-leaves-to-you)).
 
 ## Step 2: prove the declaration equals the migrations
 
@@ -267,6 +268,7 @@ Everything happens under the ledger's lock, in one transaction, after the ledger
 - **Two releases during a rolling deploy.** The release that still runs `Ledger.Apply` (on the bridge, step 3) counts a baseline row as applied, so it keeps starting whether or not the new release has adopted yet. Two processes of the new release starting together take the ledger's lock in turn: the first adopts, the second judges again under the lock, finds every row there and adopts nothing.
 - **A half-adopted ledger.** Rows a legacy ledger gains after an adoption (an old release that recorded one more row in its own table) are counted as baseline by every status call and adopted by the next start, alone; rows already adopted are skipped. `Auto` adopts once per owner per run, so a row that appears while it runs is the next start's.
 - **A changed checksum.** A row of a legacy table whose checksum differs from the row the central ledger holds under the same name means the history disagrees with itself. It refuses the owner in every call, with `migrate.ErrChecksumMismatch` naming both checksums: `Inspect` sets that owner's `Refusal` and goes on to the next owner, `PlanDB` and `Check` return it, and `Auto` stops at that owner, every owner before it applied, nothing of that owner adopted or changed. A `Translate` error is the same.
+
 ## The release after the switch: a column and its backfill
 
 The first release after the switch often adds a column that existing rows must fill: a slug from the sku, a status from a timestamp. Before the switch that was a numbered migration: `ALTER TABLE` then `UPDATE`. After it, the column is a line in the declaration, and the `UPDATE` cannot be a hand-written migration, because `Contribution.Migrations` run before the definitions: on a fresh database the table, let alone the column, does not exist yet when the migration runs. The backfill is a statement instead, which runs after the owner's tables:
@@ -295,11 +297,19 @@ The `WHERE` is what makes the statement do work only where rows need it, the sam
 
 `TestStatements_ABackfillAfterTheSwitch` and `TestStatements_AFreshDatabase` in `contrib/migrate/enginetest` are this section on Postgres 17 and 18: the backfill and a Go step after the column on the migrated database, nothing filled on the empty one, and a second start writing nothing on both.
 
-## What the switch does not do yet
+## What the switch leaves to you
 
-- **Renames.** A declaration whose index or constraint names differ from the database's is refused; declare the live names.
-- **Raw types are not compared.** A column declared with `ddl.RawType` (a `varchar(64)`, a `numeric(12,2)`) is not checked against the live type, so a declaration that spells it differently from the database passes. Columns with a portable type are compared strictly.
-- **Only additions and index changes are made.** After the switch `Auto` creates tables and adds columns, and on Postgres adds, rebuilds and replaces indexes; every other difference is refused with what to do. The [contrib/migrate README](../contrib/migrate/README.md#auto-mode) lists what it changes and what it refuses.
+What auto mode does not do for a module that switches, each with what to do instead:
+
+- **On SQLite and MySQL it only adds.** After the switch `Auto` creates tables and adds columns there, and refuses every other difference with `migrate.ErrNotInPhase1`, naming the kind and the engine; on Postgres it makes every kind of change. The [contrib/migrate README](../contrib/migrate/README.md#on-sqlite-and-mysql-phase-2) lists what waits for phase 2 and why. Until then a module on those engines keeps writing a change other than an addition as a hand-written migration in `Contribution.Migrations`.
+- **Renames and drops wait for a release after the switch.** A `Rename` hint and a drop under `Config.AllowDrop` record breaking changes, and the release before the switch, which judges breaking rows (step 3), refuses to start on a database that has one. Where older replicas must keep starting during the deploy, make the switch with the names the database has and nothing dropped, and rename or drop in a later release, once no release from before the switch can start.
+- **`DoneBy` needs the migration it names.** A module whose `Once` statement says `DoneBy` switches only from databases whose ledger records that migration, or records none of the owner's (a fresh database); one older than the migration is refused (step 6). Bring every database to the last numbered release first.
+- **One lock key.** `Config.Ledger.Lock` names one key. Modules that each locked their own ledger under a key of their own cannot all keep their old releases excluded from the new one during the switch: an old release locking another key can apply a migration while `Auto` runs. That is harmless while no old release has a migration the switching release lacks, which holds when the switch comes from the last numbered release; name the key of the module whose old release still migrates.
+- **On MySQL a `Once` statement that is not a `Write` must be marked `.Idempotent()`.** MySQL commits DDL implicitly, so such a statement runs outside its change's transaction with its ledger row written after it, and a crash between the two runs it again; validation refuses it unmarked.
+- **Raw types on MySQL** are compared only as the catalogue prints them (`int`, `varchar(64)`); a raw spelling the catalogue prints otherwise is reported on every run, not compared, so declare it as the database prints it. On Postgres a raw type is parsed and compared by meaning.
+- **Index names near the limit.** On Postgres validation counts an index's temporary name, `<name>_sqlb_new`, against the 63-byte limit, so a module under a long table prefix may need shorter index names.
+
+## Tests
 
 `TestStatusBeforeAdoption_AGatedStartSwitches` is step 5 on the same database, on Postgres 17 and 18: the gate refuses without `Config.Legacy`; with it `Inspect` lists the five rows in `Adopting` and nothing unknown or pending, `PlanDB` is empty, `Check` and a dry run pass, and none of them writes to the ledger; the gated start adopts the five rows and writes the table above; the second start writes nothing; and the older release still starts. `TestStatusBeforeAdoption_FromAnotherTable`, on every engine, counts a library's own table as applied while the library still lists its migration, adopts a row the table gains later on its own, and refuses a changed checksum in every call with nothing recorded.
 

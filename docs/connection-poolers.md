@@ -63,6 +63,15 @@ A change with a statement that cannot run in a transaction, `CREATE INDEX CONCUR
 
 A change that waits longer than `Config.LockTimeout` (five seconds by default) for a lock on its table fails with `migrate.ErrLockTimeout`, which names the sessions holding the table, read from `pg_locks` and `pg_stat_activity` after the rollback. Behind a pooler a holder's `application_name` is the pooler's unless the application sets its own, so set one.
 
+## Large tables
+
+On a table with many rows the question is how long a change holds a lock that stops writes, and auto mode answers it per change on Postgres; each point is in [contrib/migrate's README](../contrib/migrate/README.md#what-auto-mode-changes-and-refuses):
+
+- **No change waits behind a lock for long.** A change waits at most `Config.LockTimeout` (five seconds by default) for its table's lock and then fails with `migrate.ErrLockTimeout`, naming the sessions holding the table, rather than queueing every other query on the table behind its own wait. Nothing retries it; the next start does.
+- **A foreign key or a check** arrives as two changes, `ADD CONSTRAINT … NOT VALID`, whose lock is brief, then `VALIDATE CONSTRAINT`, which reads the rows under a lock that lets writes through. `SET NOT NULL` goes through such a check, so the table is never locked while every row is read.
+- **An index declared `Concurrently()`** is built, replaced and dropped `CONCURRENTLY`, alone and outside a transaction, on `Config.Direct` (above); a build that fails leaves an invalid index, which the next run drops and builds again.
+- **A change that rewrites the table is flagged** in its detail, before it runs: a column whose default is volatile, an identity or a stored generated column, an integer widened to a larger one. `migrate.PlanDB`, `Config.DryRun` or the command line's `plan` shows it ahead of the deploy. A widened `varchar`, `varchar` to `text` and a literal or stable default rewrite nothing.
+
 ## The proof
 
 `contrib/migrate/enginetest/pooler_test.go` starts Postgres 17 and PgBouncer 1.25 in Docker, with a shared host's pooler settings (transaction mode, `max_prepared_statements = 200`, its pool sizes and timeouts), and with other traffic running through the same pooler:

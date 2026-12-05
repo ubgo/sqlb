@@ -209,8 +209,9 @@ const (
 	// planned and never reported (a run there refuses Config.Extensions
 	// before it plans).
 	supportSkipped
-	// supportNotInPhase1: the engine makes this change only by rebuilding
-	// or restating the table, which phase 1 does not do, so it is refused
+	// supportNotInPhase1: phase 1 does not make this change on the engine,
+	// whether it needs a table rebuild or a MODIFY COLUMN or has a plain
+	// statement not built yet (changeEngines says which), so it is refused
 	// with ErrNotInPhase1 naming the engine (decision A21).
 	supportNotInPhase1
 	// supportNotBuilt: the engine makes this change in phase 1, but this
@@ -240,10 +241,28 @@ func (s engineSupport) on(engine string) support {
 
 // changeEngines is what every engine does with every kind. Phase 1 makes
 // every kind on Postgres, and only CREATE TABLE and ADD COLUMN on SQLite and
-// MySQL: SQLite changes anything else by rebuilding the table, and MySQL's
-// MODIFY COLUMN restates the whole column, both later work. A comment is the
-// same: MySQL writes it inline, so CREATE TABLE and ADD COLUMN carry it, but
-// changing a column's comment is a MODIFY COLUMN; SQLite has none to change.
+// MySQL; every supportNotInPhase1 entry below is phase 2's list, for one of
+// three reasons:
+//
+//   - the engine needs a statement phase 1 does not write: SQLite changes a
+//     default, nullability, type, foreign key or check, and drops or renames
+//     a constraint, only by rebuilding the table; MySQL changes nullability,
+//     a type or a column's comment only by MODIFY COLUMN, which restates the
+//     whole column and so must be rendered from the catalogue's column, and
+//     renames a constraint only by dropping and adding it;
+//   - the engine has a plain statement for it (an index built, dropped or
+//     renamed, on SQLite by dropping and building it again; a table or
+//     column renamed or dropped; on MySQL a default set or dropped, a
+//     foreign key or check added or dropped), but phase 1 neither renders
+//     it from the declaration nor has an engine case for it there, and the
+//     ratchet lets a kind run only with one;
+//   - the difference never arises there: neither engine leaves an index
+//     invalid or holds a constraint NOT VALID, so rebuild index and validate
+//     constraint are listed only to keep the table complete.
+//
+// A comment is skipped on SQLite, which has none, and an extension outside
+// Postgres; MySQL writes a comment inline, so CREATE TABLE and ADD COLUMN
+// carry it.
 var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateTable:        {supportRuns, supportRuns, supportRuns},
 	ChangeAddColumn:          {supportRuns, supportRuns, supportRuns},
@@ -271,10 +290,12 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateExtension:    {supportRuns, supportSkipped, supportSkipped},
 }
 
-// ErrNotInPhase1 is a difference a run found on SQLite or MySQL that the
-// engine changes only by rebuilding the table (SQLite) or restating the whole
-// column (MySQL's MODIFY COLUMN), which phase 1 does not do: on those engines
-// it creates tables and adds columns, and refuses every other kind of change
-// naming the kind and the engine. The database is left as it is; change it
-// by hand, or keep the definition as the database has it.
+// ErrNotInPhase1 is a difference a run found on SQLite or MySQL that phase 1
+// does not change there: on those engines it creates tables and adds
+// columns, and refuses every other kind of change naming the kind and the
+// engine, whether the engine would need a table rebuild (SQLite) or a
+// MODIFY COLUMN restating the whole column (MySQL), or has a plain statement
+// phase 1 does not write yet (changeEngines lists which). The database is
+// left as it is; change it by hand, or keep the definition as the database
+// has it.
 var ErrNotInPhase1 = errors.New("migrate: this change is not made on this engine in phase 1")
