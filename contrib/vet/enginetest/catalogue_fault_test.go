@@ -34,7 +34,32 @@ func injected(qs []fakeQuery) bool {
 }
 
 // catalogueCols are the columns catalog's information_schema reader selects.
-var catalogueCols = []string{"table_schema", "table_name", "column_name", "data_type", "nullable", "column_default", "extra", "column_type"}
+var catalogueCols = []string{"table_schema", "table_name", "column_name", "data_type", "nullable", "column_default", "extra", "column_type",
+	"comment", "identity", "generated", "generation_expression", "collation_schema", "collation_name", "collation_visible", "table_comment", "estimate"}
+
+// catRow is one canned column row: the eight values vet reads, followed by
+// what catalog also reads for a plain column of a table with no estimate,
+// which vet does not look at.
+func catRow(sch, table, name, typ string, nullable bool, dflt driver.Value, extra string) []driver.Value {
+	return []driver.Value{sch, table, name, typ, nullable, dflt, extra, "", "", "", "", nil, "", "", false, "", int64(-1)}
+}
+
+// The questions catalog asks besides columns, keys and foreign keys, each
+// answered with no rows: Postgres's extensions, checks and dependents, and
+// MySQL's checks.
+var (
+	pgExtensions = fakeQuery{match: "FROM pg_extension", cols: []string{"n", "s", "v"}}
+	pgChecks     = fakeQuery{match: "pg_get_expr(con.conbin", cols: []string{"s", "t", "n", "e", "v"}}
+	pgDependents = fakeQuery{match: "FROM pg_depend", cols: []string{"s", "t", "a", "c", "k", "ds", "dt", "n"}}
+	myChecks     = fakeQuery{match: "check_constraints", cols: []string{"s", "t", "n", "e"}}
+)
+
+// pgIndexCols and pgForeignKeyCols are the columns of catalog's Postgres
+// index and foreign-key questions.
+var (
+	pgIndexCols      = []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r"}
+	pgForeignKeyCols = []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}
+)
 
 // The texts that pick out catalog's questions, each matched as a substring. A
 // table list comes first in a query list, because its text also names
@@ -45,7 +70,7 @@ const (
 	myDefault     = "SELECT DATABASE()"
 	columnsOf     = "information_schema.columns"
 	pgIndexes     = "FROM pg_index"
-	pgForeignKeys = "FROM pg_constraint"
+	pgForeignKeys = "con.confdeltype"
 	myIndexes     = "information_schema.statistics"
 	myForeignKeys = "key_column_usage"
 )
@@ -70,12 +95,13 @@ func TestReadCatalogue_ParsesEachEngine(t *testing.T) {
 		listing([2]string{"auth", "users"}, [2]string{"public", "users"}),
 		{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}},
 		{match: columnsOf, cols: catalogueCols, rows: [][]driver.Value{
-			{"public", "users", "id", "bigint", false, nil, "", ""},
-			{"public", "users", "status", "text", false, "'a'::text", "", ""},
-			{"auth", "users", "id", "text", true, nil, "", ""},
+			catRow("public", "users", "id", "bigint", false, nil, ""),
+			catRow("public", "users", "status", "text", false, "'a'::text", ""),
+			catRow("auth", "users", "id", "text", true, nil, ""),
 		}},
-		{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w"}},
-		{match: pgForeignKeys, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc"}},
+		{match: pgIndexes, cols: pgIndexCols},
+		{match: pgForeignKeys, cols: pgForeignKeyCols},
+		pgExtensions, pgChecks, pgDependents,
 	}}).open()
 	cat, err := vet.ReadCatalogue(ctx, pg, render.DialectPostgres)
 	if err != nil {
@@ -92,11 +118,12 @@ func TestReadCatalogue_ParsesEachEngine(t *testing.T) {
 		listing([2]string{"app", "t"}),
 		{match: myDefault, cols: []string{"d"}, rows: [][]driver.Value{{"app"}}},
 		{match: columnsOf, cols: catalogueCols, rows: [][]driver.Value{
-			{"app", "t", "s", "varchar", true, "it's", "", ""},
-			{"app", "t", "at", "datetime", true, "utc_timestamp()", "DEFAULT_GENERATED", ""},
+			catRow("app", "t", "s", "varchar", true, "it's", ""),
+			catRow("app", "t", "at", "datetime", true, "utc_timestamp()", "DEFAULT_GENERATED"),
 		}},
 		{match: myIndexes, cols: []string{"s", "t", "i", "u", "c", "o"}},
 		{match: myForeignKeys, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}},
+		myChecks,
 	}}).open()
 	cat, err = vet.ReadCatalogue(ctx, my, render.DialectMySQL)
 	if err != nil {
@@ -149,18 +176,18 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 	sep := "\x1f"
 	pgList := listing([2]string{"public", "orders"}, [2]string{"auth", "users"}, [2]string{"public", "bare"}, [2]string{"public", "runs"}, [2]string{"public", "keyless"})
 	pgDef := fakeQuery{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}}
-	pgCols := fakeQuery{match: columnsOf, cols: catalogueCols, rows: [][]driver.Value{{"public", "keyless", "id", "bigint", false, nil, "", ""}}}
-	pgIdx := fakeQuery{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w"}, rows: [][]driver.Value{
-		{"public", "orders", true, true, "a" + sep + "b", "orders_pkey", "0" + sep + "0", nil},
-		{"public", "orders", false, true, "code", "orders_code", "0", nil},
-		{"auth", "users", true, true, "id", "users_pkey", "0", nil},
-		{"public", "bare", false, false, nil, "bare_idx", nil, nil},
-		{"public", "runs", false, false, "account_id" + sep + "started_at", "runs_recent", "0" + sep + "3", "(record_path IS NULL)"},
+	pgCols := fakeQuery{match: columnsOf, cols: catalogueCols, rows: [][]driver.Value{catRow("public", "keyless", "id", "bigint", false, nil, "")}}
+	pgIdx := fakeQuery{match: pgIndexes, cols: pgIndexCols, rows: [][]driver.Value{
+		{"public", "orders", true, true, "a" + sep + "b", "orders_pkey", "0" + sep + "0", nil, false, true, true},
+		{"public", "orders", false, true, "code", "orders_code", "0", nil, false, true, true},
+		{"auth", "users", true, true, "id", "users_pkey", "0", nil, false, true, true},
+		{"public", "bare", false, false, nil, "bare_idx", nil, nil, false, true, true},
+		{"public", "runs", false, false, "account_id" + sep + "started_at", "runs_recent", "0" + sep + "3", "(record_path IS NULL)", false, true, true},
 	}}
-	pgFK := fakeQuery{match: pgForeignKeys, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc"}, rows: [][]driver.Value{
-		{"public", "orders", "orders_user_fk", "auth", "users", "c", "a", "user_id", "id"},
+	pgFK := fakeQuery{match: pgForeignKeys, cols: pgForeignKeyCols, rows: [][]driver.Value{
+		{"public", "orders", "orders_user_fk", "auth", "users", "c", "a", "user_id", "id", true},
 	}}
-	keys, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgCols, pgIdx, pgFK}}).open(), render.DialectPostgres)
+	keys, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgExtensions, pgCols, pgIdx, pgFK, pgChecks, pgDependents}}).open(), render.DialectPostgres)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,13 +214,13 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 		t.Fatalf("a table without keys: %+v, %v", k, ok)
 	}
 	badOption := pgIdx
-	badOption.rows = [][]driver.Value{{"public", "runs", false, false, "a", "runs_a", "x", nil}}
-	if _, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgCols, badOption, pgFK}}).open(), render.DialectPostgres); err == nil {
+	badOption.rows = [][]driver.Value{{"public", "runs", false, false, "a", "runs_a", "x", nil, false, true, true}}
+	if _, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgExtensions, pgCols, badOption, pgFK, pgChecks, pgDependents}}).open(), render.DialectPostgres); err == nil {
 		t.Error("an indoption word that is not a number read cleanly")
 	}
 	badAction := pgFK
-	badAction.rows = [][]driver.Value{{"public", "orders", "fk", "public", "users", "z", "a", "user_id", "id"}}
-	if _, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgCols, pgIdx, badAction}}).open(), render.DialectPostgres); !errors.Is(err, vet.ErrUnknownAction) {
+	badAction.rows = [][]driver.Value{{"public", "orders", "fk", "public", "users", "z", "a", "user_id", "id", true}}
+	if _, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgExtensions, pgCols, pgIdx, badAction, pgChecks, pgDependents}}).open(), render.DialectPostgres); !errors.Is(err, vet.ErrUnknownAction) {
 		t.Errorf("an unknown action letter: %v", err)
 	}
 
@@ -211,13 +238,13 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 		{"app", "orders", "fk", "a", "app", "p", "x", "CASCADE", "NO ACTION"},
 		{"app", "orders", "fk", "b", "app", "p", "y", "CASCADE", "NO ACTION"},
 	}}
-	keys, err = vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{myList, myDef, myCols, myIdx, myFK}}).open(), render.DialectMySQL)
+	keys, err = vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{myList, myDef, myCols, myIdx, myFK, myChecks}}).open(), render.DialectMySQL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	o = keys.Tables["orders"]
 	if o.PrimaryKey[0] != "id" || len(o.Indexes) != 2 || strings.Join(o.Indexes[1].Columns, ",") != "a,b" {
-		t.Fatalf("mysql indexes (the expression index must be skipped): %+v", o.Indexes)
+		t.Fatalf("mysql indexes (the expression index is not a vet index): %+v", o.Indexes)
 	}
 	if got := o.Indexes[1].Orders; len(got) != 2 || got[0].Direction != schema.Ascending || got[1].Direction != schema.Descending {
 		t.Fatalf("mysql key directions: %+v", got)
@@ -233,7 +260,7 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 		qs      []fakeQuery
 	}{
 		"pg table list refused":     {render.DialectPostgres, []fakeQuery{refusedList}},
-		"pg keys refused":           {render.DialectPostgres, []fakeQuery{pgList, pgDef, pgCols, {match: pgIndexes, err: errBoom}}},
+		"pg keys refused":           {render.DialectPostgres, []fakeQuery{pgList, pgDef, pgExtensions, pgCols, {match: pgIndexes, err: errBoom}}},
 		"mysql foreign keys fail":   {render.DialectMySQL, []fakeQuery{myList, myDef, myCols, myIdx, {match: myForeignKeys, cols: myFK.cols, rows: myFK.rows, closeErr: errBoom}}},
 		"sqlite table list refused": {render.DialectSQLite, []fakeQuery{{match: "pragma_table_list", err: errBoom}}},
 		"unknown dialect":           {"oracle", nil},
@@ -252,7 +279,7 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 	if _, err := vet.CheckTables(ctx, (&faultDB{queries: []fakeQuery{{match: pgDefault, err: errBoom}}}).open(), render.DialectPostgres, nil); err == nil {
 		t.Error("CheckTables: a refused catalogue passed")
 	}
-	if _, err := vet.CheckTables(ctx, (&faultDB{queries: []fakeQuery{pgDef, pgCols, {match: pgIndexes, err: errBoom}}}).open(), render.DialectPostgres, []schema.Table{{Name: "keyless"}}); err == nil {
+	if _, err := vet.CheckTables(ctx, (&faultDB{queries: []fakeQuery{pgDef, pgExtensions, pgCols, {match: pgIndexes, err: errBoom}}}).open(), render.DialectPostgres, []schema.Table{{Name: "keyless"}}); err == nil {
 		t.Error("CheckTables: refused keys passed")
 	}
 	if _, err := vet.CheckTables(ctx, (&faultDB{}).open(), "oracle", nil); err == nil {
@@ -269,9 +296,10 @@ func TestCheckTables_ReadsOnlyTheDeclaredTables(t *testing.T) {
 	db := (&faultDB{queries: []fakeQuery{
 		{match: tableList, err: errBoom},
 		{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}},
-		{match: columnsOf, cols: catalogueCols, rows: [][]driver.Value{{"public", "keyless", "id", "bigint", false, nil, "", ""}}},
-		{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w"}},
-		{match: pgForeignKeys, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc"}},
+		{match: columnsOf, cols: catalogueCols, rows: [][]driver.Value{catRow("public", "keyless", "id", "bigint", false, nil, "")}},
+		{match: pgIndexes, cols: pgIndexCols},
+		{match: pgForeignKeys, cols: pgForeignKeyCols},
+		pgExtensions, pgChecks, pgDependents,
 	}}).open()
 	declared := []schema.Table{{Name: "keyless", Columns: []schema.Column{{Name: "id", Type: schema.TypeBigInt}}, PrimaryKey: []string{"id"}}}
 	fs, err := vet.CheckTables(ctx, db, render.DialectPostgres, declared)
