@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/catalog"
@@ -337,6 +338,50 @@ var diffCases = []diffCase{
 		lt.Columns[2].Nullable, lt.Columns[2].Default = true, nil
 		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
 	}},
+	{name: "a recorded literal default dropped", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wSku)}))
+		lt := liveOf(t, f, f.widgets([]ddl.ColumnSpec{ddl.Column(wSku).Default("x")}))
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a recorded column made nullable", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wColor)}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[2].Nullable = false
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "adopting a column whose nullability differs: refused", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wSku)}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[2].Nullable = true
+		return c, snapshot(f, lt), noCanon, recordedState{}
+	}},
+	{name: "an expression default the catalogue prints otherwise, unchanged since the recorded state: nothing", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{expiresIn("1 day")}))
+		return c, snapshot(f, reprintedExpiry(t, f, "1 day")), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "an expression default changed since the recorded state: set", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{expiresIn("7 days")}))
+		return c, snapshot(f, reprintedExpiry(t, f, "1 day")), noCanon, recordedOf(t, f.d, widgetsOwner(f.widgets([]ddl.ColumnSpec{expiresIn("1 day")})))
+	}},
+	{name: "an expression default adopted that may differ: reported", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{expiresIn("1 day")}))
+		return c, snapshot(f, reprintedExpiry(t, f, "1 day")), noCanon, recordedState{}
+	}},
+	{name: "set not null resumed: the temporary check left NOT VALID", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c, lt := skuWithTemporaryCheck(t, f, true)
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "set not null resumed: the temporary check left validated", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c, lt := skuWithTemporaryCheck(t, f, false)
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a temporary check left on a column now declared nullable: dropped", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wColor)}))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Checks = append(lt.Checks, schema.Check{Name: "widgets_color_sqlb_nn", Expr: "color IS NOT NULL"})
+		lt.NotValid = []string{"widgets_color_sqlb_nn"}
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
 	{name: "undeclared objects: reported and left in place", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
 		c := widgetsOwner(f.widgets(nil))
 		lt := liveOf(t, f, c.Tables[0])
@@ -501,6 +546,42 @@ var diffCases = []diffCase{
 		lt.Comment, lt.Columns[1].Comment = "written by hand", "also by hand"
 		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
 	}},
+}
+
+// wExpires is a column whose default is an expression Postgres prints in a
+// form of its own.
+var wExpires = sqlb.Col[time.Time](widgetsT, "expires_at")
+
+// expiresIn is expires_at with the default now() + interval '<span>'.
+func expiresIn(span string) ddl.ColumnSpec {
+	return ddl.Column(wExpires).DefaultExpr(sqlb.Literal[time.Time]("now() + interval '" + span + "'"))
+}
+
+// reprintedExpiry is the fixture's widgets with expires_at as Postgres's
+// catalogue prints a default of now() + interval '<span>':
+// (now() + '<span>'::interval), which no normalisation of the two texts
+// makes equal.
+func reprintedExpiry(t *testing.T, f fixture, span string) catalog.Table {
+	t.Helper()
+	lt := liveOf(t, f, f.widgets([]ddl.ColumnSpec{expiresIn(span)}))
+	printed := "(now() + '" + span + "'::interval)"
+	lt.Columns[2].Default = &printed
+	return lt
+}
+
+// skuWithTemporaryCheck is widgets declaring sku NOT NULL over a live sku
+// that is still nullable, with the temporary check of an interrupted SET NOT
+// NULL left NOT VALID or validated.
+func skuWithTemporaryCheck(t *testing.T, f fixture, notValid bool) (Contribution, catalog.Table) {
+	t.Helper()
+	c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wSku)}))
+	lt := liveOf(t, f, c.Tables[0])
+	lt.Columns[2].Nullable = true
+	lt.Checks = append(lt.Checks, schema.Check{Name: "widgets_sku_sqlb_nn", Expr: "sku IS NOT NULL"})
+	if notValid {
+		lt.NotValid = []string{"widgets_sku_sqlb_nn"}
+	}
+	return c, lt
 }
 
 // commented is the fixture's widgets with a table comment and a comment on

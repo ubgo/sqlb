@@ -46,12 +46,18 @@ const (
 	// building the new one under a temporary name, dropping the old and
 	// renaming the new into place.
 	ChangeReplaceIndex
-	// ChangeSetDefault sets a column's default to the declared one.
+	// ChangeSetDefault sets a column's default to the declared one: a
+	// literal whenever it differs from the live one, an expression only when
+	// the definition changed since the owner's recorded state, never because
+	// the catalogue prints it otherwise.
 	ChangeSetDefault
 	// ChangeDropDefault drops a default the definition no longer has.
 	ChangeDropDefault
 	// ChangeSetNotNull makes a nullable column NOT NULL, after checking it
-	// holds no NULL.
+	// holds no NULL. It is three changes of this kind, each its own
+	// transaction, so the table is never locked while every row is read: a
+	// check (col IS NOT NULL) added NOT VALID, then validated, then SET NOT
+	// NULL with the check dropped.
 	ChangeSetNotNull
 	// ChangeDropNotNull makes a NOT NULL column nullable.
 	ChangeDropNotNull
@@ -240,10 +246,10 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeAddIndex:           {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeRebuildIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeReplaceIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeSetDefault:         {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropDefault:        {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeSetNotNull:         {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropNotNull:        {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
+	ChangeSetDefault:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeDropDefault:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeSetNotNull:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeDropNotNull:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeAlterType:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeAddForeignKey:      {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},
 	ChangeAddCheck:           {supportNotBuilt, supportNotInPhase1, supportNotInPhase1},

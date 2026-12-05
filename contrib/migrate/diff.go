@@ -31,9 +31,10 @@ import (
 // Every difference is either a change, a refusal or a finding:
 //
 //   - A change is a kind the engine makes (changeEngines): creating a table
-//     and adding a column on every engine, and adding, rebuilding and
-//     replacing an index and setting a comment on Postgres (plan_index.go,
-//     plan_pg.go).
+//     and adding a column on every engine, and on Postgres adding,
+//     rebuilding and replacing an index (plan_index.go), changing a type
+//     (plan_type.go), a default or a nullability (plan_default_null.go) and
+//     setting a comment (plan_pg.go).
 //   - A refusal stops the owner's plan: a NOT NULL column with no default,
 //     an object declared for the first time whose live shape differs, an
 //     index that would duplicate an undeclared one, a change of identity,
@@ -227,7 +228,7 @@ func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 	p.compareIndexes(t, lt)
 	p.compareForeignKeys(t.desc, lt)
 	if p.reads.checks {
-		p.compareChecks(t.desc, lt)
+		p.compareChecks(t.desc, p.withoutNotNullLeftovers(t.desc, lt))
 	}
 	p.compareComment(t.desc, "", tp, t.desc.Comment, lt.Comment)
 }
@@ -342,7 +343,8 @@ func (p *planner) liveOldName(path string, present map[string]catalog.Column) (s
 // name, of lt. A type is compared whether it is portable or a raw spelling; a
 // different one is refused when the owner adopts the column and changed
 // (alterType) when it declared it before, and one the catalogue cannot
-// compare is reported. A change of identity, generated
+// compare is reported. Its nullability and default are compared as
+// plan_default_null.go says. A change of identity, generated
 // expression or collation is refused whether or not the owner declared the
 // column before: no engine changes one in place, and dropping and adding the
 // column is not a change a plan makes.
@@ -364,20 +366,8 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 		}
 	case catalog.TypeSame:
 	}
-	if nullable := declaredNullable(p.engine, t.desc, c); nullable != lc.Nullable {
-		k, what := ChangeSetNotNull, "nullability: live NULL, declared NOT NULL"
-		if nullable {
-			k, what = ChangeDropNotNull, "nullability: live NOT NULL, declared NULL"
-		}
-		p.differs(cp, k, what)
-	}
-	if catalog.CompareDefault(c, lc.Default) == catalog.DefaultsDiffer {
-		k := ChangeSetDefault
-		if !catalog.HasDefault(c.Default) {
-			k = ChangeDropDefault
-		}
-		p.differs(cp, k, fmt.Sprintf("default: live %s, declared %s", defaultText(deref(lc.Default)), defaultText(c.Default)))
-	}
+	p.compareNullability(t.desc, lt, c, lc, cp)
+	p.compareDefault(t.desc, c, lc, cp)
 	if p.reads.columnFacts {
 		if c.Identity != lc.Identity {
 			p.refuse(cp, fmt.Sprintf("identity: live %s, declared %s; an identity is not changed in place, it needs the column dropped and added, which a plan never does", identityText(lc.Identity), identityText(c.Identity)), nil)

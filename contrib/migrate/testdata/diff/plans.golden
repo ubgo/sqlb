@@ -157,8 +157,15 @@ change: alter type table "widgets" column "sku" [additive] "alter type, widens i
 finding: refused acme/widgets: table "widgets" column "qty": type: live integer, declared bigint; Postgres refuses to change the type of a column a view uses (public.widget_totals): change it by hand, dropping and creating the view around it
 
 == a recorded column whose nullability and default changed (postgres)
-finding: refused acme/widgets: table "widgets" column "sku": set not null (nullability: live NULL, declared NOT NULL) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has
-finding: refused acme/widgets: table "widgets" column "sku": set default (default: live none, declared '') is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has
+change: set not null table "widgets" column "sku" [breaking] "set not null, step 1 of 3: adds the check \"widgets_sku_sqlb_nn\" (sku IS NOT NULL) NOT VALID, which refuses a NULL from now on without reading the rows; nullability: live NULL, declared NOT NULL" locks "widgets" (data check)
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_sku_sqlb_nn" CHECK ("sku" IS NOT NULL) NOT VALID
+change: set not null table "widgets" column "sku" [additive] "set not null, step 2 of 3: validates the check \"widgets_sku_sqlb_nn\", reading every row under a lock that lets writes through; nullability: live NULL, declared NOT NULL" locks "widgets"
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_sku_sqlb_nn"
+change: set not null table "widgets" column "sku" [additive] "set not null, step 3 of 3: SET NOT NULL, which the validated check proves without reading the rows, then drops the check \"widgets_sku_sqlb_nn\"; nullability: live NULL, declared NOT NULL" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET NOT NULL
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_sku_sqlb_nn"
+change: set default table "widgets" column "sku" [additive] "set default; default: live none, declared ''" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET DEFAULT ('')
 
 == a recorded column whose nullability and default changed (sqlite)
 finding: refused acme/widgets: table "widgets" column "sku": set not null (nullability: live NULL, declared NOT NULL) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
@@ -167,6 +174,61 @@ finding: refused acme/widgets: table "widgets" column "sku": set default (defaul
 == a recorded column whose nullability and default changed (mysql)
 finding: refused acme/widgets: table "widgets" column "sku": set not null (nullability: live NULL, declared NOT NULL) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
 finding: refused acme/widgets: table "widgets" column "sku": set default (default: live none, declared '') is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded literal default dropped (postgres)
+change: drop default table "widgets" column "sku" [additive] "drop default; default: live 'x', declared none" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" DROP DEFAULT
+
+== a recorded literal default dropped (sqlite)
+finding: refused acme/widgets: table "widgets" column "sku": drop default (default: live 'x', declared none) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded literal default dropped (mysql)
+finding: refused acme/widgets: table "widgets" column "sku": drop default (default: live 'x', declared none) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded column made nullable (postgres)
+change: drop not null table "widgets" column "color" [additive] "drop not null; nullability: live NOT NULL, declared NULL" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "color" DROP NOT NULL
+
+== a recorded column made nullable (sqlite)
+finding: refused acme/widgets: table "widgets" column "color": drop not null (nullability: live NOT NULL, declared NULL) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded column made nullable (mysql)
+finding: refused acme/widgets: table "widgets" column "color": drop not null (nullability: live NOT NULL, declared NULL) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== adopting a column whose nullability differs: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "sku": adopting it, the database's differs: nullability: live NULL, declared NOT NULL; declare it as the database has it, or change the database first
+
+== adopting a column whose nullability differs: refused (sqlite)
+finding: refused acme/widgets: table "widgets" column "sku": adopting it, the database's differs: nullability: live NULL, declared NOT NULL; declare it as the database has it, or change the database first
+
+== adopting a column whose nullability differs: refused (mysql)
+finding: refused acme/widgets: table "widgets" column "sku": adopting it, the database's differs: nullability: live NULL, declared NOT NULL; declare it as the database has it, or change the database first
+
+== an expression default the catalogue prints otherwise, unchanged since the recorded state: nothing (postgres)
+(nothing to do)
+
+== an expression default changed since the recorded state: set (postgres)
+change: set default table "widgets" column "expires_at" [additive] "set default; default: live (now() + '1 day'::interval), declared (now() + interval '7 days'); the definition changed since the recorded state" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "expires_at" SET DEFAULT ((now() + interval '7 days'))
+
+== an expression default adopted that may differ: reported (postgres)
+finding: acme/widgets: table "widgets" column "expires_at": adopted without comparing its default (the engine prints an expression in a form of its own): live (now() + '1 day'::interval), declared (now() + interval '1 day'); check it by eye
+
+== set not null resumed: the temporary check left NOT VALID (postgres)
+change: set not null table "widgets" column "sku" [additive] "set not null, step 2 of 3: validates the check \"widgets_sku_sqlb_nn\", reading every row under a lock that lets writes through; nullability: live NULL, declared NOT NULL" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_sku_sqlb_nn"
+change: set not null table "widgets" column "sku" [additive] "set not null, step 3 of 3: SET NOT NULL, which the validated check proves without reading the rows, then drops the check \"widgets_sku_sqlb_nn\"; nullability: live NULL, declared NOT NULL" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET NOT NULL
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_sku_sqlb_nn"
+
+== set not null resumed: the temporary check left validated (postgres)
+change: set not null table "widgets" column "sku" [additive] "set not null, step 3 of 3: SET NOT NULL, which the validated check proves without reading the rows, then drops the check \"widgets_sku_sqlb_nn\"; nullability: live NULL, declared NOT NULL" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET NOT NULL
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_sku_sqlb_nn"
+
+== a temporary check left on a column now declared nullable: dropped (postgres)
+change: drop not null table "widgets" column "color" [additive] "drop not null; drops the check \"widgets_color_sqlb_nn\" an interrupted set not null left" locks "widgets"
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_color_sqlb_nn"
 
 == undeclared objects: reported and left in place (postgres)
 finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since dropping a column is not built yet
