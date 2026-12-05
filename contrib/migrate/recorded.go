@@ -18,16 +18,27 @@ import (
 // plan. The previous release's definitions are not in memory, only in the
 // state row it wrote, so that row's canonical encoding is read back here.
 
-// recordedState is the set of object paths an owner's last state row
-// declared, in the canonical encoding's path form (table "widgets" column
-// "sku"). Its zero value is an owner with no state recorded, which declared
-// nothing: every object is declared for the first time.
+// recordedState is what an owner's last state row declared: the set of
+// object paths, in the canonical encoding's path form (table "widgets" column
+// "sku"), and each column's default as its definition wrote it. Its zero
+// value is an owner with no state recorded, which declared nothing: every
+// object is declared for the first time.
 type recordedState struct {
 	declared map[string]bool
+	// defaults is each recorded column's default text, by the column's path;
+	// a column recorded with no default is absent.
+	defaults map[string]string
 }
 
 // declares reports whether the recorded state declared the object at path.
 func (r recordedState) declares(path string) bool { return r.declared[path] }
+
+// defaultOf is the default the recorded state declared for the column at
+// path, as Describe gave it to the encoding, and empty for none. It is what
+// tells an expression default the definition changed from one the catalogue
+// only prints otherwise (decision A5): the two texts are the definition's own,
+// in the contribution's dialect, so they are compared exactly.
+func (r recordedState) defaultOf(path string) string { return r.defaults[path] }
 
 // errBadState reports a state row whose text is not a canonical encoding this
 // release can read: written by a later format, or damaged.
@@ -41,12 +52,13 @@ var pathWords = map[string]bool{
 	"check": true, "constraint": true, "engine_index": true, "statement": true, "step": true,
 }
 
-// parseState reads the paths a state row's encoding declares. Every path a
-// line names is declared, and so is every path that path is inside, except
-// the path of a `retired true` line: a retired object is one the owner no
-// longer declared. An empty text is no state recorded.
+// parseState reads the paths a state row's encoding declares, and the value
+// of every column's default line. Every path a line names is declared, and so
+// is every path that path is inside, except the path of a `retired true`
+// line: a retired object is one the owner no longer declared. An empty text
+// is no state recorded.
 func parseState(text string) (recordedState, error) {
-	r := recordedState{declared: map[string]bool{}}
+	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}}
 	if text == "" {
 		return r, nil
 	}
@@ -55,9 +67,17 @@ func parseState(text string) (recordedState, error) {
 		return recordedState{}, fmt.Errorf("%w: it starts %q", errBadState, firstLine(text))
 	}
 	for i, line := range lines[2:] {
-		prefixes, field, err := splitPath(line)
+		prefixes, field, value, err := splitPath(line)
 		if err != nil {
 			return recordedState{}, fmt.Errorf("%w: line %d: %w", errBadState, i+3, err)
+		}
+		if field == "default" {
+			// Only a column writes a default line (writeColumn).
+			def, err := strconv.Unquote(value)
+			if err != nil {
+				return recordedState{}, fmt.Errorf("%w: line %d: a default that is not quoted: %q", errBadState, i+3, value)
+			}
+			r.defaults[prefixes[len(prefixes)-1]] = def
 		}
 		last := len(prefixes)
 		if field == "retired" {
@@ -77,24 +97,25 @@ func firstLine(s string) string {
 }
 
 // splitPath splits a line into its paths, the path of each segment from the
-// first to the object's own, and the field word after them.
-func splitPath(line string) (prefixes []string, field string, err error) {
+// first to the object's own, the field word after them and the field's
+// value, the rest of the line.
+func splitPath(line string) (prefixes []string, field, value string, err error) {
 	rest := line
 	var path string
 	for {
 		word, after, ok := strings.Cut(rest, " ")
 		if !ok {
-			return nil, "", errors.New("a line without a field")
+			return nil, "", "", errors.New("a line without a field")
 		}
 		if !pathWords[word] {
 			if path == "" {
-				return nil, "", fmt.Errorf("a line without a path: %q", line)
+				return nil, "", "", fmt.Errorf("a line without a path: %q", line)
 			}
-			return prefixes, word, nil
+			return prefixes, word, after, nil
 		}
 		name, after2, err := segmentName(after)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		if path != "" {
 			path += " "

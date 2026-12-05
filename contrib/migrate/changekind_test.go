@@ -68,10 +68,6 @@ func TestChangeKinds_MapToThemselves(t *testing.T) {
 // off this list as it adds their engine cases, each applying its change
 // through Auto; the phase 1 docs PR requires it empty.
 var kindsToCome = map[ChangeKind]string{
-	ChangeSetDefault:         "PR 15",
-	ChangeDropDefault:        "PR 15",
-	ChangeSetNotNull:         "PR 15",
-	ChangeDropNotNull:        "PR 15",
 	ChangeAddForeignKey:      "PR 17",
 	ChangeAddCheck:           "PR 17",
 	ChangeReplaceCheck:       "PR 17",
