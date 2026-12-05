@@ -1,4 +1,4 @@
-package vet
+package catalog
 
 import (
 	"encoding/json"
@@ -27,8 +27,8 @@ import (
 // So a literal is reduced to its value, and two literals are equal when their
 // values are: numbers numerically, booleans as 1 and 0, times as instants and
 // strings exactly. An expression is reduced to a normalised spelling, and two
-// expressions that still differ are a warning rather than an error, since the
-// engine's reprinting is not a documented format.
+// expressions that still differ are DefaultsMayDiffer, not DefaultsDiffer,
+// since the engine's reprinting is not a documented format.
 
 // defaultKind is what a default's SQL text turned out to be.
 type defaultKind int
@@ -184,20 +184,6 @@ func normaliseExpression(s string) string {
 	return exprCastRe.ReplaceAllString(s, "")
 }
 
-// mysqlCatalogueDefault turns MySQL's COLUMN_DEFAULT and EXTRA into SQL text:
-// a literal's value is unquoted there, so it is quoted here, and an
-// expression is kept as MySQL printed it.
-func mysqlCatalogueDefault(value *string, extra string) *string {
-	if value == nil {
-		return nil
-	}
-	if strings.Contains(strings.ToUpper(extra), "DEFAULT_GENERATED") {
-		return value
-	}
-	quoted := "'" + strings.ReplaceAll(*value, "'", "''") + "'"
-	return &quoted
-}
-
 // timeLayouts are the spellings a time literal comes back in: the dialects'
 // own and the catalogues'.
 var timeLayouts = []string{
@@ -218,21 +204,57 @@ func parseTime(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// defaultVerdict is how two defaults compare.
-type defaultVerdict int
+// DefaultVerdict is how a declared default compares with the one a catalogue
+// reports. Equal and Differ are judgements; MayDiffer is the honest answer
+// when at least one side is an expression the engine reprinted, whose
+// reprinting is not a documented format, so the two are not claimed equal
+// or different.
+type DefaultVerdict int
 
+// The verdicts CompareDefault returns.
 const (
-	defaultsEqual defaultVerdict = iota
-	defaultsDiffer
-	defaultsMayDiffer // at least one is an expression the engine reprinted
+	// DefaultsEqual: both sides have no default, or two literals with the
+	// same value, or two expressions with the same normalised spelling.
+	DefaultsEqual DefaultVerdict = iota
+	// DefaultsDiffer: a default on one side only, or two literals whose
+	// values differ.
+	DefaultsDiffer
+	// DefaultsMayDiffer: at least one side is an expression and their
+	// normalised spellings differ. A caller reports it for a person to look
+	// at, never as a difference to act on.
+	DefaultsMayDiffer
 )
 
-// compareDefaults compares the DDL's default with the catalogue's. The DDL's
-// kind decides how a literal is read, because MySQL's catalogue gives a value
-// with no type: a DDL number compares numerically with any catalogue value
-// that parses as one, a DDL boolean with 1 or 0, a DDL string exactly, or as
-// an instant when both sides are times.
-func compareDefaults(ddlSQL string, cat *string) defaultVerdict {
+// CompareDefault compares a described column's default, c.Default, with the
+// default a catalogue reports for it, nil for none, by meaning rather than by
+// spelling (the rule is at the top of this file). The declared side's kind
+// decides how a literal is read, because MySQL's catalogue gives a value with
+// no type: a declared number compares numerically with any value that parses
+// as one, a declared boolean with 1 or 0, a declared string exactly, or as an
+// instant when both sides are times. When the column stores JSON, the
+// portable JSON type or a raw json or jsonb, two strings that are the same
+// JSON value are equal, because Postgres reprints a jsonb default normalised.
+func CompareDefault(c schema.Column, live *string) DefaultVerdict {
+	v := compareDefaults(c.Default, live)
+	if v != DefaultsDiffer || !isJSONColumn(c) || live == nil {
+		return v
+	}
+	want, got := parseDefault(c.Default), parseDefault(*live)
+	if want.kind == kindString && got.kind == kindString && jsonEqual(want.value, got.value) {
+		return DefaultsEqual
+	}
+	return v
+}
+
+// HasDefault reports whether a default's SQL text sets a value: false for
+// the empty text and for NULL however it is wrapped or cast, which every
+// engine treats as no default.
+func HasDefault(sql string) bool {
+	return parseDefault(sql).kind != kindNone
+}
+
+// compareDefaults is CompareDefault on the texts alone, without the JSON rule.
+func compareDefaults(ddlSQL string, cat *string) DefaultVerdict {
 	want := parseDefault(ddlSQL)
 	var got parsedDefault
 	if cat != nil {
@@ -240,50 +262,35 @@ func compareDefaults(ddlSQL string, cat *string) defaultVerdict {
 	}
 	if want.kind == kindNone || got.kind == kindNone {
 		if want.kind == got.kind {
-			return defaultsEqual
+			return DefaultsEqual
 		}
-		return defaultsDiffer
+		return DefaultsDiffer
 	}
 	if want.kind == kindExpression || got.kind == kindExpression {
 		if want.kind == got.kind && want.value == got.value {
-			return defaultsEqual
+			return DefaultsEqual
 		}
-		return defaultsMayDiffer
+		return DefaultsMayDiffer
 	}
 	switch want.kind {
 	case kindNumber, kindBool:
 		a, ok1 := new(big.Rat).SetString(want.value)
 		b, ok2 := new(big.Rat).SetString(boolAsNumber(got.value))
 		if ok1 && ok2 && a.Cmp(b) == 0 {
-			return defaultsEqual
+			return DefaultsEqual
 		}
-		return defaultsDiffer
+		return DefaultsDiffer
 	default:
 		if want.value == got.value {
-			return defaultsEqual
+			return DefaultsEqual
 		}
 		if a, ok := parseTime(want.value); ok {
 			if b, ok := parseTime(got.value); ok && a.Equal(b) {
-				return defaultsEqual
+				return DefaultsEqual
 			}
 		}
-		return defaultsDiffer
+		return DefaultsDiffer
 	}
-}
-
-// compareDefaultsAs is compareDefaults, reading two string literals as JSON
-// when the column stores JSON: Postgres reprints a jsonb default normalised,
-// so {"a":1} reads back as {"a": 1}, and that is the same default.
-func compareDefaultsAs(ddlSQL string, cat *string, asJSON bool) defaultVerdict {
-	v := compareDefaults(ddlSQL, cat)
-	if v != defaultsDiffer || !asJSON || cat == nil {
-		return v
-	}
-	want, got := parseDefault(ddlSQL), parseDefault(*cat)
-	if want.kind == kindString && got.kind == kindString && jsonEqual(want.value, got.value) {
-		return defaultsEqual
-	}
-	return v
 }
 
 // jsonEqual reports whether two texts are the same JSON value.

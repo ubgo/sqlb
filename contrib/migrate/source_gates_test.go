@@ -39,7 +39,7 @@ func packageSources(t *testing.T) map[string]*ast.File {
 		}
 		files[name] = f
 	}
-	for _, must := range []string{"lock.go", "runner.go", "change.go", "ledger_txlock.go"} {
+	for _, must := range []string{"lock.go", "runner.go", "change.go", "ledger_txlock.go", "auto.go"} {
 		if files[must] == nil {
 			t.Fatalf("the scan did not find %s, so it is not scanning this package", must)
 		}

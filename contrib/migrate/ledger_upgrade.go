@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -18,10 +19,12 @@ import (
 // columns, or one already upgraded, and every release must start on all
 // three. So the ledger is never altered by comparing versions: the table is
 // created with every column when it is missing, and each column added since
-// is added by a statement of its own that does nothing when the column is
-// there. The same statements run on every start, which is what makes the
-// upgrade safe to repeat and safe for two processes starting at once under
-// the lock.
+// is added by a statement of its own that the runner skips when the
+// catalogue shows the column there. The same statements run on every start,
+// which is what makes the upgrade safe to repeat and safe for two processes
+// starting at once under the lock; and a start on a ledger already at its
+// shape runs no ALTER TABLE at all, so it takes no lock on the table that
+// would wait behind a reader.
 
 // createLedger is the ledger table brought to its current shape, what Apply
 // and Adopt run before they read it: createTable, then upgradeTable.
@@ -62,15 +65,14 @@ func (l Ledger) createTable() (ddl.Script, error) {
 }
 
 // upgradeTable is one guarded ADD COLUMN per column added since the first
-// release, in the order they were added, each a no-op where the column is
-// there. The guard is the engine's own where it has one, Postgres's ADD
-// COLUMN IF NOT EXISTS, and a catalogue query as the statement's SkipIf on
-// SQLite and MySQL, which have none for a column; that is why it runs only
-// where the ledger runs its own statements, which honour SkipIf, and is not
-// part of TableScript, whose statements a person may run as plain text. Each
-// column is a statement of its own because MySQL commits every ALTER TABLE on
-// its own: a start that fails part-way leaves some columns added, and the
-// next start adds the rest.
+// release, in the order they were added, each skipped where the column is
+// there. The guard is a catalogue query as the statement's SkipIf on every
+// engine, so the ALTER TABLE runs only when its column is missing; that is
+// why it runs only where the ledger runs its own statements, which honour
+// SkipIf, and is not part of TableScript, whose statements a person may run
+// as plain text. Each column is a statement of its own because MySQL commits
+// every ALTER TABLE on its own: a start that fails part-way leaves some
+// columns added, and the next start adds the rest.
 func (l Ledger) upgradeTable() (ddl.Script, error) {
 	var script ddl.Script
 	for _, c := range l.addedColumns() {
@@ -107,19 +109,27 @@ func (l Ledger) addedColumns() []ddl.ColumnSpec {
 }
 
 // addColumn is the guarded statement that adds c to the ledger table unless
-// the table has it.
+// the table has it: the ALTER TABLE, with a SkipIf query that finds c in the
+// catalogue. On Postgres the guard is what keeps a start off the table's
+// ACCESS EXCLUSIVE lock, which ADD COLUMN takes even when IF NOT EXISTS then
+// finds the column, and which would wait behind any transaction still
+// reading the ledger, a plan's snapshot among them; to_regclass takes no
+// lock. The statement keeps IF NOT EXISTS there, which costs nothing and
+// leaves no error for two processes that lock under different keys and both
+// find the column missing.
 func (l Ledger) addColumn(c ddl.ColumnSpec) (ddl.Script, error) {
-	if render.DialectName(l.dialect) == render.DialectPostgres {
-		return pg.AlterTable(l.table).Clause(pg.AddColumnIfNotExists(c)).Build()
-	}
 	var script ddl.Script
 	var err error
 	a := sqlb.NewInlineArgs(l.dialect)
 	var guard string
-	if render.DialectName(l.dialect) == render.DialectMySQL {
+	switch render.DialectName(l.dialect) {
+	case render.DialectPostgres:
+		script, err = pg.AlterTable(l.table).Clause(pg.AddColumnIfNotExists(c)).Build()
+		guard = "SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass(" + a.Literal(l.table.Qualified(l.dialect)) + ") AND attname = " + a.Literal(c.ColumnName()) + " AND NOT attisdropped"
+	case render.DialectMySQL:
 		script, err = mysql.AlterTable(l.table).Action(ddl.AddColumn(c)).Build()
 		guard = "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = " + a.Literal(l.table.Name) + " AND column_name = " + a.Literal(c.ColumnName())
-	} else {
+	default:
 		script, err = sqlite.AlterTable(l.table).Action(ddl.AddColumn(c)).Build()
 		guard = "SELECT 1 FROM pragma_table_info(" + a.Literal(l.table.Name) + ") WHERE name = " + a.Literal(c.ColumnName())
 	}
@@ -168,4 +178,32 @@ func (l Ledger) presentColumns(ctx context.Context, q execQuerier) (map[string]b
 		return nil, fmt.Errorf("migrate: the ledger %s's columns: %w", l.table.Name, err)
 	}
 	return present, nil
+}
+
+// upgrade brings the ledger table to its current shape on conn, under the
+// ledger's lock: a TxLocker's in a transaction of its own, which runs the
+// statements and commits, and a plain Locker's held by the caller for the
+// whole run, as Auto holds it. Running it every start is what makes a start
+// after a release that added a column find the column there.
+func (l Ledger) upgrade(ctx context.Context, conn *sql.Conn) error {
+	create, err := l.createLedger()
+	if err != nil {
+		return err
+	}
+	if tl, ok := l.lock.(TxLocker); ok {
+		err = l.inLockedTx(ctx, conn, tl, func(tx txn) error {
+			for _, st := range create {
+				if err := run(ctx, tx, st); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	} else {
+		err = execute(ctx, conn, create, l.beginner())
+	}
+	if err != nil {
+		return fmt.Errorf("migrate: bringing the ledger %s to its current shape: %w", l.table.Name, err)
+	}
+	return nil
 }

@@ -32,6 +32,7 @@ That ratio is the universality rule working rather than a problem. A construct l
 - [Range, shell and base types](#range-shell-and-base-types)
 - [The ALTER forms a migration needs](#the-alter-forms-a-migration-needs)
 - [The forms inside a statement](#the-forms-inside-a-statement)
+- [An optional reference](#an-optional-reference)
 - [Named string types: which are closed](#named-string-types-which-are-closed)
 - [Reference](#reference)
 
@@ -386,6 +387,10 @@ pg.AlterTable(Users).Clause(
 )
 ```
 
+A column the table's `CREATE TABLE` declares is added with `pg.AddColumn(col, with...)`, which takes the column clauses `ddl.AddColumn` cannot carry, `pg.Identity`, `pg.GeneratedStored` or `pg.ColumnCollate`, and each must name the added column. Unlike `AddColumnIfNotExists` it fails when the column exists, so a tool that thought the column missing is not satisfied by one of another shape. A tool takes the column and its clauses from the declaration through `ColumnSpecs` and `TableClauses`; see [Reading a table's parts](../ddl/README.md#reading-a-tables-parts). Executed on Postgres 17 and 18 against a table holding rows.
+
+A check the table declares for every engine, `ddl.Check` or the portable enum `ddl.OneOf`, is added to the existing table with `pg.AddConstraintNotValid(pg.CheckOf(c))` and then `pg.ValidateConstraint`, each run in its own transaction. `CheckOf` writes exactly what `CREATE TABLE` writes for `c` and names it as declared, because `ADD CONSTRAINT` takes only Postgres's constraints and a portable `CREATE TABLE`'s checks are `ddl`'s. A check or foreign key declared `NotEnforced()` (Postgres 18) says so through `Enforced()`: Postgres stores one as not validated and refuses `VALIDATE CONSTRAINT` on it (measured on 18.7), so it is added with a plain `AddConstraint` and never validated. `contrib/migrate` adds constraints this way, on Postgres 17 and 18.
+
 A storage parameter is the one open set: the names come from the access method and from extensions, so the name is written as an identifier and the value as a literal by the dialect, never by concatenation.
 
 Inheritance, typed tables and rules are each a mechanism a new schema should not reach for — partitioning replaces the first, a declared column list the second, a trigger the third. That is a reason not to start one and no reason for the statement to be unbuildable: the library that has to write the migration is the library that inherited the schema, and until these landed the raw escape hatch was the only answer. This package still creates no rule.
@@ -419,7 +424,9 @@ CREATE TEMPORARY TABLE "items" (..., "body" TEXT STORAGE external COMPRESSION "p
 
 Until that date the statement wrote them in the order given, so `WITH (...)` before `USING heap` built cleanly and failed on the server. Each clause now carries a rank from one table in `pg`, and `ddl` sorts by it. A clause you make yourself with `ddl.NewTableClause` has no rank and stays exactly where you put it, so a raw `TABLESPACE` belongs last in your list. The reasoning, including why the statement sorts rather than refusing a wrong order, is in [Clause order is the engine's](../ddl/README.md#clause-order-is-the-engines-not-the-callers); `ExampleOptionRank` in `examples/packages` is the compiled version, and `contrib/driver-pgx` runs the reversed statement on a real server.
 
-**A `CREATE TABLE` describes its identities, generated columns, collations and checks.** `Describe()` on `pg.CreateTable` (see [Describing a table](../ddl/README.md#describing-a-table)) sets a column's `Identity` from `Identity`, `schema.IdentityAlways` or `schema.IdentityByDefault`, and describes it `NOT NULL`, because Postgres makes every identity column `NOT NULL` whatever its definition says (measured on 17 and 18); its `Generated` from `GeneratedStored` and `GeneratedVirtual`, the expression exactly as `Build` writes it, with the column described nullable since no `NOT NULL` is written on one; and its `Collation` from `ColumnCollate`, by the name given, or `ColumnCollation`, as `schema.name`. `Check` adds a `schema.Check`, its predicate in the statement's text; `NoInherit` and `NotEnforced` are not described. An expression or operator-class index the table carries is named in `EngineIndexes`. `contrib/driver-pgx` creates one table using every one of them and reads each back from `pg_attribute`, `pg_constraint` and `pg_indexes`. `ColumnStorage`, `ColumnCompression`, `Exclude`, `Unlogged`, `Temporary`, `OnCommit`, `Inherits`, `TableAccessMethod`, `TableStorage` and the partitioning clauses describe nothing.
+**A `CREATE TABLE` describes its identities, generated columns, collations and checks.** `Describe()` on `pg.CreateTable` (see [Describing a table](../ddl/README.md#describing-a-table)) sets a column's `Identity` from `Identity`, `schema.IdentityAlways` or `schema.IdentityByDefault`, and describes it `NOT NULL`, because Postgres makes every identity column `NOT NULL` whatever its definition says (measured on 17 and 18); its `Generated` from `GeneratedStored` and `GeneratedVirtual`, the expression exactly as `Build` writes it, with the column described nullable since no `NOT NULL` is written on one; and its `Collation` from `ColumnCollate`, by the name given, or `ColumnCollation`, as `schema.name`. `Check` adds a `schema.Check`, its predicate in the statement's text; `NoInherit` and `NotEnforced` are not described. An index with an expression key the table carries is named in `EngineIndexes`; one whose column key has an operator class is described as a plain index on that column, the operator class left out. `contrib/driver-pgx` creates one table using every one of them and reads each back from `pg_attribute`, `pg_constraint` and `pg_indexes`. `ColumnStorage`, `ColumnCompression`, `Exclude`, `Unlogged`, `Temporary`, `OnCommit`, `Inherits`, `TableAccessMethod`, `TableStorage` and the partitioning clauses describe nothing.
+
+**A table's comments are declared on its `CREATE TABLE`.** `TableComment(t, text)` and `ColumnComment(col, text)` are clauses like any other, but Postgres has no inline comment, so each is written as a `COMMENT ON` of its own right after the `CREATE TABLE`, before the indexes it carries (`ddl.PositionAfter`), by the same code as `CommentOnTable(t).Is(text)` and `CommentOnColumn(col).Is(text)`; the description carries both as `Comment`, which is how `contrib/migrate` creates them with the table and sets them again when the declaration changes. `TableComment` takes the table because the statement names it, and `Build` refuses another table's, or a column the statement does not define. `contrib/driver-pgx` reads both back on 17 and 18. See [A table's comments](../ddl/README.md#a-tables-comments).
 
 **A trigger can see what the statement changed.** Transition tables are the difference between one call per statement and one per row:
 
@@ -434,6 +441,22 @@ Beside them are the forms that had no spelling at all: `Constraint()` for a trig
 **What the server refuses is measured, not read.** `ALTER EXTENSION ... ADD` accepted an `Index` and a `Statistics` here for a few hours, and both render perfectly; Postgres refuses both with "cannot add an object of this type to an extension". Neither is an `ExtensionMember` now, and `DependsOnExtension` is the form that does work for them. Two more measured rules live in their doc comments: a column's `STORAGE` is dropped in silence when the column is inherited, so set it on the parent, and a collation's recorded `Version` may only be given where the provider reports one, which ICU always does and the libc `C` locale never does.
 
 `CreateTableAs` also arrived in that pass. It had been classified as the operator's on the reading that a table with no declaration is not a library's — but SQLite and MySQL both build it, which made that a difference between engines rather than a decision, and a summary table rebuilt from a query is exactly a library's.
+
+## An optional reference
+
+A foreign key that may be empty is a nullable column, and a nullable column is a pointer: `Col[*int64]`. The key it references is `NOT NULL`, a `Col[int64]`. `RefPair` and `References` take two columns of one Go type, so the pair is written with `sqlb.Nullable` on the key's side, which views the key as `*int64` without changing the SQL:
+
+```go
+var (
+	OrderWidget = sqlb.Col[*int64](Orders, "widget_id") // NULL when the order names no widget
+	WidgetID    = sqlb.Col[int64](Widgets, "id")
+)
+
+pg.ForeignKey(OrdersWidgetFK, pg.RefPair(OrderWidget, sqlb.Nullable(WidgetID))).OnDelete(pg.RefSetNull)
+// CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") ON DELETE SET NULL
+```
+
+The widening is true of every value the key holds, so unlike `sqlb.AssertNotNull` it is not a promise, and a key of another base type still does not compile: a nullable integer paired with `sqlb.Nullable` of a text key is a line in `examples/typecheck`. The column stays nullable in the table and in its description. A join over the same reference takes the same spelling, `sqlb.EqExpr(OrderWidget, sqlb.Nullable(WidgetID))`. Postgres accepts the `NULL` and refuses a widget that does not exist, which `contrib/driver-pgx`'s engine tests run on 17 and 18, and `contrib/migrate`'s example application declares one.
 
 ## Named string types: which are closed
 
@@ -488,6 +511,7 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | Name | What it is |
 |---|---|
 | `pg.AlterClause` | a Postgres ALTER TABLE action |
+| `pg.AddColumn` | AddColumn adds a column with its column clauses, an identity, a generated expression or a collation, which the universal ddl.AddColumn cannot carry |
 | `pg.AddColumnIfNotExists` | AddColumnIfNotExists adds a column unless it exists, which makes the action safe to run on every boot |
 | `pg.DropColumnClause` | DROP COLUMN IF EXISTS, optionally with CASCADE |
 | `pg.DropColumnIfExists` | DropColumnIfExists drops a column if it exists, so an uninstall or a second run of a migration is not an error |
@@ -794,6 +818,8 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.CommentOnTable` | CommentOnTable starts a comment on a table |
 | `pg.CommentOnColumn` | CommentOnColumn starts a comment on a column |
 | `pg.CommentStatement` | a complete COMMENT ON |
+| `pg.TableComment` | TableComment declares the table's comment where the table is declared, on its CREATE TABLE |
+| `pg.ColumnComment` | ColumnComment declares a column's comment on its table's CREATE TABLE, which writes COMMENT ON COLUMN right after itself, in the same Script (ddl.PositionAfter), and describes the column's Comment as text |
 
 ### JSON and JSONB
 
@@ -1382,6 +1408,7 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.References` | the one-column foreign key, left for Postgres to name |
 | `pg.CheckClause` | a named CHECK table constraint, the same one ddl.Check writes |
 | `pg.Check` | Check makes a named CHECK constraint |
+| `pg.CheckOf` | a universal check, one ddl.Check or ddl.OneOf made, as a Postgres constraint, so ALTER TABLE can add it (AddConstraint, AddConstraintNotValid) to a table that already exists: ADD CONSTRAINT is Postgres's and takes a Postgres constraint, while a CREATE TABLE written for every engine declares its checks through ddl |
 | `pg.Identity` | Identity makes col an identity column, its value drawn from a sequence Postgres owns |
 | `pg.GeneratedStored` | GeneratedStored makes col a stored generated column computed by e, which is of the column's own Go type |
 | `pg.ColumnCollate` | ColumnCollate gives a text column a collation, written straight after its type |
@@ -1676,6 +1703,6 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.UpdateFrom` | UPDATE .. |
 | `pg.DeleteUsing` | DELETE FROM t USING sources |
 
-979 exported names.
+983 exported names.
 
 <!-- END GENERATED REFERENCE -->

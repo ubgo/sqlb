@@ -27,6 +27,8 @@ var (
 	at   = sqlb.Col[time.Time](t, "at")
 	flag = sqlb.Col[bool](t, "flag")
 	emb  = sqlb.Col[vector.Vector](t, "emb")
+	// ref is an optional reference: a nullable integer foreign key.
+	ref = sqlb.Col[*int64](t, "ref")
 )
 
 func main() {
@@ -73,6 +75,10 @@ func main() {
 	_ = sqlite.CreateTable(t).Column(ddl.Column(name)).Clause(pg.PrimaryKey(name))                                                          // a Postgres key on a SQLite table
 	_ = pg.RefPair(name, flag)                                                                                                              // a text column referencing a boolean one
 	_ = pg.References(name, at)                                                                                                             // a text column referencing a timestamp
+	_ = pg.RefPair(ref, sqlb.Nullable(name))                                                                                                // a nullable integer referencing a text key viewed as nullable
+	_ = sqlite.References(ref, sqlb.Nullable(name))                                                                                         // the same on SQLite
+	_ = mysql.RefPair(ref, sqlb.Nullable(at))                                                                                               // a nullable integer referencing a timestamp key on MySQL
+	_ = sqlb.EqExpr(ref, sqlb.Nullable(name))                                                                                               // a nullable integer foreign key joined to a text key
 	_ = pg.Identity(name, pg.Always)                                                                                                        // an identity on a text column
 	_ = pg.GeneratedStored(name, flag)                                                                                                      // a generated value of another Go type
 	_ = pg.ColumnCollate(flag, "C")                                                                                                         // a collation on a boolean column
@@ -131,6 +137,9 @@ func main() {
 	_ = mysql.StepUpdate(mysql.Update(t).Set(sqlb.Set(name, "b")))                                                                          // an unfiltered UPDATE in a trigger body
 	_ = mysql.IndexPrefix(flag, 10)                                                                                                         // a prefix key on a boolean column
 	_ = mysql.CreateTable(t).Column(ddl.Column(name)).Clause(pg.Unlogged())                                                                 // a Postgres table clause on MySQL
+	_ = sqlite.CreateTable(t).Column(ddl.Column(name)).Clause(pg.TableComment(t, "c"))                                                      // a table comment on SQLite, which has none
+	_ = sqlite.CreateTable(t).Column(ddl.Column(name)).Clause(mysql.ColumnComment(name, "c"))                                               // a column comment on SQLite, which has none
+	_ = mysql.CreateTable(t).Column(ddl.Column(name)).Clause(pg.ColumnComment(name, "c"))                                                   // a Postgres COMMENT ON on MySQL, whose comment is inline
 	_ = pg.CreateTable(t).Column(ddl.Column(name)).Index(sqlite.CreateIndex(sqlite.Index{Name: "i"}, t).OnColumns(name))                    // a SQLite index carried by a Postgres table
 	_ = mysql.CreateTable(t).Column(ddl.Column(name)).Index(pg.CreateIndex(pg.Index{Name: "i"}, t).OnColumns(name))                         // a Postgres index carried by a MySQL table
 	_ = pg.CreateTable(t).Column(ddl.Column(name)).Index(pg.CreateIndex(pg.Index{Name: "i"}, t))                                            // an index with no key carried by a table

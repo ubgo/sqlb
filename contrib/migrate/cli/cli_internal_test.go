@@ -1,0 +1,401 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/contrib/migrate"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/pg"
+)
+
+// widgets is a valid contribution: one table, so a run validates it and
+// then needs the database.
+func widgets() migrate.Contribution {
+	t := sqlb.Table{Name: "widgets"}
+	id := sqlb.Col[int64](t, "id")
+	return migrate.Contribution{Owner: "acme/widgets", Generation: 1, Tables: []migrate.Table{pg.CreateTable(t).Column(ddl.Column(id)).Clause(pg.PrimaryKey(id))}}
+}
+
+// errNoServer is what every connection of an unreachable database fails
+// with.
+var errNoServer = errors.New("faultdb: no server at that address")
+
+// unreachable is a database/sql connector whose every connection fails, and
+// counts how many were tried: the fault a command meets when the database
+// cannot be reached, and the proof a refusal tried none.
+type unreachable struct{ tries *atomic.Int32 }
+
+// Connect fails, counting the try.
+func (u unreachable) Connect(context.Context) (driver.Conn, error) {
+	u.tries.Add(1)
+	return nil, errNoServer
+}
+
+// Driver is the connector's driver, which opens nothing either.
+func (u unreachable) Driver() driver.Driver { return u }
+
+// Open fails, as Connect does.
+func (u unreachable) Open(string) (driver.Conn, error) { return u.Connect(context.Background()) }
+
+// harness runs Main with a Config whose Open hands out unreachable
+// databases, counting opens and connection tries, and captures the output.
+type harness struct {
+	opens, tries atomic.Int32
+	opened       []string
+	stdout       bytes.Buffer
+	stderr       bytes.Buffer
+}
+
+// config is the Config Main runs with: widgets on Postgres, and an Open
+// that records the URL and returns an unreachable database.
+func (h *harness) config() Config {
+	return Config{
+		Open: func(url string) (*sql.DB, error) {
+			h.opens.Add(1)
+			h.opened = append(h.opened, url)
+			return sql.OpenDB(unreachable{&h.tries}), nil
+		},
+		Contributions: []migrate.Contribution{widgets()},
+		Migrate:       migrate.Config{Dialect: pg.Dialect{}},
+		Stdout:        &h.stdout, Stderr: &h.stderr,
+	}
+}
+
+// TestMain_RefusesACommandLineBeforeOpening is every command line Main cannot
+// run: each returns ExitRefused, says why on Stderr with the pointer to help,
+// prints nothing on Stdout and opens no database.
+func TestMain_RefusesACommandLineBeforeOpening(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	for _, c := range []struct {
+		name string
+		args []string
+		// cfg changes the harness's Config.
+		cfg  func(*Config)
+		says string
+	}{
+		{"no command", nil, nil, "migrate: no command given"},
+		{"an unknown command", []string{"migrate"}, nil, `migrate: unknown command "migrate"`},
+		{"an unknown flag", []string{"plan", "--url", "x", "--verbose"}, nil, "migrate plan: flag provided but not defined: -verbose"},
+		{"--owner on apply", []string{"apply", "--url", "x", "--owner", "acme/widgets"}, nil, "migrate apply: --owner is refused on apply: an apply always runs every owner"},
+		{"--strict on plan", []string{"plan", "--url", "x", "--strict"}, nil, "migrate plan: flag provided but not defined: -strict"},
+		{"--lock-wait on status", []string{"status", "--url", "x", "--lock-wait", "1s"}, nil, "migrate status: flag provided but not defined: -lock-wait"},
+		{"--format on sql", []string{"sql", "--url", "x", "--format", "json"}, nil, "migrate sql: flag provided but not defined: -format"},
+		{"another format", []string{"plan", "--url", "x", "--format", "yaml"}, nil, `migrate plan: --format is text or json, not "yaml"`},
+		{"an owner no contribution has", []string{"status", "--url", "x", "--owner", "acme/widget"}, nil, `migrate status: --owner "acme/widget": no contribution has this owner`},
+		{"app with no extensions declared", []string{"plan", "--url", "x", "--owner", "app"}, nil, `migrate plan: --owner "app": no contribution has this owner`},
+		{"an argument after the flags", []string{"plan", "--url", "x", "widgets"}, nil, `migrate plan: unexpected argument "widgets"`},
+		{"no database", []string{"plan"}, nil, "migrate plan: no database: pass --url or set DATABASE_URL"},
+		{"no opener", []string{"plan", "--url", "x"}, func(c *Config) { c.Open = nil }, "migrate plan: cli.Config.Open is nil"},
+		{"a bad duration", []string{"apply", "--url", "x", "--lock-timeout", "soon"}, nil, `migrate apply: invalid value "soon" for flag -lock-timeout`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var h harness
+			cfg := h.config()
+			if c.cfg != nil {
+				c.cfg(&cfg)
+			}
+			if code := Main(t.Context(), c.args, cfg); code != ExitRefused {
+				t.Errorf("exit %d, want %d", code, ExitRefused)
+			}
+			if !strings.HasPrefix(h.stderr.String(), c.says) || !strings.HasSuffix(h.stderr.String(), "\n"+seeHelp) {
+				t.Errorf("stderr is %q, want it to start %q and end with the pointer to help", h.stderr.String(), c.says)
+			}
+			if h.stdout.Len() > 0 || h.opens.Load() > 0 {
+				t.Errorf("printed %q and opened %d databases", h.stdout.String(), h.opens.Load())
+			}
+		})
+	}
+}
+
+// TestMain_Help prints the usage on Stdout and exits ExitOK, as the command
+// or as any command's flag; the usage names every command and every exit
+// code.
+func TestMain_Help(t *testing.T) {
+	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}, {"plan", "-h"}, {"apply", "--help"}} {
+		var h harness
+		if code := Main(t.Context(), args, h.config()); code != ExitOK || h.stdout.String() != usage || h.stderr.Len() > 0 {
+			t.Errorf("%q: exit %d, stdout %q, stderr %q", args, code, h.stdout.String(), h.stderr.String())
+		}
+	}
+	for _, c := range commands {
+		if !strings.Contains(usage, "\n  "+c.name+" ") {
+			t.Errorf("the usage does not list %s", c.name)
+		}
+	}
+	for code := ExitOK; code <= ExitDatabase; code++ {
+		if !strings.Contains(usage, fmt.Sprintf("\n  %d  ", code)) {
+			t.Errorf("the usage does not say what exit %d means", code)
+		}
+	}
+}
+
+// TestMain_ADatabaseThatCannotBeReachedIsExitDatabase runs every command on
+// a database whose every connection fails: each tries one, prints the
+// driver's error and exits ExitDatabase. An Open that fails, for --url or
+// --direct-url, is ExitDatabase too, and the direct pool is the one
+// --direct-url names.
+func TestMain_ADatabaseThatCannotBeReachedIsExitDatabase(t *testing.T) {
+	for _, c := range commands {
+		t.Run(c.name, func(t *testing.T) {
+			var h harness
+			code := Main(t.Context(), []string{c.name, "--url", "postgres://db/shop", "--direct-url", "postgres://direct/shop"}, h.config())
+			if code != ExitDatabase || !strings.Contains(h.stderr.String(), errNoServer.Error()) || h.tries.Load() == 0 {
+				t.Errorf("exit %d after %d tries, stderr %q", code, h.tries.Load(), h.stderr.String())
+			}
+			if got := strings.Join(h.opened, " "); got != "postgres://db/shop postgres://direct/shop" {
+				t.Errorf("opened %s", got)
+			}
+		})
+	}
+	for _, failing := range []string{"postgres://db/shop", "postgres://direct/shop"} {
+		var h harness
+		cfg := h.config()
+		open := cfg.Open
+		cfg.Open = func(url string) (*sql.DB, error) {
+			if url == failing {
+				return nil, errors.New("pgx: cannot parse the URL")
+			}
+			return open(url)
+		}
+		code := Main(t.Context(), []string{"plan", "--url", "postgres://db/shop", "--direct-url", "postgres://direct/shop"}, cfg)
+		if code != ExitDatabase || !strings.Contains(h.stderr.String(), "pgx: cannot parse the URL") || h.tries.Load() > 0 {
+			t.Errorf("Open failing for %s: exit %d, stderr %q, %d tries", failing, code, h.stderr.String(), h.tries.Load())
+		}
+	}
+}
+
+// TestMain_AnInvalidContributionIsRefused is a contribution migrate
+// refuses: ExitRefused, with migrate's reason, and no connection tried, on
+// every command.
+func TestMain_AnInvalidContributionIsRefused(t *testing.T) {
+	for _, c := range commands {
+		var h harness
+		cfg := h.config()
+		cfg.Contributions = []migrate.Contribution{{Owner: "app", Generation: 1}}
+		code := Main(t.Context(), []string{c.name, "--url", "x"}, cfg)
+		if code != ExitRefused || !strings.Contains(h.stderr.String(), "migrate: refused") || h.tries.Load() > 0 {
+			t.Errorf("%s: exit %d, stderr %q, %d tries", c.name, code, h.stderr.String(), h.tries.Load())
+		}
+	}
+}
+
+// TestMain_URLFromTheEnvironment reads DATABASE_URL when --url is not given,
+// and --url wins over it.
+func TestMain_URLFromTheEnvironment(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://env/shop")
+	var h harness
+	Main(t.Context(), []string{"status"}, h.config())
+	Main(t.Context(), []string{"status", "--url", "postgres://flag/shop"}, h.config())
+	if got := strings.Join(h.opened, " "); got != "postgres://env/shop postgres://flag/shop" {
+		t.Errorf("opened %s", got)
+	}
+}
+
+// TestParse_FlagsChangeACopyOfTheConfig is each flag reaching the field it
+// names in the run's migrate.Config, a flag not given leaving the
+// application's value, and the application's Config left as it was.
+func TestParse_FlagsChangeACopyOfTheConfig(t *testing.T) {
+	var h harness
+	cfg := h.config()
+	cfg.Migrate.Ledger = migrate.LedgerConfig{Table: "shop_ledger", Lock: migrate.LockConfig{Wait: time.Minute}}
+	cfg.Migrate.LockTimeout = 3 * time.Second
+	apply, _ := commandNamed("apply")
+
+	inv, err := parse(apply, []string{"--url", "x", "--allow-drop", "--allow-type-change", "--ledger-table", "other_ledger", "--lock-wait", "5s", "--lock-timeout", "1s", "--format", "json"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := inv.runConfig
+	if !r.AllowDrop || !r.AllowTypeChange || r.Ledger.Table != "other_ledger" || r.Ledger.Lock.Wait != 5*time.Second || r.LockTimeout != time.Second || !inv.json {
+		t.Errorf("the flags gave %+v, json %v", r, inv.json)
+	}
+	if cfg.Migrate.AllowDrop || cfg.Migrate.Ledger.Table != "shop_ledger" || cfg.Migrate.LockTimeout != 3*time.Second {
+		t.Errorf("the application's Config changed: %+v", cfg.Migrate)
+	}
+
+	inv, err = parse(apply, []string{"--url", "x"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := inv.runConfig; r.AllowDrop || r.Ledger.Table != "shop_ledger" || r.Ledger.Lock.Wait != time.Minute || r.LockTimeout != 3*time.Second || inv.json {
+		t.Errorf("no flags gave %+v", r)
+	}
+
+	inv, err = parse(apply, []string{"--url", "x", "--lock-wait", "-1ns"}, cfg)
+	if err != nil || inv.runConfig.Ledger.Lock.Wait != migrate.LockNoWait {
+		t.Errorf("a negative --lock-wait is %v (%v), want LockNoWait", inv.runConfig.Ledger.Lock.Wait, err)
+	}
+
+	cfg.Migrate.AllowDrop = true
+	inv, _ = parse(apply, []string{"--url", "x"}, cfg)
+	if !inv.runConfig.AllowDrop {
+		t.Error("the application's AllowDrop was lost without the flag")
+	}
+}
+
+// TestExitCode_EverySentinel maps every sentinel a migrate call can stop
+// with, wrapped as a call wraps it: a lock to ExitLocked, a refusal to
+// ExitRefused, anything else to ExitDatabase.
+func TestExitCode_EverySentinel(t *testing.T) {
+	wrap := func(err error) error { return fmt.Errorf("migrate: acme/widgets: %w", err) }
+	for _, err := range refusals {
+		if got := exitCode(wrap(err)); got != ExitRefused {
+			t.Errorf("%v: exit %d, want ExitRefused", err, got)
+		}
+	}
+	for _, err := range []error{migrate.ErrLocked, migrate.ErrLockTimeout} {
+		if got := exitCode(wrap(err)); got != ExitLocked {
+			t.Errorf("%v: exit %d, want ExitLocked", err, got)
+		}
+	}
+	if got := exitCode(wrap(errors.New("pq: relation does not exist"))); got != ExitDatabase {
+		t.Errorf("a database error: exit %d", got)
+	}
+	if got := exitCode(nil); got != ExitOK {
+		t.Errorf("nil: exit %d", got)
+	}
+}
+
+// TestPlanSQL pins the sql command's script: a header, each change under a
+// comment with its owner, generation, object and detail (the application's
+// own without a generation), each statement ended by a semicolon, a comment
+// before each statement the runner treats specially, and a Go step said to
+// have no SQL.
+func TestPlanSQL(t *testing.T) {
+	changes := migrate.Changes{
+		{Owner: "app", Kind: migrate.ChangeCreateExtension, Object: `extension "citext"`, Detail: "create extension",
+			Script: ddl.Script{{SQL: `CREATE EXTENSION IF NOT EXISTS "citext"`, Transactional: true}}},
+		{Owner: "acme/widgets", Kind: migrate.ChangeAddIndex, Object: `table "widgets" index "widgets_by_name"`, Generation: 2, Detail: "create index, concurrently",
+			Script: ddl.Script{{SQL: `CREATE INDEX CONCURRENTLY "widgets_by_name" ON "widgets" ("name")`}}},
+		{Owner: "acme/widgets", Object: `migration "0002_backfill"`, Generation: 2,
+			Script: ddl.Script{
+				{SQL: "PRAGMA foreign_keys=OFF", OutsideTransaction: true},
+				{SQL: "CREATE INDEX `widgets_by_name` ON `widgets` (`name`)", Transactional: true, SkipIf: "SELECT 1 FROM information_schema.statistics WHERE index_name = 'widgets_by_name'"},
+				{SQL: "PRAGMA foreign_key_check", Transactional: true, MustReturnNoRows: true},
+			}},
+		{Owner: "acme/widgets", Object: `step "fill_colors"`, Generation: 2, Detail: "Go step, version 1"},
+	}
+	want := `-- migrate.Auto runs each change below in a transaction of its own, with its ledger row.
+
+-- app: extension "citext": create extension
+CREATE EXTENSION IF NOT EXISTS "citext";
+
+-- acme/widgets generation 2: table "widgets" index "widgets_by_name": create index, concurrently
+-- cannot run inside a transaction
+CREATE INDEX CONCURRENTLY "widgets_by_name" ON "widgets" ("name");
+
+-- acme/widgets generation 2: migration "0002_backfill"
+-- run before any transaction is opened
+PRAGMA foreign_keys=OFF;
+-- skipped when this returns a row: SELECT 1 FROM information_schema.statistics WHERE index_name = 'widgets_by_name'
+CREATE INDEX ` + "`widgets_by_name` ON `widgets` (`name`)" + `;
+-- a check: any row it returns is a failure
+PRAGMA foreign_key_check;
+
+-- acme/widgets generation 2: step "fill_colors": Go step, version 1
+-- no SQL: the application runs this step in Go
+`
+	if got := planSQL(changes); got != want {
+		t.Errorf("planSQL is\n%s\nwant\n%s", got, want)
+	}
+	if got := planSQL(nil); got != "-- nothing to apply\n" {
+		t.Errorf("no changes: %q", got)
+	}
+}
+
+// TestStatusText pins the status command's text for an owner with one of
+// everything, the application's extensions without a generation, and no
+// owner at all.
+func TestStatusText(t *testing.T) {
+	at := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+	statuses := []migrate.OwnerStatus{
+		{Owner: "app", Applied: []migrate.AppliedMigration{{Name: "extension/citext"}}},
+		{
+			Owner: "acme/widgets", Generation: 2, Recorded: 3, Newer: true,
+			Applied:  []migrate.AppliedMigration{{Name: "0001_widgets"}, {Name: "change/2"}, {Name: "state/3"}},
+			Adopting: []migrate.AdoptedRow{{Owner: "acme/widgets", Name: "0001_widgets", AppliedAt: at}, {Owner: "acme/widgets", Name: "0002_sku", AppliedAt: at, From: "widgets_migrations"}},
+			Unknown:  []migrate.AppliedMigration{{Name: "0003_colors"}},
+			Breaking: []migrate.AppliedMigration{{Name: "change/7", Generation: 3, Detail: `table "widgets" column "name": rename column from "title"`}},
+			Changed:  []string{"0001_widgets"},
+			Pending:  migrate.Changes{{Owner: "acme/widgets", Object: `table "widgets" column "color"`, Detail: "add column, nullable"}, {Owner: "acme/widgets", Object: `migration "0004_fill"`}},
+			Findings: []migrate.Finding{{Owner: "acme/widgets", Object: `table "widgets" index "old_by_name"`, Message: "no definition declares it"}, {Owner: "acme/widgets", Refused: true, Message: "the release is older"}},
+			Refusal:  fmt.Errorf("%w: first line\n  second line", migrate.ErrNewerDatabase),
+		},
+	}
+	want := `app
+  applied: 1 rows
+acme/widgets generation 2, recorded 3, the database is newer than this release
+  applied: 3 rows
+  adopting: 0001_widgets from in place
+  adopting: 0002_sku from widgets_migrations
+  unknown: migration "0003_colors", which this release does not list
+  breaking, generation 3: table "widgets" column "name": rename column from "title"
+  changed since it ran: 0001_widgets
+  pending: table "widgets" column "color": add column, nullable
+  pending: migration "0004_fill"
+  left in place: table "widgets" index "old_by_name": no definition declares it
+  refused: the release is older
+  apply would stop here: migrate: the database is newer than this release: first line
+`
+	if got := statusText(statuses); got != want {
+		t.Errorf("statusText is\n%s\nwant\n%s", got, want)
+	}
+	if got := statusText(nil); got != "no owners\n" {
+		t.Errorf("no owners: %q", got)
+	}
+}
+
+// TestJSON_ListsAreNeverNull pins the JSON contract that a script can range
+// over every list: an empty status and an empty result write [] for each.
+func TestJSON_ListsAreNeverNull(t *testing.T) {
+	var b bytes.Buffer
+	if err := writeJSON(&b, jsonStatuses([]migrate.OwnerStatus{{Owner: "acme/widgets"}})); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(&b, jsonResult{Applied: jsonChanges(nil), Adopted: jsonAdopted(nil), Findings: jsonFindings(nil), Older: jsonOlder(nil)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(&b, jsonChanges(migrate.Changes{{Owner: "acme/widgets", Object: `step "fill"`}})); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(b.String(), "null") {
+		t.Errorf("a list is null:\n%s", b.String())
+	}
+}
+
+// TestDriftOf is what drift counts: a pending change to the schema and a
+// finding are drift; a hand-written migration, a statement or a step still
+// to run is not, since the catalogue does not differ from the definitions
+// for it; an owner apply would refuse makes the drift ExitRefused.
+func TestDriftOf(t *testing.T) {
+	migration := migrate.Change{Owner: "acme/widgets", Object: `migration "0002_backfill"`}
+	step := migrate.Change{Owner: "acme/widgets", Object: `step "fill"`, Detail: "Go step, version 1"}
+	color := migrate.Change{Owner: "acme/widgets", Kind: migrate.ChangeAddColumn, Object: `table "widgets" column "color"`}
+	note := migrate.Finding{Owner: "acme/orders", Object: `table "orders" column "note"`, Message: "no definition declares it"}
+
+	changes, findings, code := driftOf([]migrate.OwnerStatus{{Owner: "acme/widgets", Pending: migrate.Changes{migration, step}}})
+	if len(changes)+len(findings) != 0 || code != ExitOK {
+		t.Errorf("migrations and steps to run: %v %v exit %d, want no drift", changes, findings, code)
+	}
+	changes, findings, code = driftOf([]migrate.OwnerStatus{
+		{Owner: "acme/widgets", Pending: migrate.Changes{migration, color}},
+		{Owner: "acme/orders", Findings: []migrate.Finding{note}},
+	})
+	if len(changes) != 1 || changes[0].Object != color.Object || len(findings) != 1 || code != ExitDifference {
+		t.Errorf("a column and a finding: %v %v exit %d", changes, findings, code)
+	}
+	_, _, code = driftOf([]migrate.OwnerStatus{{Owner: "acme/widgets", Refusal: migrate.ErrRefused}})
+	if code != ExitRefused {
+		t.Errorf("a refused owner: exit %d", code)
+	}
+}

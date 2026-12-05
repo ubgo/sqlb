@@ -51,6 +51,43 @@ import (
 //     default or a partial-index predicate is encoded as the text Describe
 //     gave, which is in the definition's own dialect.
 //
+// A contribution's hints are written at the path of the object they are
+// about, as fields of that object, so the day schema carries them on the
+// object itself the encoding does not move:
+//
+//	table "gadgets" renamed_from ["widgets"]
+//	table "gadgets" column "title" renamed_from ["name"]
+//	table "gadgets" column "legacy" retired true
+//	table "gadgets" constraint "gadgets_old_ck" retired true
+//	table "old_widgets" retired true
+//
+// renamed_from follows the object's own fields and lists every old name,
+// sorted and without repeats. A retired object is no longer declared, so its
+// path holds only `retired true`, sorted among the declared objects of its
+// kind; a retired constraint's kind is not known once it is gone, so it is
+// written under the word constraint, after the checks. An owner with no hints
+// writes none of these lines, which is why adding hints moved no existing
+// encoding.
+//
+// An owner's statements and steps follow its tables, sorted by name, one line
+// each, saying what decides whether each runs: a Once statement runs once
+// whatever its text, so only its name is written, and, when DoneBy names
+// the migrations that already did its work, which decide whether it runs on
+// a database that ran them, their names, sorted and without repeats; an
+// OnChange statement runs again when its text changes, so its text's
+// checksum is; a step runs again when its version is raised, so its version
+// is:
+//
+//	statement "backfill_paid" once true
+//	statement "prices_in_cents" once true
+//	statement "prices_in_cents" done_by ["0006_prices_in_cents"]
+//	statement "orders_total_fn" on_change "9f2c..."
+//	step "index_labels" version "2"
+//
+// An owner with no statements writes none of these lines, which is why
+// adding them moved no existing encoding, and a Once with no DoneBy writes no
+// done_by line, which is why adding DoneBy moved none either.
+//
 // An index or foreign key may be unnamed, because an unnamed constraint is
 // legal SQL and Describe reports one with an empty name. Unnamed objects of
 // one kind are sorted by their own lines and written as `index #1`, `index
@@ -74,25 +111,49 @@ var errNoEngineName = errors.New("migrate: the dialect does not name its engine,
 // the canonical encoding cannot tell apart.
 var errAmbiguousDefinition = errors.New("migrate: two objects of one kind share a name, so the canonical encoding cannot tell them apart")
 
+// errBadHint reports a rename or retirement hint the encoding has no place
+// for: one not made by its constructor, one naming no object, or one about a
+// table or object the owner does not declare. Validation refuses each with
+// the owner and the object; this is the encoder's own refusal, for a caller
+// that asks for a checksum without validating first.
+var errBadHint = errors.New("migrate: a rename or retirement hint names no object the owner declares")
+
 // canonicalEncoding is the version 1 encoding of tables as the dialect's
-// engine defines them. The same tables in any order give the same bytes.
-func canonicalEncoding(d render.Dialect, tables []schema.Table) (string, error) {
+// engine defines them, with an owner's hints at their objects' paths. The
+// same tables and hints in any order give the same bytes.
+func canonicalEncoding(d render.Dialect, tables []schema.Table, h hints) (string, error) {
 	engine := render.DialectName(d)
 	if engine == render.DialectUnknown {
 		return "", errNoEngineName
 	}
-	sorted := slices.Clone(tables)
-	slices.SortStableFunc(sorted, func(a, b schema.Table) int {
-		return cmp.Or(strings.Compare(a.Schema, b.Schema), strings.Compare(a.Name, b.Name))
+	// A retired table is an entry with no table, sorted among the declared
+	// ones so its line sits where the table would.
+	type entry struct {
+		t       schema.Table
+		retired bool
+	}
+	sorted := make([]entry, 0, len(tables)+len(h.retiredTables))
+	for _, t := range tables {
+		sorted = append(sorted, entry{t: t})
+	}
+	for _, t := range h.retiredTables {
+		sorted = append(sorted, entry{t: schema.Table{Schema: t.Schema, Name: t.Name}, retired: true})
+	}
+	slices.SortStableFunc(sorted, func(a, b entry) int {
+		return cmp.Or(strings.Compare(a.t.Schema, b.t.Schema), strings.Compare(a.t.Name, b.t.Name))
 	})
 	var e encoder
 	e.raw(canonicalHeader)
 	e.raw("engine " + quote(engine))
-	for i, t := range sorted {
-		if i > 0 && t.Schema == sorted[i-1].Schema && t.Name == sorted[i-1].Name {
-			return "", fmt.Errorf("%w: %s", errAmbiguousDefinition, tablePath(t))
+	for i, en := range sorted {
+		if i > 0 && en.t.Schema == sorted[i-1].t.Schema && en.t.Name == sorted[i-1].t.Name {
+			return "", fmt.Errorf("%w: %s", errAmbiguousDefinition, tablePath(en.t))
 		}
-		if err := e.table(t); err != nil {
+		if en.retired {
+			e.line(tablePath(en.t), "retired", "true")
+			continue
+		}
+		if err := e.table(en.t, h); err != nil {
 			return "", err
 		}
 	}
@@ -107,25 +168,30 @@ func checksumD1(encoding string) string {
 }
 
 // table writes a table's own fields, then its columns, indexes, foreign keys,
-// checks and engine indexes. Alias is not written: it names the table in
-// queries and is not part of what the database holds.
-func (e *encoder) table(t schema.Table) error {
+// checks, retired constraints and engine indexes, each followed by the hints
+// at its path. Alias is not written: it names the table in queries and is not
+// part of what the database holds.
+func (e *encoder) table(t schema.Table, h hints) error {
 	path := tablePath(t)
 	e.text(path, "comment", t.Comment)
 	e.list(path, "primary_key", t.PrimaryKey)
-	if err := writeObjects(e, path, "column", false, t.Columns, func(c schema.Column) string { return c.Name }, writeColumn); err != nil {
+	e.list(path, "renamed_from", h.renamedFrom[path])
+	if err := writeObjects(e, h, path, "column", false, t.Columns, func(c schema.Column) string { return c.Name }, writeColumn); err != nil {
 		return err
 	}
-	if err := writeObjects(e, path, "index", true, t.Indexes, func(ix schema.Index) string { return ix.Name }, writeIndex); err != nil {
+	if err := writeObjects(e, h, path, "index", true, t.Indexes, func(ix schema.Index) string { return ix.Name }, writeIndex); err != nil {
 		return err
 	}
-	if err := writeObjects(e, path, "foreign_key", true, t.ForeignKeys, func(fk schema.ForeignKey) string { return fk.Name }, writeForeignKey); err != nil {
+	if err := writeObjects(e, h, path, "foreign_key", true, t.ForeignKeys, func(fk schema.ForeignKey) string { return fk.Name }, writeForeignKey); err != nil {
 		return err
 	}
-	if err := writeObjects(e, path, "check", false, t.Checks, func(c schema.Check) string { return c.Name }, writeCheck); err != nil {
+	if err := writeObjects(e, h, path, "check", false, t.Checks, func(c schema.Check) string { return c.Name }, writeCheck); err != nil {
 		return err
 	}
-	return writeObjects(e, path, "engine_index", false, t.EngineIndexes, func(ix schema.EngineIndexRef) string { return ix.Name }, writeEngineIndex)
+	if err := writeObjects(e, h, path, "constraint", false, nil, func(struct{}) string { return "" }, func(*encoder, string, struct{}) {}); err != nil {
+		return err
+	}
+	return writeObjects(e, h, path, "engine_index", false, t.EngineIndexes, func(ix schema.EngineIndexRef) string { return ix.Name }, writeEngineIndex)
 }
 
 // tablePath is a table's path: its schema segment when it has one, then its
@@ -138,19 +204,27 @@ func tablePath(t schema.Table) string {
 }
 
 // writeObjects writes one kind of a table's objects sorted by name, each
-// under its own path segment. When unnamed is true an empty name means the
-// object has none: unnamed objects come first, sorted by their own lines and
-// numbered, as the format comment explains.
-func writeObjects[T any](e *encoder, parent, kind string, unnamed bool, items []T, name func(T) string, write func(*encoder, string, T)) error {
+// under its own path segment and followed by its renamed_from hint. When
+// unnamed is true an empty name means the object has none: unnamed objects
+// come first, sorted by their own lines and numbered, as the format comment
+// explains. The names h retires for this kind are sorted in among them, each
+// writing only `retired true`; one that is also declared is two objects of
+// one name and refused like any other pair.
+func writeObjects[T any](e *encoder, h hints, parent, kind string, unnamed bool, items []T, name func(T) string, write func(*encoder, string, T)) error {
 	type keyed struct {
 		name, lines string
 		item        T
+		retired     bool
 	}
-	ks := make([]keyed, len(items))
-	for i, it := range items {
+	retired := h.retired[parent+" "+kind]
+	ks := make([]keyed, 0, len(items)+len(retired))
+	for _, it := range items {
 		var lines encoder
 		write(&lines, "", it)
-		ks[i] = keyed{name: name(it), lines: lines.b.String(), item: it}
+		ks = append(ks, keyed{name: name(it), lines: lines.b.String(), item: it})
+	}
+	for _, n := range retired {
+		ks = append(ks, keyed{name: n, retired: true})
 	}
 	slices.SortStableFunc(ks, func(a, b keyed) int {
 		return cmp.Or(strings.Compare(a.name, b.name), strings.Compare(a.lines, b.lines))
@@ -165,7 +239,13 @@ func writeObjects[T any](e *encoder, parent, kind string, unnamed bool, items []
 		case i > 0 && k.name == ks[i-1].name:
 			return fmt.Errorf("%w: %s %s %s", errAmbiguousDefinition, parent, kind, segment)
 		}
-		write(e, parent+" "+kind+" "+segment, k.item)
+		path := parent + " " + kind + " " + segment
+		if k.retired {
+			e.line(path, "retired", "true")
+			continue
+		}
+		write(e, path, k.item)
+		e.list(path, "renamed_from", h.renamedFrom[path])
 	}
 	return nil
 }
@@ -288,6 +368,44 @@ func (e *encoder) flag(path, field string, v bool) {
 		e.line(path, field, "true")
 	}
 }
+
+// statementsEncoding is the lines of ss in d's engine, sorted by name, as the
+// format comment shows; empty for none. A statement not made by a
+// constructor, two of one name and one that does not render are errors:
+// validation refuses each, and this is the encoder's own refusal for a
+// caller that asks for a checksum without validating first.
+func statementsEncoding(d render.Dialect, ss []Statement) (string, error) {
+	sorted := slices.Clone(ss)
+	slices.SortStableFunc(sorted, func(a, b Statement) int { return strings.Compare(a.name, b.name) })
+	var e encoder
+	for i, s := range sorted {
+		if i > 0 && s.name == sorted[i-1].name {
+			return "", fmt.Errorf("%w: statement %s", errAmbiguousDefinition, quote(s.name))
+		}
+		switch s.kind {
+		case runOnce:
+			e.line(s.path(), "once", "true")
+			doneBy := slices.Clone(s.doneBy)
+			slices.Sort(doneBy)
+			e.list(s.path(), "done_by", slices.Compact(doneBy))
+		case runOnChange:
+			script, _, err := s.render(d)
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", s.path(), err)
+			}
+			e.line(s.path(), "on_change", quote(Checksum(script)))
+		case runStep:
+			e.line(s.path(), "version", quote(strconv.Itoa(s.version)))
+		default:
+			return "", errNotAStatement
+		}
+	}
+	return e.b.String(), nil
+}
+
+// errNotAStatement reports a Statement not made by Once, OnChange or Step,
+// which names nothing the encoding could write.
+var errNotAStatement = errors.New("migrate: a Statement not made by Once, OnChange or Step names nothing to run")
 
 // quote writes a name or string value, escaping every non-ASCII rune so the
 // result does not depend on the Go release's Unicode tables.

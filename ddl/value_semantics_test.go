@@ -10,6 +10,7 @@ import (
 
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/dialect/postgres"
+	"github.com/ubgo/sqlb/dialect/sqlite"
 	"github.com/ubgo/sqlb/render"
 )
 
@@ -217,5 +218,72 @@ func TestDDLBuilders_AreAllCovered(t *testing.T) {
 	sort.Strings(missing)
 	if len(missing) > 0 {
 		t.Errorf("DDL builder methods with no receiver-write coverage: %v", missing)
+	}
+}
+
+// TestCreateTableReady_ReadersReturnCopies pins the readers' promise: each
+// gives the parts in the order they were given, and a caller writing through
+// the slice it got back changes neither the statement nor what the next read
+// returns. contrib/migrate's planner reads a table definition the application
+// shares with its CREATE TABLE, so a write that reached the builder would
+// change the table being created.
+func TestCreateTableReady_ReadersReturnCopies(t *testing.T) {
+	con := ddl.OneOf(ddl.TableConstraint{Table: stat.Table(), Name: "k"}, stat, "a")
+	b := baseReady().Column(ddl.Column(stat)).Constraint(con).Clause(element).Index(ixOn("users_id", id))
+	want := sqlOf(t, b)
+
+	cols, cons, cls, ixs := b.ColumnSpecs(), b.Constraints(), b.TableClauses(), b.CarriedIndexes()
+	if len(cols) != 2 || cols[0].ColumnName() != "id" || cols[1].ColumnName() != "status" {
+		t.Fatalf("ColumnSpecs: %v", cols)
+	}
+	if len(cons) != 1 || len(cls) != 1 || cls[0].Position() != ddl.PositionElement {
+		t.Fatalf("Constraints %d, TableClauses %v", len(cons), cls)
+	}
+	if len(ixs) != 1 || ixs[0].IndexName() != "users_id" {
+		t.Fatalf("CarriedIndexes: %v", ixs)
+	}
+
+	cols[0], cons[0], cls[0], ixs[0] = ddl.Column(email), nil, nil, ixOn("users_email", email)
+
+	if got := sqlOf(t, b); got != want {
+		t.Errorf("writing through a reader's slice changed the statement:\nbefore %s\nafter  %s", want, got)
+	}
+	if got := b.ColumnSpecs()[0].ColumnName(); got != "id" {
+		t.Errorf("ColumnSpecs after a write: first column %q, want id", got)
+	}
+	if b.Constraints()[0] == nil || b.TableClauses()[0] == nil {
+		t.Error("Constraints or TableClauses after a write: the nil written to the copy reached the statement")
+	}
+	if got := b.CarriedIndexes()[0].IndexName(); got != "users_id" {
+		t.Errorf("CarriedIndexes after a write: %q, want users_id", got)
+	}
+}
+
+// TestCreateTableReady_DialectIsTheOneGiven pins that Dialect gives back the
+// dialect the statement started with, for a typed dialect, for a runtime one
+// holding another engine, and through every derivation, since contrib/migrate
+// reads it to refuse a table written for another engine than its database.
+func TestCreateTableReady_DialectIsTheOneGiven(t *testing.T) {
+	if got := render.DialectName(baseReady().Column(ddl.Column(stat)).Dialect()); got != render.DialectPostgres {
+		t.Errorf("typed: Dialect names %q, want postgres", got)
+	}
+	var d render.Dialect = sqlite.Dialect{}
+	rt := ddl.NewCreateTable(d, users).Column(ddl.Column(id)).IfNotExists()
+	if got := rt.Dialect(); got != d {
+		t.Errorf("runtime: Dialect = %#v, want the value given", got)
+	}
+	var z ddl.CreateTableReady[render.Dialect]
+	if z.Dialect() != nil {
+		t.Errorf("zero runtime statement: Dialect = %#v, want nil", z.Dialect())
+	}
+}
+
+// TestCreateTableReady_ReadersOfAZeroStatementAreEmpty pins that the readers
+// of a zero statement return nothing rather than panic, so a caller can read
+// a statement before deciding whether it builds.
+func TestCreateTableReady_ReadersOfAZeroStatementAreEmpty(t *testing.T) {
+	var z ddl.CreateTableReady[postgres.Dialect]
+	if n := len(z.ColumnSpecs()) + len(z.Constraints()) + len(z.TableClauses()) + len(z.CarriedIndexes()); n != 0 {
+		t.Errorf("a zero statement read %d parts", n)
 	}
 }

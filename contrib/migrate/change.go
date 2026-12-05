@@ -2,7 +2,6 @@ package migrate
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"time"
 
@@ -24,6 +23,16 @@ type change struct {
 	// owner is the contribution the change belongs to, and the owner of its
 	// ledger row.
 	owner string
+	// kind is the kind of row the change records: RowChange for a change the
+	// planner made, RowMigration for a hand-written migration, RowStatement
+	// for a Once or OnChange statement, RowStep for a Go step, RowState for
+	// an owner's state written after its last change, RowExtension for an
+	// extension the application declares. Every change sets it.
+	kind RowKind
+	// changeKind is what a RowChange or RowExtension change does to the
+	// database, the planner's kind; zero for a row the planner did not plan,
+	// a state row.
+	changeKind ChangeKind
 	// path names the object the change is about, in the canonical
 	// encoding's form (table "widgets" column "note"). It names the change in
 	// an error and starts the row's detail.
@@ -45,6 +54,48 @@ type change struct {
 	// narrowing over values that do not fit. It runs where the statements do,
 	// so what it read is what they change.
 	check func(ctx context.Context, q sqlb.DBTX) error
+	// rewrites is true when the engine rewrites the whole table to make
+	// the change, holding its strongest lock throughout, which a plan says
+	// beside the change; detail says why.
+	rewrites bool
+	// state is a RowState change's canonical encoding of the owner's
+	// definitions, written to the row's state column and checksummed for
+	// its checksum; empty for every other kind.
+	state string
+	// name is the author's name a row of the kinds named by their author is
+	// named by: a RowMigration change's hand-written migration, whose row is
+	// named as Ledger.Apply names it, a RowStatement or RowStep change's
+	// statement, whose row is statement/<name> or step/<name>/<version>, and
+	// a RowExtension change's extension, whose row is extension/<name>.
+	// Empty for every other kind.
+	name string
+	// version is a RowStep change's version, which names its row and is its
+	// checksum; zero for every other kind.
+	version int
+	// step runs after the script, where the script runs: a RowStep change's
+	// Go function, or a created extension's check that its version is not
+	// below the declared one, which fails the change; nil for every other
+	// kind.
+	step StepFunc
+	// replaces is true for an OnChange statement that ran before and runs
+	// again, and for an extension created before and dropped since: its row
+	// exists, and is updated rather than inserted, since the row is named by
+	// the statement or the extension and the primary key holds one per name.
+	replaces bool
+	// doneBy is the hand-written migration that already did a Once
+	// statement's work, which the ledger records: the change runs nothing
+	// and records the statement's row, checksummed over text, so the
+	// statement never runs. Empty for every other change.
+	doneBy string
+	// text is a doneBy change's statement text on the run's engine, which
+	// its row is checksummed over though it does not run; nil for every
+	// other change.
+	text ddl.Script
+	// rows is true when the change only writes rows, a Go step or a
+	// statement of Write scripts. MySQL runs every other change alone,
+	// because it commits DDL implicitly, but such a change it rolls back, so
+	// there it runs in one transaction with its row as on the other engines.
+	rows bool
 }
 
 // rowDetail is the change in one line for the ledger's detail column, which
@@ -78,31 +129,6 @@ const (
 	replan
 )
 
-// Config is how a run reaches the database and how long a change may wait
-// for a table's lock. Its zero value is the default: no direct connection and
-// a lock_timeout of DefaultLockTimeout.
-//
-// It holds the fields the change runner reads; the planner and the run that
-// call it complete it.
-type Config struct {
-	// Direct is a pool that reaches Postgres without a transaction pooler.
-	// A Postgres change with a statement that cannot run in a transaction,
-	// CREATE INDEX CONCURRENTLY, runs on one of its connections under the
-	// session form of the migration lock, which a transaction pooler could
-	// leave held on a server connection nobody owns. Without it such a change
-	// is refused with ErrPoolerNeedsDirect, unless the ledger's lock is a
-	// plain Locker held on the run's own connection (LockSession), which the
-	// caller already declared direct. An application that connects to
-	// Postgres directly passes its own pool. Other engines do not read it.
-	Direct *sql.DB
-	// LockTimeout bounds how long each Postgres change waits for a lock on a
-	// table it changes, set as lock_timeout after the migration lock is taken
-	// and only for that change; zero or negative is DefaultLockTimeout. A
-	// change that waits longer fails fast with ErrLockTimeout, rather than
-	// queueing every other query on the table behind its own wait.
-	LockTimeout time.Duration
-}
-
 // DefaultLockTimeout is a change's lock_timeout when Config.LockTimeout is
 // zero: long enough for a lock held by an ordinary short transaction, short
 // enough that a change stuck behind a long one does not stall the table for
@@ -121,6 +147,8 @@ var (
 	// transaction, CREATE INDEX CONCURRENTLY, with no Config.Direct and a
 	// transaction-level migration lock: the lock that covers it is a session
 	// lock, which a transaction pooler can leave held, so it needs a
-	// connection that reaches Postgres directly.
+	// connection that reaches Postgres directly. A planned change is refused
+	// in the plan, so none of its owner's changes run, and the refusal is
+	// also ErrRefused.
 	ErrPoolerNeedsDirect = errors.New("migrate: a change that cannot run in a transaction needs Config.Direct, a connection without a transaction pooler")
 )

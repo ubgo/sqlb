@@ -264,6 +264,13 @@ type ColumnPair struct{ local, ref ddl.ColumnRef }
 // key is a list of pairs rather than two column lists, because Go generics
 // cannot express two variadic lists of matching types; that is the reason
 // scan.Map2 is pairwise too.
+//
+// An optional reference is a nullable column, a Col[*T], referencing a key
+// declared Col[T]. It pairs with sqlb.Nullable(key), which views the key as
+// *T without changing the SQL: RefPair(orders.WidgetID,
+// sqlb.Nullable(widgets.ID)). The widening is true of every value the key
+// holds, so it needs no promise, and a key of another base type still does
+// not compile.
 func RefPair[T any](local, ref sqlb.Expr[T]) ColumnPair { return ColumnPair{local: local, ref: ref} }
 
 // ForeignKeyClause is a FOREIGN KEY table constraint.
@@ -292,7 +299,9 @@ func ForeignKey(c TableConstraint, first ColumnPair, more ...ColumnPair) Foreign
 // ClauseTable is the constraint's declared table, empty for References.
 func (f ForeignKeyClause) ClauseTable() sqlb.Table { return f.con.Table }
 
-// References is the one-column foreign key, left for Postgres to name.
+// References is the one-column foreign key, left for Postgres to name. A
+// nullable column references a Col[T] key through sqlb.Nullable(ref), as
+// RefPair says.
 func References[T any](local, ref sqlb.Expr[T]) ForeignKeyClause {
 	return ForeignKeyClause{pairs: []ColumnPair{RefPair(local, ref)}}
 }
@@ -401,6 +410,19 @@ type CheckClause struct {
 // takes a Postgres constraint.
 func Check(c TableConstraint, p sqlb.Predicate) CheckClause {
 	return CheckClause{con: c, c: ddl.Check(c, p)}
+}
+
+// CheckOf is a universal check, one ddl.Check or ddl.OneOf made, as a Postgres
+// constraint, so ALTER TABLE can add it (AddConstraint, AddConstraintNotValid)
+// to a table that already exists: ADD CONSTRAINT is Postgres's and takes a
+// Postgres constraint, while a CREATE TABLE written for every engine declares
+// its checks through ddl. It writes exactly what c writes in CREATE TABLE and
+// is named as c was declared (ddl.ConstraintRef). A constraint that failed
+// when it was made fails Build with its own error, and a nil one with
+// ddl.ErrZeroValue.
+func CheckOf(c ddl.Constraint) CheckClause {
+	con, _ := ddl.ConstraintRef(c)
+	return CheckClause{con: con, c: c}
 }
 
 // ClauseTable is the constraint's declared table.

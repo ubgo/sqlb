@@ -148,11 +148,60 @@ func (c *CreateTableReady[D]) Clause(cs ...TableClause[D]) *CreateTableReady[D] 
 // CREATE TABLE into a larger script, as SQLite's table rebuild does.
 func (c *CreateTableReady[D]) Table() expr.Table { return c.core.table }
 
-// Build renders the statement, followed by one CREATE INDEX per index it
-// carries, in the order Index was given them: the CREATE TABLE is always the
-// first statement of the Script, which a builder composing it into a larger
-// script, SQLite's table rebuild, relies on. Every value in it is a literal,
-// so the Script carries no arguments.
+// Dialect is the dialect the statement was started with, the value NewCreateTable
+// (or an engine's CreateTable) was given. It returns render.Dialect rather than
+// D because its caller holds the statement behind an interface that cannot name
+// D: contrib/migrate takes every table as a Build-and-Describe value and refuses
+// one written for another engine than the database it runs against, since its
+// defaults and predicates are text in this dialect. A statement started with a
+// runtime dialect (D is render.Dialect) gives back the value it was given; a
+// zero statement gives back D's zero value, nil for that form.
+func (c *CreateTableReady[D]) Dialect() render.Dialect { return c.core.dialect }
+
+// The four readers below give back the parts of the statement, so a caller
+// that must render other statements from what the author declared, such as
+// contrib/migrate's planner writing ADD COLUMN or ADD CONSTRAINT for a table
+// that already exists, uses the author's own typed values instead of
+// re-deriving SQL text. They decide nothing: what to emit stays with the
+// caller (ADR-0003).
+//
+// Each is named for the type it returns rather than for the method that adds
+// the part. CreateTable.Columns(list) is a builder, so a reader called Columns
+// on this type would mean "add" on one form of the statement and "read" on the
+// other.
+
+// ColumnSpecs is the statement's columns, in the order they were given. The
+// slice is a copy: changing it never changes the statement, which stays the
+// immutable value every method here derives from. The specs themselves are
+// shared, which is safe because the definitions this module makes, Column's
+// ColumnDef and the engines' own, are values.
+func (c *CreateTableReady[D]) ColumnSpecs() []ColumnSpec { return slices.Clone(c.core.columns) }
+
+// Constraints is the statement's universal table constraints, given through
+// Constraint, in the order they were given. The slice is a copy: changing it
+// never changes the statement.
+func (c *CreateTableReady[D]) Constraints() []Constraint { return slices.Clone(c.core.constraints) }
+
+// TableClauses is the statement's engine clauses, given through Clause, in the
+// order they were given. It includes the column clauses, an identity, a
+// generated expression or a collation, each a ColumnClause naming its column
+// through Target, which is how a caller finds the clauses of one column to add
+// it with. The slice is a copy: changing it never changes the statement.
+func (c *CreateTableReady[D]) TableClauses() []TableClause[D] { return slices.Clone(c.core.clauses) }
+
+// CarriedIndexes is the indexes the statement carries, given through Index, in
+// the order they were given, each able to build and describe itself. The slice
+// is a copy: changing it never changes the statement. The indexes themselves
+// are shared, which is safe because an index statement, like this one, derives
+// a new value from every method rather than changing itself.
+func (c *CreateTableReady[D]) CarriedIndexes() []CarriedIndex[D] { return slices.Clone(c.core.indexes) }
+
+// Build renders the statement, then each clause at PositionAfter as a
+// statement of its own, then one CREATE INDEX per index it carries, each in
+// the order given: the CREATE TABLE is always the first statement of the
+// Script, which a builder composing it into a larger script, SQLite's table
+// rebuild, relies on. Every value in it is a literal, so the Script carries
+// no arguments.
 func (c *CreateTableReady[D]) Build() (Script, error) {
 	if c.core.table.Name == "" {
 		return nil, ErrZeroValue
@@ -173,7 +222,32 @@ func (c *CreateTableReady[D]) Build() (Script, error) {
 	if err := a.Err(); err != nil {
 		return nil, err
 	}
-	return append(Script{{SQL: b.String(), Transactional: true}}, indexes...), nil
+	after := c.core.writeAfter(a)
+	if err := a.Err(); err != nil {
+		return nil, err
+	}
+	script := Script{{SQL: b.String(), Transactional: true}}
+	for _, sql := range after {
+		script = append(script, Statement{SQL: sql, Transactional: true})
+	}
+	return append(script, indexes...), nil
+}
+
+// writeAfter renders each clause at PositionAfter, in the order given, as the
+// text of a statement of its own. write has already checked them, and it
+// renders them bare, as every clause of the statement is: the statement
+// declares no alias, so a column one names cannot go through one either.
+func (c createCore[D]) writeAfter(a *render.Args) []string {
+	var out []string
+	for _, cl := range c.clauses {
+		if cl.Position() != PositionAfter {
+			continue
+		}
+		var b strings.Builder
+		writeBare(&b, a, cl)
+		out = append(out, b.String())
+	}
+	return out
 }
 
 func (c createCore[D]) write(b *strings.Builder, a *render.Args) {
@@ -213,8 +287,9 @@ func (c createCore[D]) write(b *strings.Builder, a *render.Args) {
 	}
 	// Every position but the column one, which columnExtras checked: a
 	// PARTITION BY key names columns from the option position, and a clause
-	// is checked wherever it renders.
-	for _, pos := range []Position{PositionModifier, PositionElement, PositionOption} {
+	// is checked wherever it renders, a statement of its own after the table
+	// included.
+	for _, pos := range []Position{PositionModifier, PositionElement, PositionOption, PositionAfter} {
 		for _, cl := range byPos[pos] {
 			if !c.checkNamed(a, cl, seen) {
 				return

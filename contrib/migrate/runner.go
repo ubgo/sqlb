@@ -35,12 +35,17 @@ import (
 //     rolls back the change and its row together.
 //   - Alone, when a statement cannot run in a transaction (Postgres's CREATE
 //     INDEX CONCURRENTLY, SQLite's PRAGMA foreign_keys), and for every MySQL
-//     change, since MySQL commits each DDL statement implicitly: the session
+//     change but one that only writes rows (a Go step, a Write statement),
+//     since MySQL commits each DDL statement implicitly: the session
 //     form of the lock on the connection it runs on, the ledger read,
 //     lock_timeout for the session, the check and the statements, then the
 //     row in a transaction of its own, then lock_timeout reset and the lock
 //     released. A failure in the statements leaves no row, so the next start
-//     runs the change again.
+//     runs the change again, and so does a process that dies after the
+//     statements and before the row: the planner finds a definition's change
+//     done in the catalogue, and a Once statement runs again, which is why
+//     validation refuses one on MySQL that its author did not mark
+//     Idempotent.
 //
 // Nothing here waits inside a statement or an open transaction for the
 // migration lock: every Postgres wait is retryLock's series of single tries
@@ -112,7 +117,7 @@ func (r runner) hold(ctx context.Context, fn func() error) (err error) {
 // apply applies c when the ledger still stands at planned, and reports
 // replan, having changed nothing, when it does not. It runs inside hold.
 func (r runner) apply(ctx context.Context, c change, planned fingerprint) (outcome, error) {
-	if !c.script.Transactional() || render.DialectName(r.ledger.dialect) == render.DialectMySQL {
+	if !c.script.Transactional() || (render.DialectName(r.ledger.dialect) == render.DialectMySQL && !c.rows) {
 		return r.applyAlone(ctx, c, planned)
 	}
 	return r.applyInTx(ctx, c, planned)
@@ -168,6 +173,11 @@ func (r runner) inTx(ctx context.Context, tx txn, c change, planned fingerprint)
 	}
 	for _, st := range c.script {
 		if err := run(ctx, tx, st); err != nil {
+			return 0, err
+		}
+	}
+	if c.step != nil {
+		if err := c.step(ctx, tx); err != nil {
 			return 0, err
 		}
 	}
@@ -250,6 +260,9 @@ func (r runner) aloneConn(ctx context.Context) (*sql.Conn, func(), error) {
 	if !r.isPostgres() {
 		return r.conn, keep, nil
 	}
+	if r.needsDirect() {
+		return nil, nil, ErrPoolerNeedsDirect
+	}
 	if r.direct != nil {
 		conn, err := r.direct.Conn(ctx)
 		if err != nil {
@@ -257,10 +270,20 @@ func (r runner) aloneConn(ctx context.Context) (*sql.Conn, func(), error) {
 		}
 		return conn, func() { _ = conn.Close() }, nil
 	}
-	if _, ok := r.ledger.lock.(TxLocker); ok {
-		return nil, nil, ErrPoolerNeedsDirect
-	}
 	return r.conn, keep, nil
+}
+
+// needsDirect reports whether a Postgres change that runs alone is refused
+// for want of Config.Direct: there is none, and the ledger's lock is a
+// TxLocker, which no transaction covers outside one. The planner refuses such
+// a change before any of its owner's changes run, and aloneConn again as the
+// last guard, both from this one rule.
+func (r runner) needsDirect() bool {
+	if !r.isPostgres() || r.direct != nil {
+		return false
+	}
+	_, ok := r.ledger.lock.(TxLocker)
+	return ok
 }
 
 // fingerprint reads where the ledger stands.
@@ -291,11 +314,44 @@ func (r runner) setLockTimeout(ctx context.Context, q execQuerier, local bool) e
 	return nil
 }
 
-// record writes c's ledger row at seq: named change/<seq>, checksummed over
-// its script, with its generation, effect, detail and the program writing it.
+// record writes c's ledger row at seq, with its kind, generation, effect,
+// detail and the program writing it. A change row is named change/<seq> and
+// checksummed over its script; a state row is named state/<seq>, checksummed
+// over its encoding, and holds the encoding in its state column; a
+// hand-written migration's row is named and checksummed as Ledger.Apply
+// names and checksums it, with no detail, so a release that only knows Apply
+// reads it as the migration it ran. A statement's row is statement/<name>,
+// checksummed over the text it ran, or, for one a migration already did
+// (DoneBy), over the text it did not run, and a step's step/<name>/<version>, its
+// checksum the version. An extension's row is extension/<name>, its checksum
+// the version the database has once the change ran, read in the change's
+// transaction, under the owner "app" and with no generation.
 func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) error {
 	d := r.ledger.dialect
-	cols := []string{colOwner, colName, colChecksum, colAppliedAt, colSeq, colKind, colGeneration, colEffect, colDetail, colAppliedBy}
+	name, sum, detail := changeRowName(seq), Checksum(c.script), c.rowDetail()
+	switch c.kind {
+	case RowState:
+		name, sum = stateRowName(seq), checksumD1(c.state)
+	case RowMigration:
+		name, detail = c.name, ""
+	case RowStatement:
+		name = statementRowName(c.name)
+		if c.doneBy != "" {
+			sum = Checksum(c.text)
+		}
+	case RowStep:
+		name, sum = stepRowName(c.name, c.version), strconv.Itoa(c.version)
+	case RowExtension:
+		v, err := extensionVersion(ctx, q, c.name)
+		if err != nil {
+			return err
+		}
+		name, sum = extensionRowName(c.name), v
+	}
+	if c.replaces {
+		return r.rerecord(ctx, q, c, name, sum, detail, seq)
+	}
+	cols := []string{colOwner, colName, colChecksum, colAppliedAt, colSeq, colKind, colGeneration, colEffect, colDetail, colAppliedBy, colState}
 	quoted := make([]string, len(cols))
 	marks := make([]string, len(cols))
 	for i, col := range cols {
@@ -304,13 +360,52 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 	}
 	_, err := q.ExecContext(ctx,
 		"INSERT INTO "+r.ledger.table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
-		c.owner, changeRowName(seq), Checksum(c.script), r.ledger.now().UTC().Format(appliedAtLayout),
-		seq, string(RowChange), c.generation, nullable(string(c.effect)), c.rowDetail(), nullable(r.appliedBy))
+		c.owner, name, sum, r.ledger.now().UTC().Format(appliedAtLayout),
+		seq, string(c.kind), nullGeneration(c.kind, c.generation), nullable(string(c.effect)), nullable(detail), nullable(r.appliedBy), nullable(c.state))
 	if err != nil {
-		return fmt.Errorf("recording %s in the ledger: %w", changeRowName(seq), err)
+		return fmt.Errorf("recording %s in the ledger: %w", name, err)
 	}
 	return nil
 }
+
+// rerecord moves the row name of an OnChange statement that ran again, or of
+// an extension created again after someone dropped it, to seq, with the
+// checksum of what it ran now and when and by what and under which
+// generation it ran. The row is updated, never a second one inserted: the row
+// is named by the statement or the extension, and the primary key holds one
+// per name, so an insert would refuse every run after the second time and
+// stop the start. The plan saw the row under the lock's fingerprint, so an
+// update that finds no row is a ledger changed beneath the run, and fails.
+func (r runner) rerecord(ctx context.Context, q execQuerier, c change, name, sum, detail string, seq int64) error {
+	d := r.ledger.dialect
+	set := []string{colChecksum, colAppliedAt, colSeq, colGeneration, colDetail, colAppliedBy}
+	for i, col := range set {
+		set[i] = d.QuoteIdent(col) + " = " + d.Placeholder(i+1)
+	}
+	n := len(set)
+	res, err := q.ExecContext(ctx,
+		"UPDATE "+r.ledger.table.Qualified(d)+" SET "+strings.Join(set, ", ")+
+			" WHERE "+d.QuoteIdent(colOwner)+" = "+d.Placeholder(n+1)+" AND "+d.QuoteIdent(colName)+" = "+d.Placeholder(n+2),
+		sum, r.ledger.now().UTC().Format(appliedAtLayout), seq, nullGeneration(c.kind, c.generation), nullable(detail), nullable(r.appliedBy),
+		c.owner, name)
+	if err != nil {
+		return fmt.Errorf("recording %s in the ledger: %w", name, err)
+	}
+	got, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("recording %s in the ledger: %w", name, err)
+	}
+	if got != 1 {
+		return fmt.Errorf("%w: %s, %d rows", errRowNotUpdated, name, got)
+	}
+	return nil
+}
+
+// errRowNotUpdated is the row of an OnChange statement that ran again not
+// found exactly once when it is updated: the ledger changed beneath the run
+// after the plan read it, so the change rolls back rather than leave its run
+// unrecorded.
+var errRowNotUpdated = errors.New("migrate: recording a statement run again: its ledger row was not found once")
 
 // nullable is s, or NULL when s is empty.
 func nullable(s string) sql.NullString {

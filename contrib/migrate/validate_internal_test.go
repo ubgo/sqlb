@@ -1,0 +1,437 @@
+package migrate
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/dialect/mysql"
+	"github.com/ubgo/sqlb/dialect/postgres"
+	"github.com/ubgo/sqlb/dialect/sqlite"
+	"github.com/ubgo/sqlb/pg"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
+	sqliteddl "github.com/ubgo/sqlb/sqlite"
+)
+
+// Validation, judged without a database: a valid set passes, every rule
+// refuses its own case naming the owner and the object, and every rule in the
+// list has such a case, so a rule added without one fails here.
+
+// definedTable is a Table whose description, statements and dialect are
+// given, so a case can state exactly the definition it refuses.
+type definedTable struct {
+	t      schema.Table
+	d      render.Dialect
+	script ddl.Script
+}
+
+func (d definedTable) Build() (ddl.Script, error)      { return d.script, nil }
+func (d definedTable) Describe() (schema.Table, error) { return d.t, nil }
+func (d definedTable) Dialect() render.Dialect         { return d.d }
+
+// The tables of the valid set.
+var (
+	widgetsT = sqlb.Table{Name: "widgets"}
+	ordersT  = sqlb.Table{Name: "orders"}
+)
+
+// widgetsDef is acme/widgets' table: a key, a name and an index on it.
+func widgetsDef() definedTable {
+	return definedTable{d: postgres.Dialect{}, t: schema.Table{
+		Name:       "widgets",
+		Columns:    []schema.Column{{Name: "id", Type: schema.TypeBigInt}, {Name: "title", Type: schema.TypeText}},
+		PrimaryKey: []string{"id"},
+		Indexes:    []schema.Index{{Name: "widgets_by_title", Columns: []string{"title"}}},
+	}}
+}
+
+// ordersDef is acme/orders' table, referencing widgets, with a unique
+// constraint and a check.
+func ordersDef() definedTable {
+	return definedTable{d: postgres.Dialect{}, t: schema.Table{
+		Name:        "orders",
+		Columns:     []schema.Column{{Name: "id", Type: schema.TypeBigInt}, {Name: "widget_id", Type: schema.TypeBigInt}},
+		PrimaryKey:  []string{"id"},
+		Indexes:     []schema.Index{{Name: "orders_widget_key", Columns: []string{"widget_id"}, Unique: true}},
+		ForeignKeys: []schema.ForeignKey{{Name: "orders_widget_fk", Columns: []string{"widget_id"}, RefTable: "widgets", RefColumns: []string{"id"}}},
+		Checks:      []schema.Check{{Name: "orders_id_ok", Expr: `"id" > 0`}},
+	}}
+}
+
+// validSet is two owners every rule accepts, using every field validation
+// reads: engines, a migration, a hint of every kind, and a statement of every
+// kind and script, each covering the engines its owner runs on.
+func validSet() []Contribution {
+	return []Contribution{
+		{
+			Owner: "acme/widgets", Generation: 2, Tables: []Table{widgetsDef()},
+			Engines: []Engine{EnginePostgres, EngineSQLite},
+			Renames: []Rename{
+				RenameTable(widgetsT, "gadgets"),
+				RenameColumn(sqlb.Col[string](widgetsT, "title"), "name"),
+			},
+			Retired: []Retirement{RetireTable(sqlb.Table{Name: "widget_tags"}), RetireColumn(widgetsT, "legacy")},
+			Statements: []Statement{
+				Once("backfill_titles", backfillTitles()),
+				OnChange("widgets_view", Postgres(sqlText("CREATE OR REPLACE VIEW PG")), SQLite(sqlText("CREATE VIEW LITE"))),
+				Step("index_titles", 1, noStep),
+			},
+		},
+		{
+			Owner: "acme/orders", Generation: 1, Tables: []Table{ordersDef()},
+			Migrations: []Migration{{Name: "0001_seed"}, {Owner: "acme/orders", Name: "0002_backfill"}},
+			Renames:    []Rename{RenameConstraint(ddl.TableConstraint{Table: ordersT, Name: "orders_id_ok"}, "orders_id_check")},
+			Retired:    []Retirement{RetireIndex(ordersT, "orders_by_day"), RetireConstraint(ddl.TableConstraint{Table: ordersT, Name: "orders_old_ck"})},
+			Statements: []Statement{
+				Once("seed_orders", Raw(EnginePostgres, "INSERT PG"), Raw(EngineSQLite, "INSERT LITE"), Raw(EngineMySQL, "INSERT MY")).Idempotent(),
+				Once("backfill_orders", backfillTitles()),
+				OnChange("orders_view", Portable(sqlText("CREATE VIEW EVERY"))),
+			},
+		},
+	}
+}
+
+// pgRun is a Postgres run.
+var pgRun = Config{Dialect: postgres.Dialect{}}
+
+func TestValidateContributions_AcceptsAValidSet(t *testing.T) {
+	if _, err := validateContributions(pgRun, validSet()); err != nil {
+		t.Fatalf("a valid set was refused: %v", err)
+	}
+	if _, err := validateContributions(pgRun, nil); err != nil {
+		t.Fatalf("no contributions were refused: %v", err)
+	}
+	required := validSet()
+	required[1].Requires = []string{"pg_trgm", "citext"}
+	declared := Config{Dialect: postgres.Dialect{}, Extensions: []Extension{{Name: "citext"}, {Name: "pg_trgm", Schema: "extensions", AtLeast: "1.6"}}}
+	if _, err := validateContributions(declared, required); err != nil {
+		t.Fatalf("extensions the application declares were refused: %v", err)
+	}
+}
+
+// refusalCase is one definition validation must refuse: the rule that refuses
+// it, and the owner and object the refusal must name.
+type refusalCase struct {
+	name   string
+	rule   string
+	cfg    Config
+	change func(cs []Contribution) []Contribution
+	owner  string
+	object string
+}
+
+// set applies f to the valid set's contribution i.
+func set(i int, f func(c *Contribution)) func([]Contribution) []Contribution {
+	return func(cs []Contribution) []Contribution {
+		f(&cs[i])
+		return cs
+	}
+}
+
+// withTable replaces contribution i's first table by the one f makes from it.
+func withTable(i int, f func(d definedTable) Table) func([]Contribution) []Contribution {
+	return set(i, func(c *Contribution) { c.Tables[0] = f(c.Tables[0].(definedTable)) })
+}
+
+// longName is a name of n bytes.
+func longName(n int) string { return strings.Repeat("w", n) }
+
+// refusalCases is one case or more per rule.
+func refusalCases() []refusalCase {
+	concurrentIndex := pg.CreateIndex(pg.Index{Name: "widgets_by_title"}, widgetsT).OnColumns(sqlb.Col[string](widgetsT, "title")).IfNotExists().Concurrently()
+	realWidgets := pg.CreateTable(widgetsT).Column(ddl.Column(sqlb.Col[int64](widgetsT, "id")), ddl.Column(sqlb.Col[string](widgetsT, "title")))
+	return []refusalCase{
+		{name: "no owner", rule: "owner name", change: set(0, func(c *Contribution) { c.Owner = "" }), owner: "contribution 1 (no owner)"},
+		{name: "owner app", rule: "owner name", change: set(1, func(c *Contribution) { c.Owner = "app"; c.Migrations = nil }), owner: "refused app:"},
+		{name: "owner twice", rule: "owner unique", change: set(1, func(c *Contribution) { c.Owner = "acme/widgets"; c.Migrations = nil }), owner: "acme/widgets"},
+		{name: "generation zero", rule: "generation", change: set(0, func(c *Contribution) { c.Generation = 0 }), owner: "acme/widgets"},
+		{name: "unknown engine", rule: "engines", change: set(0, func(c *Contribution) { c.Engines = append(c.Engines, "postgresql") }), owner: "acme/widgets", object: `"postgresql"`},
+		{name: "engine left out", rule: "engines", change: set(0, func(c *Contribution) { c.Engines = []Engine{EngineSQLite} }), owner: "acme/widgets", object: "sqlite only"},
+		{name: "table of another engine", rule: "table dialect", change: withTable(0, func(d definedTable) Table { d.d = sqlite.Dialect{}; return d }), owner: "acme/widgets", object: `table "widgets": written for sqlite`},
+		{name: "a sqlite builder in a postgres run", rule: "table dialect", change: set(1, func(c *Contribution) {
+			c.Tables = []Table{sqliteddl.CreateTable(ordersT).Column(ddl.Column(sqlb.Col[int64](ordersT, "id")))}
+			c.Renames, c.Retired = nil, nil
+		}), owner: "acme/orders", object: `table "orders": written for sqlite`},
+		{name: "table with no dialect", rule: "table dialect", change: set(0, func(c *Contribution) { c.Tables = []Table{described{t: widgetsDef().t}} }), owner: "acme/widgets", object: `table "widgets": the table cannot say`},
+		{name: "upper-case column", rule: "lower case", change: withTable(0, func(d definedTable) Table {
+			d.t.Columns = append(d.t.Columns, schema.Column{Name: "Note", Type: schema.TypeText})
+			return d
+		}), owner: "acme/widgets", object: `table "widgets" column "Note"`},
+		{name: "upper-case index", rule: "lower case", change: withTable(1, func(d definedTable) Table { d.t.Indexes[0].Name = "Orders_Widget_Key"; return d }), owner: "acme/orders", object: `table "orders" index "Orders_Widget_Key"`},
+		{name: "name too long", rule: "name length", change: withTable(0, func(d definedTable) Table {
+			d.t.Checks = []schema.Check{{Name: longName(64), Expr: "true"}}
+			return d
+		}), owner: "acme/widgets", object: `check "` + longName(64) + `"`},
+		{name: "temporary name too long", rule: "name length", change: withTable(0, func(d definedTable) Table {
+			d.t.Indexes = []schema.Index{{Name: longName(55), Columns: []string{"title"}}}
+			return d
+		}), owner: "acme/widgets", object: `its temporary name "` + longName(55) + `_sqlb_new"`},
+		{name: "unnamed index", rule: "named", change: withTable(0, func(d definedTable) Table {
+			d.t.Indexes = append(d.t.Indexes, schema.Index{Columns: []string{"id", "title"}})
+			return d
+		}), owner: "acme/widgets", object: `table "widgets": an index on [id title] has no name`},
+		{name: "unnamed foreign key", rule: "named", change: withTable(1, func(d definedTable) Table { d.t.ForeignKeys[0].Name = ""; return d }), owner: "acme/orders", object: `table "orders": a foreign key on [widget_id] to widgets has no name`},
+		{name: "index named like another owner's", rule: "names unique", change: withTable(1, func(d definedTable) Table {
+			d.t.Indexes = append(d.t.Indexes, schema.Index{Name: "widgets_by_title", Columns: []string{"id"}})
+			return d
+		}), owner: "acme/orders", object: `index "widgets_by_title": the name "widgets_by_title" is also table "widgets" index "widgets_by_title" of acme/widgets`},
+		{name: "index named like a table", rule: "names unique", change: withTable(1, func(d definedTable) Table {
+			d.t.Indexes = append(d.t.Indexes, schema.Index{Name: "widgets", Columns: []string{"id"}})
+			return d
+		}), owner: "acme/orders", object: `is also table "widgets" of acme/widgets`},
+		{name: "reference to a retired table", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireTable(sqlb.Table{Name: "widgets"})) }), owner: "acme/widgets", object: `table "widgets": retired, but acme/widgets still declares it`},
+		{name: "a foreign key to a retired table", rule: "retired", change: func(cs []Contribution) []Contribution {
+			cs[0].Retired = append(cs[0].Retired, RetireTable(sqlb.Table{Name: "catalogue"}))
+			d := cs[1].Tables[0].(definedTable)
+			d.t.ForeignKeys = append(d.t.ForeignKeys, schema.ForeignKey{Name: "orders_catalogue_fk", Columns: []string{"id"}, RefTable: "catalogue", RefColumns: []string{"id"}})
+			cs[1].Tables[0] = d
+			return cs
+		}, owner: "acme/orders", object: `table "orders": a foreign key on [id] references table "catalogue", which acme/widgets retired`},
+		{name: "a column retired concurrently", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "legacy").Concurrently()) }), owner: "acme/widgets", object: `table "widgets" column "legacy": retires column "legacy" concurrently, which only an index's drop can be`},
+		{name: "retired column still declared", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "title")) }), owner: "acme/widgets", object: `table "widgets" column "title": retires column "title", which table "widgets" still declares`},
+		{name: "retired constraint on an undeclared table", rule: "retired", change: set(1, func(c *Contribution) {
+			c.Retired = append(c.Retired, RetireConstraint(ddl.TableConstraint{Table: widgetsT, Name: "widgets_ck"}))
+		}), owner: "acme/orders", object: `retires constraint "widgets_ck" of table "widgets", which the owner does not declare`},
+		{name: "zero retirement", rule: "retired", change: set(1, func(c *Contribution) { c.Retired = append(c.Retired, Retirement{}) }), owner: "acme/orders", object: "a Retirement not made by"},
+		{name: "rename target not declared", rule: "renamed", change: set(0, func(c *Contribution) {
+			c.Renames = append(c.Renames, RenameColumn(sqlb.Col[string](widgetsT, "label"), "caption"))
+		}), owner: "acme/widgets", object: `table "widgets" column "label": renames column "label", which table "widgets" does not declare`},
+		{name: "rename from a name still declared", rule: "renamed", change: set(1, func(c *Contribution) {
+			c.Renames = append(c.Renames, RenameColumn(sqlb.Col[int64](ordersT, "widget_id"), "id"))
+		}), owner: "acme/orders", object: `table "orders" column "widget_id": renames column "widget_id" from "id", which table "orders" still declares`},
+		{name: "index renamed from a name still declared", rule: "renamed", change: set(0, func(c *Contribution) {
+			d := c.Tables[0].(definedTable)
+			d.t.Indexes = append(d.t.Indexes, schema.Index{Name: "widgets_by_id", Columns: []string{"id"}})
+			c.Tables[0] = d
+			c.Renames = append(c.Renames, RenameIndex(pg.CreateIndex(pg.Index{Name: "widgets_by_title"}, widgetsT).OnColumns(sqlb.Col[string](widgetsT, "title")), "widgets_by_id"))
+		}), owner: "acme/widgets", object: `table "widgets" index "widgets_by_title": renames index "widgets_by_title" from "widgets_by_id"`},
+		{name: "table renamed from another owner's table", rule: "renamed", change: set(1, func(c *Contribution) { c.Renames = append(c.Renames, RenameTable(ordersT, "widgets")) }), owner: "acme/orders", object: `table "orders": renamed from "widgets", which acme/widgets still declares`},
+		{name: "rename to its own name", rule: "renamed", change: set(0, func(c *Contribution) { c.Renames = append(c.Renames, RenameTable(widgetsT, "widgets")) }), owner: "acme/widgets", object: `renames table "widgets" to its own name`},
+		{name: "zero rename", rule: "renamed", change: set(0, func(c *Contribution) { c.Renames = append(c.Renames, RenameIndex(nil, "x")) }), owner: "acme/widgets", object: "a Rename not made by"},
+		{name: "migration of another owner", rule: "migration owner", change: set(1, func(c *Contribution) {
+			c.Migrations = append(c.Migrations, Migration{Owner: "acme/widgets", Name: "0003_fix"})
+		}), owner: "acme/orders", object: `migration "0003_fix": its Owner is "acme/widgets"`},
+		{name: "concurrent if not exists, from the pg builder", rule: "concurrent if not exists", change: set(0, func(c *Contribution) { c.Tables = []Table{realWidgets.Index(concurrentIndex)} }), owner: "acme/widgets", object: `table "widgets": builds an index CONCURRENTLY with IF NOT EXISTS`},
+		{name: "concurrent if not exists, any spelling", rule: "concurrent if not exists", change: withTable(1, func(d definedTable) Table {
+			d.script = ddl.Script{{SQL: "create  unique index\tconcurrently if not exists orders_x on orders (id)"}}
+			return d
+		}), owner: "acme/orders", object: `table "orders": builds an index CONCURRENTLY`},
+		{name: "a zero statement", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Statement{}) }), owner: "acme/widgets", object: "a Statement not made by"},
+		{name: "a statement with no name", rule: "statements", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("", Portable(sqlText("X"))).Idempotent())
+		}), owner: "acme/orders", object: `statement "": a statement needs a name`},
+		{name: "a name with a slash", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, Step("labels/v2", 1, noStep)) }), owner: "acme/orders", object: `step "labels/v2": its name holds "/"`},
+		{name: "a name twice", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Step("widgets_view", 1, noStep)) }), owner: "acme/widgets", object: `step "widgets_view": another statement or step`},
+		{name: "a statement with no script", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, OnChange("empty")) }), owner: "acme/orders", object: `statement "empty": it has no script`},
+		{name: "a script from a nil builder", rule: "statements", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("half", Portable(sqlText("X")), Postgres(nil)).Idempotent())
+		}), owner: "acme/orders", object: `statement "half": script 2 was not made by`},
+		{name: "empty raw text", rule: "statements", change: set(1, func(c *Contribution) { c.Statements = append(c.Statements, Once("blank", Raw(EnginePostgres, ""))) }), owner: "acme/orders", object: `statement "blank": script 1 was not made by`},
+		{name: "a step at version 0", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Step("zero", 0, noStep)) }), owner: "acme/widgets", object: `step "zero": its version is 0`},
+		{name: "a step with no function", rule: "statements", change: set(0, func(c *Contribution) { c.Statements = append(c.Statements, Step("none", 1, nil)) }), owner: "acme/widgets", object: `step "none": a Step with no function`},
+		{name: "a statement missing an engine the owner runs on", rule: "statement engines", change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, OnChange("pg_only", Postgres(sqlText("CREATE FUNCTION"))))
+		}), owner: "acme/widgets", object: `statement "pg_only": it has no script for sqlite`},
+		{name: "every engine when Engines is empty", rule: "statement engines", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("two_of_three", Raw(EnginePostgres, "A"), Raw(EngineSQLite, "B")))
+		}), owner: "acme/orders", object: `statement "two_of_three": it has no script for mysql`},
+		{name: "a raw script for an unknown engine", rule: "statement engines", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("misspelt", Portable(sqlText("X")), Raw("postgresql", "Y")).Idempotent())
+		}), owner: "acme/orders", object: `statement "misspelt": script 2 is for engine "postgresql"`},
+		{name: "done by on an OnChange", rule: "done by", cfg: legacyRun, change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, OnChange("orders_fn", Portable(sqlText("CREATE FUNCTION"))).DoneBy("0002_backfill"))
+		}), owner: "acme/orders", object: `statement "orders_fn": DoneBy is for a Once statement`},
+		{name: "done by on a step", rule: "done by", cfg: legacyRun, change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Step("fill_tags", 1, noStep).DoneBy("0012_fill_tags"))
+		}), owner: "acme/widgets", object: `step "fill_tags": DoneBy is for a Once statement`},
+		{name: "done by a migration with no name", rule: "done by", cfg: legacyRun, change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("fill_tags", Portable(sqlText("UPDATE"))).DoneBy(""))
+		}), owner: "acme/widgets", object: `statement "fill_tags": DoneBy names a migration with no name`},
+		{name: "done by one migration twice", rule: "done by", cfg: legacyRun, change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("fill_tags", Portable(sqlText("UPDATE"))).DoneBy("0012_fill_tags").DoneBy("0012_fill_tags"))
+		}), owner: "acme/widgets", object: `statement "fill_tags": DoneBy names migration "0012_fill_tags" twice`},
+		{name: "a once statement MySQL runs alone, not marked idempotent", rule: "idempotent", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("orders_by_day", Portable(sqlText("CREATE INDEX"))))
+		}), owner: "acme/orders", object: `statement "orders_by_day": on MySQL, which commits DDL implicitly, its script 1 runs outside the change's transaction`},
+		{name: "idempotent on an OnChange", rule: "idempotent", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, OnChange("orders_fn", Portable(sqlText("CREATE FUNCTION"))).Idempotent())
+		}), owner: "acme/orders", object: `statement "orders_fn": Idempotent is for a Once statement`},
+		{name: "idempotent on a step", rule: "idempotent", change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Step("fill_tags", 1, noStep).Idempotent())
+		}), owner: "acme/widgets", object: `step "fill_tags": Idempotent is for a Once statement`},
+		{name: "a required extension nobody declares", rule: "requires", change: set(1, func(c *Contribution) { c.Requires = []string{"vector"} }),
+			owner: "acme/orders", object: `extension "vector": required, and the application does not declare it in Config.Extensions`},
+		{name: "a required extension beside a declared one", rule: "requires", cfg: Config{Dialect: postgres.Dialect{}, Extensions: []Extension{{Name: "pg_trgm"}}},
+			change: set(0, func(c *Contribution) { c.Requires = []string{"pg_trgm", "citext"} }), owner: "acme/widgets", object: `extension "citext": required`},
+		{name: "done by a migration the owner never had", rule: "done by", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("fill_orders", Portable(sqlText("UPDATE"))).DoneBy("0002_backfill", "0003_fill_orders").Idempotent())
+		}), owner: "acme/orders", object: `statement "fill_orders": DoneBy names migration "0003_fill_orders", which the owner never had`},
+	}
+}
+
+// legacyRun is a Postgres run whose Config.Legacy names acme/widgets' and
+// acme/orders' old ledgers, so a DoneBy may name a migration only the
+// database knows.
+var legacyRun = Config{Dialect: postgres.Dialect{}, Legacy: []LegacyLedger{{Owner: "acme/widgets"}, {Owner: "acme/orders"}}}
+
+func TestValidateContributions_EveryRuleRefusesItsCase(t *testing.T) {
+	for _, c := range refusalCases() {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := c.cfg
+			if cfg.Dialect == nil {
+				cfg = pgRun
+			}
+			_, err := validateContributions(cfg, c.change(validSet()))
+			got := refusals(err)
+			if len(got) == 0 {
+				t.Fatalf("not refused: %v", err)
+			}
+			if !errors.Is(err, errInvalidContribution) {
+				t.Errorf("the error does not wrap errInvalidContribution: %v", err)
+			}
+			named := false
+			for _, r := range got {
+				if r.rule != c.rule {
+					t.Errorf("refused by rule %q, want only %q: %v", r.rule, c.rule, r)
+				}
+				named = named || (strings.Contains(r.Error(), c.owner) && strings.Contains(r.Error(), c.object))
+			}
+			if !named {
+				t.Errorf("no refusal names owner %q and %q:\n%v", c.owner, c.object, err)
+			}
+		})
+	}
+}
+
+// TestValidateContributions_EveryRuleIsReached is the detector: every rule in
+// the list has a refusal case, and the test above holds each case to being
+// refused by its rule alone, so a rule added without a case, or one no case
+// can reach, fails here.
+func TestValidateContributions_EveryRuleIsReached(t *testing.T) {
+	if len(rules) == 0 {
+		t.Fatal("no rules: the detector would pass vacuously")
+	}
+	covered := map[string]bool{}
+	for _, c := range refusalCases() {
+		covered[c.rule] = true
+	}
+	for _, r := range rules {
+		if !covered[r.name] {
+			t.Errorf("rule %q has no refusal case", r.name)
+		}
+		delete(covered, r.name)
+	}
+	for name := range covered {
+		t.Errorf("a refusal case names rule %q, which is not in the list", name)
+	}
+}
+
+// refusals is every refusal in err, which validation joins.
+func refusals(err error) []refusal {
+	var out []refusal
+	var walk func(error)
+	walk = func(e error) {
+		if r, ok := e.(refusal); ok {
+			out = append(out, r)
+			return
+		}
+		if j, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, x := range j.Unwrap() {
+				walk(x)
+			}
+		}
+	}
+	walk(err)
+	return out
+}
+
+// TestValidateContributions_ReportsEveryRefusalAtOnce pins that a set with
+// problems under several rules and owners is refused with all of them, so a
+// developer fixes every one in one pass.
+func TestValidateContributions_ReportsEveryRefusalAtOnce(t *testing.T) {
+	cs := validSet()
+	cs[0].Generation = 0
+	cs[1].Engines = []Engine{EngineMySQL}
+	_, err := validateContributions(pgRun, cs)
+	got := refusals(err)
+	var rs []string
+	for _, r := range got {
+		rs = append(rs, r.owner+"/"+r.rule)
+	}
+	if want := []string{"acme/widgets/generation", "acme/orders/engines"}; !slices.Equal(rs, want) {
+		t.Fatalf("refusals %v, want %v", rs, want)
+	}
+}
+
+// TestValidateContributions_StopsWhereNothingCanBeRead pins the refusals that
+// come before the rules: a run on an engine with no ledger, and a table that
+// is nil or does not describe itself, which every rule would need to read.
+func TestValidateContributions_StopsWhereNothingCanBeRead(t *testing.T) {
+	if _, err := validateContributions(Config{}, validSet()); !errors.Is(err, errInvalidContribution) || !strings.Contains(err.Error(), "Config.Dialect is unknown") {
+		t.Errorf("no dialect: %v", err)
+	}
+	cs := validSet()
+	cs[0].Tables = append(cs[0].Tables, nil, described{err: errors.New("boom")})
+	_, err := validateContributions(pgRun, cs)
+	got := refusals(err)
+	if len(got) != 2 || got[0].object != "table 1" || got[0].reason != "a nil table" || got[1].object != "table 2" || got[1].reason != "boom" {
+		t.Fatalf("refusals = %v, want the nil table and the failing Describe, nothing else", got)
+	}
+	// A statement that does not render for the run's engine stops it too:
+	// what would run is unknown. One for another engine is not rendered.
+	cs = validSet()
+	cs[1].Statements = append(cs[1].Statements, Once("broken", Postgres(failingBuilder{}), Portable(sqlText("X"))), Once("elsewhere", SQLite(failingBuilder{}), Portable(sqlText("X"))))
+	_, err = validateContributions(pgRun, cs)
+	if got := refusals(err); len(got) != 1 || got[0].rule != "renders" || got[0].owner != "acme/orders" || got[0].object != `statement "broken"` || !strings.Contains(got[0].reason, "script 1: boom") {
+		t.Fatalf("refusals = %v, want the statement that does not render, nothing else", got)
+	}
+}
+
+// TestValidateContributions_IdentifierLimitIsPerEngine pins decision A17's
+// table: Postgres counts 63 bytes, MySQL 64 characters, SQLite none, so one
+// name of 64 two-byte characters fits MySQL and no Postgres.
+func TestValidateContributions_IdentifierLimitIsPerEngine(t *testing.T) {
+	name := strings.Repeat("é", 50) // 50 characters, 100 bytes
+	for _, c := range []struct {
+		d       render.Dialect
+		refused bool
+	}{{postgres.Dialect{}, true}, {mysql.Dialect{}, false}, {sqlite.Dialect{}, false}} {
+		def := definedTable{d: c.d, t: schema.Table{Name: "widgets", Columns: []schema.Column{{Name: name, Type: schema.TypeText}}}}
+		_, err := validateContributions(Config{Dialect: c.d}, []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{def}}})
+		if (err != nil) != c.refused {
+			t.Errorf("%s: err = %v, want refused %v", render.DialectName(c.d), err, c.refused)
+		}
+	}
+	def := definedTable{d: mysql.Dialect{}, t: schema.Table{Name: longName(65)}}
+	if _, err := validateContributions(Config{Dialect: mysql.Dialect{}}, []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{def}}}); err == nil || !strings.Contains(err.Error(), "65 characters; mysql keeps 64") {
+		t.Errorf("mysql, 65 characters: %v", err)
+	}
+}
+
+// TestRenameIndex_ANilIndexIsTheZeroRename pins that a nil index, typed or
+// not, makes the zero Rename validation refuses, rather than a panic in the
+// constructor.
+func TestRenameIndex_ANilIndexIsTheZeroRename(t *testing.T) {
+	var typed *pg.CreateIndexReady
+	if RenameIndex(nil, "a") != (Rename{}) || RenameIndex(typed, "a") != (Rename{}) {
+		t.Fatal("a nil index made a Rename that names something")
+	}
+}
+
+// TestInstall_IgnoresTheRunFields pins that Install reads Owner and Tables
+// only: a contribution with hints, engines and migrations that validation
+// would refuse still installs.
+func TestInstall_IgnoresTheRunFields(t *testing.T) {
+	c := Contribution{
+		Owner: "acme/widgets", Tables: []Table{pg.CreateTable(widgetsT).Column(ddl.Column(sqlb.Col[int64](widgetsT, "id")))},
+		Engines: []Engine{"postgresql"}, Renames: []Rename{{}}, Retired: []Retirement{{}}, Migrations: []Migration{{Owner: "acme/orders"}},
+	}
+	s, err := Install(c)
+	if err != nil || len(s) != 1 {
+		t.Fatalf("Install = %v, %v", s, err)
+	}
+}

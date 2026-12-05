@@ -1,0 +1,172 @@
+package catalog
+
+import (
+	"strings"
+
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
+)
+
+// The comparers below judge the parts of a declared table that are names and
+// spellings rather than SQL expressions: a column's portable type, an index's
+// key orders, a foreign key's referenced table and its referential actions.
+// They were contrib/vet's own until contrib/migrate needed the same answers to
+// tell a live object it may adopt from one whose shape differs; a contrib
+// module never depends on a sibling, and two copies of one rule drift, so they
+// live here beside the default, predicate and collation comparers and both
+// tools call them.
+
+// TypeVerdict is how a declared column's type compares with the type a
+// catalogue reports for it.
+type TypeVerdict int
+
+// The verdicts CompareType returns.
+const (
+	// TypeNotCompared: there is nothing to compare, a declaration with no
+	// type or an engine schema.EngineType has no table for, or a MySQL raw
+	// spelling that is not the one column_type prints, whose spellings this
+	// package has no table for. A caller never treats it as a difference,
+	// and one adopting a column says it was not compared.
+	TypeNotCompared TypeVerdict = iota
+	// TypeSame: the catalogue holds exactly the type the declaration's DDL
+	// writes.
+	TypeSame
+	// TypeDiffers: the catalogue holds another type.
+	TypeDiffers
+)
+
+// CompareType compares a described column's type, its portable type or its
+// Raw spelling, with the column a catalogue reports, on the engine named by
+// engine (a render.DialectName value). It is strict: the question is whether
+// the column is the type the DDL created, so a timestamp without time zone is
+// not a timestamptz, a real is not a double precision, a json is not a jsonb,
+// a varchar(20) is not a varchar(40) and an unconstrained numeric is not a
+// numeric(10, 2), because each reads back or holds values differently.
+//
+// Postgres compares the declared spelling with format_type's, both parsed
+// against one closed table of built-in types and their aliases, so int4 is
+// integer, varchar(20) is character varying(20) and numeric(10) is
+// numeric(10,0); a spelling the table does not hold, an enum or an
+// extension's type, is the same type only when it is spelled as format_type
+// prints it, compared without case or spaces. A raw spelling is compared
+// like a portable one: an integer declared over a live bigint differs.
+// SQLite keeps the declaration's own text, so a raw spelling is compared
+// with it, and a portable type with schema.EngineType's spelling. MySQL
+// compares a portable type with column_type, where BOOLEAN is tinyint(1), and
+// a raw spelling is the same when it is column_type's text and not compared
+// otherwise.
+func CompareType(engine string, declared schema.Column, live Column) TypeVerdict {
+	if _, ok := schema.EngineType(engine, schema.TypeText); !ok {
+		return TypeNotCompared
+	}
+	spelling, ok := declaredSpelling(engine, declared)
+	if !ok {
+		return TypeNotCompared
+	}
+	same := false
+	switch engine {
+	case render.DialectPostgres:
+		same = parsePgType(spelling).sameAs(parsePgType(liveSpelling(live)))
+	case render.DialectMySQL:
+		if strings.EqualFold(spelling, mysqlBoolean) {
+			spelling = mysqlBooleanColumnType
+		}
+		same = normaliseType(live.ColumnType) == normaliseType(spelling)
+		if !same && declared.Raw != "" {
+			return TypeNotCompared
+		}
+	default:
+		same = normaliseType(live.Type) == normaliseType(spelling)
+	}
+	if same {
+		return TypeSame
+	}
+	return TypeDiffers
+}
+
+// MySQL writes BOOLEAN as tinyint(1) and reports it that way in column_type.
+const (
+	mysqlBoolean           = "BOOLEAN"
+	mysqlBooleanColumnType = "tinyint(1)"
+)
+
+// normaliseType lower-cases a type spelling and drops its spaces.
+func normaliseType(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), " ", "")
+}
+
+// OrderDifference compares the key orders of a declared index with those of
+// the index a catalogue reports over the same columns, when the declaration
+// states them; one that states none is not judged and has no difference. An
+// unstated direction is ascending, which is what every engine does with it. A
+// NULLS placement is judged only where the catalogue reports one (Postgres),
+// an unstated one being Postgres's default for the direction: last ascending,
+// first descending. It returns, for each key whose order differs, the key as
+// declared and as the database has it ("name DESC NULLS LAST"), in key order,
+// and two nil slices when nothing differs.
+func OrderDifference(declared, live schema.Index) (declaredKeys, liveKeys []string) {
+	if declared.Orders == nil {
+		return nil, nil
+	}
+	for i, col := range declared.Columns {
+		w := schema.KeyOrder{}
+		if i < len(declared.Orders) {
+			w = declared.Orders[i]
+		}
+		g := schema.KeyOrder{}
+		if i < len(live.Orders) {
+			g = live.Orders[i]
+		}
+		wDir, gDir := direction(w.Direction), direction(g.Direction)
+		same := wDir == gDir
+		wNulls, gNulls := "", ""
+		if g.Nulls != "" {
+			wNulls, gNulls = " "+string(nulls(w.Nulls, wDir)), " "+string(g.Nulls)
+			same = same && wNulls == gNulls
+		}
+		if !same {
+			declaredKeys = append(declaredKeys, col+" "+string(wDir)+wNulls)
+			liveKeys = append(liveKeys, col+" "+string(gDir)+gNulls)
+		}
+	}
+	return declaredKeys, liveKeys
+}
+
+// direction is an index key's direction with the unstated one as ascending.
+func direction(d schema.Direction) schema.Direction {
+	if d == "" {
+		return schema.Ascending
+	}
+	return d
+}
+
+// nulls is a key's NULLS placement with the unstated one as Postgres's
+// default for the direction.
+func nulls(n schema.NullsOrder, d schema.Direction) schema.NullsOrder {
+	switch {
+	case n != "":
+		return n
+	case d == schema.Descending:
+		return schema.NullsFirst
+	}
+	return schema.NullsLast
+}
+
+// SameReference reports whether a declared foreign key's RefTable and the
+// one a catalogue reports, always "schema.table", name the same table: they
+// are equal, or the declared name has no schema and is the catalogue's table
+// in the connection's default schema, Snapshot.DefaultSchema.
+func SameReference(declared, live, defaultSchema string) bool {
+	return declared == live || (!strings.Contains(declared, ".") && defaultSchema+"."+declared == live)
+}
+
+// NormalAction is a referential action as the catalogues spell it, so a
+// declared action compares with a live one by equality: an unstated action is
+// NO ACTION, which every engine reports for it, and the spelling is upper
+// case.
+func NormalAction(a schema.Action) schema.Action {
+	if a == "" {
+		return schema.NoAction
+	}
+	return schema.Action(strings.ToUpper(string(a)))
+}

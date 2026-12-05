@@ -32,12 +32,12 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGES = {
     "render": "render", "expr": "expr", "stmt": "stmt", "exec": "exec",
     "bind": "bind", "scan": "scan", "schema": "schema", "sqlb": ".",
-    "ddl": "ddl",
+    "ddl": "ddl", "catalog": "catalog",
     "postgres": "dialect/postgres", "sqlite-dialect": "dialect/sqlite", "mysql-dialect": "dialect/mysql",
     "clickhouse": "dialect/clickhouse", "pg": "pg", "ch": "ch",
     "sqlite": "sqlite", "mysql": "mysql",
     "structbind": "contrib/structbind", "debug": "contrib/debug",
-    "migrate": "contrib/migrate", "driver-sqlite": "contrib/driver-sqlite",
+    "migrate": "contrib/migrate", "migratetest": "contrib/migrate/migratetest", "cli": "contrib/migrate/cli", "driver-sqlite": "contrib/driver-sqlite",
     "driver-pgx": "contrib/driver-pgx", "driver-mysql": "contrib/driver-mysql", "vet": "contrib/vet",
 }
 
@@ -46,10 +46,10 @@ PACKAGES = {
 # is raised to what it then has, so the work cannot quietly come undone.
 FLOORS = {
     "render": 1.00, "expr": 1.00, "stmt": 1.00, "exec": 1.00,
-    "bind": 1.00, "scan": 1.00, "schema": 1.00, "sqlb": 1.00, "ddl": 1.00,
+    "bind": 1.00, "scan": 1.00, "schema": 1.00, "sqlb": 1.00, "ddl": 1.00, "catalog": 1.00,
     "postgres": 1.00, "sqlite-dialect": 1.00, "mysql-dialect": 1.00, "clickhouse": 1.00,
     "pg": 1.00, "ch": 1.00, "sqlite": 1.00, "mysql": 1.00,
-    "structbind": 1.00, "debug": 1.00, "migrate": 1.00, "driver-pgx": 1.00, "driver-mysql": 1.00, "vet": 1.00,
+    "structbind": 1.00, "debug": 1.00, "migrate": 1.00, "migratetest": 1.00, "cli": 1.00, "driver-pgx": 1.00, "driver-mysql": 1.00, "vet": 1.00,
     "driver-sqlite": 1.00,
 }
 

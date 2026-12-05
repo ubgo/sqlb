@@ -346,6 +346,18 @@ func (x *CreateIndexReady) NullsNotDistinct() *CreateIndexReady {
 	return &CreateIndexReady{core: c}
 }
 
+// Named is the same index under the name ix gives: the same table, keys,
+// options and predicate, only the name changed, so a tool that changes an
+// index without leaving the table without one builds the new definition
+// beside the old under a temporary name, drops the old and renames the new
+// into place, all from the one declaration. CREATE INDEX writes the name
+// alone, the index going to its table's schema, so ix.Schema is not read.
+func (x *CreateIndexReady) Named(ix Index) *CreateIndexReady {
+	c := x.core.derive()
+	c.ix = ix
+	return &CreateIndexReady{core: c}
+}
+
 // Build renders the statement.
 func (x *CreateIndexReady) Build() (ddl.Script, error) {
 	c := x.core
@@ -730,11 +742,107 @@ func (x *CommentStatement) Build() (ddl.Script, error) {
 	if _, ok := x.target.(columnTarget); ok && bare == "" {
 		return nil, ddl.ErrNotAColumn
 	}
-	return buildOne(bare, true, func(a *sqlb.Args) string {
-		v := kwNull
-		if x.text != nil {
-			v = a.Literal(*x.text)
-		}
-		return kwComment + " " + kind + " " + name + " " + kwIs + " " + v
-	})
+	return buildOne(bare, true, func(a *sqlb.Args) string { return commentSQL(a, kind, name, x.text) })
 }
+
+// commentSQL is COMMENT ON kind name IS text, the one spelling the statement
+// and the comment clauses of CREATE TABLE share. A nil text is NULL, which
+// removes the comment; any other is written as a literal by the dialect, so
+// quotes and backslashes are stored exactly.
+func commentSQL(a *sqlb.Args, kind, name string, text *string) string {
+	v := kwNull
+	if text != nil {
+		v = a.Literal(*text)
+	}
+	return kwComment + " " + kind + " " + name + " " + kwIs + " " + v
+}
+
+// TableComment declares the table's comment where the table is declared, on
+// its CREATE TABLE. Postgres has no inline form, so the statement writes
+// COMMENT ON TABLE right after itself, in the same Script (ddl.PositionAfter),
+// and describes the table's Comment as text: the comment is created with the
+// table, and contrib/migrate, which compares the description with the live
+// database, sets it again when the declaration changes. It is the statement
+// CommentOnTable(t).Is(text) builds, written by the same code.
+//
+// It takes the table because the statement it writes names it, as
+// CommentOnTable does; mysql.TableComment, an inline option, does not need
+// to. t must be the CREATE TABLE's own table, which Build checks, failing
+// with ddl.ErrForeignColumn for another and ErrEmptyName for one with no
+// name.
+func TableComment(t sqlb.Table, text string) TableClause {
+	return commentClause{target: tableTarget{t}, table: t, text: text}
+}
+
+// ColumnComment declares a column's comment on its table's CREATE TABLE,
+// which writes COMMENT ON COLUMN right after itself, in the same Script
+// (ddl.PositionAfter), and describes the column's Comment as text. It is the
+// statement CommentOnColumn(col).Is(text) builds, written by the same code.
+// The column must be one the statement defines: Build fails with
+// ddl.ErrUnknownColumn otherwise, and with ddl.ErrForeignColumn for a column
+// of another table.
+func ColumnComment[T any](col sqlb.Expr[T], text string) TableClause {
+	return commentClause{target: columnTarget{col}, table: col.Table(), column: col, text: text}
+}
+
+// commentClause is TableComment's and ColumnComment's clause: a statement of
+// its own after the CREATE TABLE, naming the table it is about so the
+// statement can check it is its own, and the column, for a column comment,
+// so it can check the column is defined.
+type commentClause struct {
+	// target is the table or the column, as CommentOnTable and
+	// CommentOnColumn hold it.
+	target Commentable
+	// table is the table the comment is on, the column's for a column.
+	table sqlb.Table
+	// column is the column, nil for a table comment.
+	column ddl.ColumnRef
+	// text is the comment.
+	text string
+}
+
+// Position is after the CREATE TABLE: Postgres has no inline comment.
+func (commentClause) Position() ddl.Position { return ddl.PositionAfter }
+
+// WriteSQL writes the whole COMMENT ON statement.
+func (c commentClause) WriteSQL(b *strings.Builder, a *sqlb.Args) {
+	kind, name, bare, err := c.target.commentTarget(a.Dialect())
+	switch {
+	case err != nil:
+		a.Fail(err)
+		return
+	case bare == "":
+		a.Fail(ErrEmptyName)
+		return
+	}
+	b.WriteString(commentSQL(a, kind, name, &c.text))
+}
+
+// ClauseTable is the table the comment is on, which CREATE TABLE checks is
+// its own.
+func (c commentClause) ClauseTable() sqlb.Table { return c.table }
+
+// NamedColumns is the commented column, which CREATE TABLE checks it
+// defines; a table comment names none.
+func (c commentClause) NamedColumns() []ddl.ColumnRef {
+	if c.column == nil {
+		return nil
+	}
+	return []ddl.ColumnRef{c.column}
+}
+
+// DescribeInto sets the table's comment, or the commented column's.
+func (c commentClause) DescribeInto(t *schema.Table) {
+	if c.column == nil {
+		t.Comment = c.text
+		return
+	}
+	for i := range t.Columns {
+		if t.Columns[i].Name == c.column.Name() {
+			t.Columns[i].Comment = c.text
+		}
+	}
+}
+
+// TableClauseOf marks the clause as Postgres's.
+func (commentClause) TableClauseOf(Dialect) {}

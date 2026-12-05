@@ -6,7 +6,9 @@
 |---|---|
 | [cross-package.md](./cross-package.md) | The problem the library exists for: four packages that do not import each other, composed into one statement, and the three ownership shapes. |
 | [declare-once.md](./declare-once.md) | Writing each table once, with a table prefix chosen at run time: the `ddl` builder, `Describe`, numbered migrations on the ledger, the live-schema check, and converting a module that has hand-written `CREATE TABLE` strings beside its typed columns. |
-| [connection-poolers.md](./connection-poolers.md) | Running `contrib/migrate`'s ledger behind a connection pooler in transaction mode (PgBouncer): why a session lock was left held, the transaction-level lock that replaced it, each engine, the lock options, timeouts, two deploys at once and a deploy killed mid-migration. |
+| [contrib/migrate](../contrib/migrate/README.md) | Auto mode, the guide: libraries hand over their tables as contributions and the application makes one `migrate.Auto` call, which brings the database to them under one central ledger; generations and rolling deploys, renames and drops, extensions, statements and steps, adoption, the command line, and what each engine makes. |
+| [moving-from-numbered-migrations.md](./moving-from-numbered-migrations.md) | Switching a module whose tables were made by numbered migrations to declaring them once and `contrib/migrate`'s auto mode: the declaration, the test that proves it equals the migrations, the bridge release, `AdoptLedger` in place or from a ledger table of the module's own, the release after the switch with a column and its backfill, and what the switch does not do yet. |
+| [connection-poolers.md](./connection-poolers.md) | Running `contrib/migrate`'s ledger behind a connection pooler in transaction mode (PgBouncer): why a session lock was left held, the transaction-level lock that replaced it, each engine, the lock options, timeouts, two deploys at once, a deploy killed mid-migration, and how auto mode keeps its locks short on a large table. |
 | [switching-databases.md](./switching-databases.md) | Moving a library or application between Postgres, MySQL and SQLite by changing one dialect value: what engines disagree on, how each difference is handled, and how the same rows everywhere is proven. |
 | [core-builder.md](./core-builder.md) | What the core gives you: tables, typed columns, predicates, statements, and how a query carries its own scan targets. |
 | [dialects.md](./dialects.md) | How a statement renders per engine, what a dialect decides, and how a construct fails closed under the wrong one. |
@@ -31,6 +33,7 @@ The documents above are by topic. These are by package, one for each layer, with
 | [scan](./scan/README.md) | results as values | the strategy without that hazard, and why `Map2` is the only combinator |
 | [schema](./schema/README.md) | what tables exist | declaring tables so two packages can be migrated together |
 | [ddl](./ddl/README.md) | CREATE, ALTER and DROP TABLE | creating a library's tables from the columns its queries already use |
+| [catalog](./catalog/README.md) | what a live database has | reading the tables you own back from the database, with their checks, identities, collations, index validity and dependents, and comparing a default, an index predicate or a collation the engine reported |
 | [ddl: not built](./ddl/not-built.md) | everything the DDL does not build | the raw SQL for every missing statement on each engine, the known limits, and future work |
 
 And one page per engine construct package, which are by far the largest:

@@ -28,11 +28,21 @@ const (
 	// PositionColumn is inside one column's definition. Only a ColumnClause,
 	// which names its column, may use it.
 	PositionColumn
+	// PositionAfter is after the CREATE TABLE, as a statement of its own:
+	// Build writes each such clause as the next statement of the Script,
+	// right after the CREATE TABLE and before the indexes it carries, in the
+	// order given. It exists for what an engine declares about a table but
+	// has no inline form for, Postgres's COMMENT ON, so the declaration stays
+	// on the table and its description includes it. A clause here writes the
+	// whole statement; it is checked like a clause at any other position, so
+	// one naming another table or a column the statement does not define
+	// fails Build.
+	PositionAfter
 )
 
 // PositionValues is every position a CREATE TABLE renders, in order, so a
 // test can check each is written somewhere.
-var PositionValues = []Position{PositionModifier, PositionElement, PositionOption, PositionColumn}
+var PositionValues = []Position{PositionModifier, PositionElement, PositionOption, PositionColumn, PositionAfter}
 
 // TableClause is an engine's clause for CREATE TABLE, typed to its dialect:
 // a Postgres clause on a SQLite CREATE TABLE does not compile, exactly as a

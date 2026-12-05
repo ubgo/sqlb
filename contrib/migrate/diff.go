@@ -1,0 +1,866 @@
+package migrate
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
+)
+
+// The diff compares one owner's table definitions with what the catalogue read
+// of the same tables, and returns the changes that bring the database to the
+// definitions and the findings it will not act on. It is pure: everything it
+// needs from the database was read before it (catalog.Read) or asked of the
+// engine in a transaction that was rolled back (canonicalise), so the same
+// definitions, snapshot and recorded state always give the same changes and
+// findings in the same order, and it is tested byte for byte without a
+// database.
+//
+// Objects are matched by name (spec 7.3): a table, a column, an index, a
+// check and a foreign key by their declared name, an engine index by its name
+// and validity, a primary key by its columns. The snapshot the diff reads is
+// the one planRenames returns, the catalogue as it reads once the owner's
+// renames ran, so an object a rename hint names is met under its declared
+// name, and the state the owner last recorded is read through the same hints. Two engines report no name for a constraint, so SQLite's foreign
+// keys are matched by columns and referenced table and its unique constraints
+// by columns, and the objects an engine makes on its own, MySQL's index for a
+// foreign key and Postgres 18's NOT NULL constraints, are never compared.
+//
+// Every difference is either a change, a refusal or a finding:
+//
+//   - A change is a kind the engine makes (changeEngines): creating a table
+//     and adding a column on every engine, and on Postgres adding,
+//     rebuilding and replacing an index (plan_index.go), changing a type
+//     (plan_type.go), a default or a nullability (plan_default_null.go),
+//     setting a comment (plan_pg.go), and adding and validating a foreign
+//     key or check (plan_constraint.go). Renames are planned before the
+//     diff, by planRenames (plan_rename.go).
+//   - A refusal stops the owner's plan: a NOT NULL column with no default,
+//     an object declared for the first time whose live shape differs, an
+//     index that would duplicate an undeclared one, a change of identity,
+//     generated expression or collation, or a kind the engine does not make
+//     (ErrNotInPhase1) or this release does not write yet.
+//   - A finding reports an object the database has and no definition
+//     declares, a comment included, or one the owner retired while
+//     Config.AllowDrop is not set, and leaves it in place. With AllowDrop a
+//     retired object is the drop phase's (drop.go), which runs after every
+//     owner, and the diff says nothing of it.
+
+// Finding is one thing a plan found that is not a change: an object left in
+// place and reported, or a refusal that stops the owner's plan. Owner and
+// Object say where, Object being the path of the object in the canonical
+// encoding's form (table "widgets" column "sku"), migration "<name>" for a
+// hand-written migration, and empty for the owner as a whole. Message says
+// what was found and, for a refusal, what to do.
+type Finding struct {
+	// Owner is the contribution the finding is about.
+	Owner string
+	// Object is the object's path, as the canonical encoding writes it.
+	Object string
+	// Refused is true for a refusal: nothing of the owner's plan may run
+	// until it is resolved. False is a report: the object is left as it is,
+	// and the plan runs.
+	Refused bool
+	// Message says what was found.
+	Message string
+	// Err is the sentinel a refusal is an instance of, ErrNotInPhase1 for a
+	// change the engine does not make in phase 1, so errors.Is finds it in
+	// the error a run returns; nil for any other finding.
+	Err error
+}
+
+// String is the finding in one line: the owner, the object and the message,
+// a refusal starting "refused".
+func (f Finding) String() string {
+	var b strings.Builder
+	if f.Refused {
+		b.WriteString("refused ")
+	}
+	b.WriteString(f.Owner)
+	b.WriteString(": ")
+	if f.Object != "" {
+		b.WriteString(f.Object)
+		b.WriteString(": ")
+	}
+	b.WriteString(f.Message)
+	return b.String()
+}
+
+// engineReads is what the catalogue reads on an engine beyond columns, keys,
+// indexes and foreign keys (catalog's package documentation): a difference in
+// something the engine's catalogue does not read cannot be seen, so it is
+// never judged, rather than judged against an empty value.
+type engineReads struct {
+	// columnFacts are identity, generated columns and collations; a SQLite
+	// generated column is not listed at all.
+	columnFacts bool
+	// checks are CHECK constraints.
+	checks bool
+	// comments are table and column comments.
+	comments bool
+}
+
+// catalogReads is engineReads per engine.
+var catalogReads = map[string]engineReads{
+	render.DialectPostgres: {columnFacts: true, checks: true, comments: true},
+	render.DialectMySQL:    {columnFacts: true, checks: true, comments: true},
+	render.DialectSQLite:   {},
+}
+
+// planner holds one owner's diff as it is made.
+type planner struct {
+	engine  string
+	reads   engineReads
+	cfg     Config
+	o       owned
+	h       hints
+	live    catalog.Snapshot
+	canon   canonical
+	prev    recordedState
+	changes []change
+	// constraintChanges are the foreign key and check changes, which run
+	// after every other change of the owner (diff says why).
+	constraintChanges []change
+	findings          []Finding
+}
+
+// diff plans one owner: o's tables against live, the catalogue's snapshot of
+// them, with canon the engine's answers canonicalise gathered and prev the
+// paths the owner's last recorded state declared. It returns the changes in
+// the order they run, tables created first in foreign-key order, then each
+// existing table's changes by table name, then the foreign key and check
+// changes in the same table order, and every finding in the order found. A
+// constraint runs last because it may name what an earlier change makes: a
+// foreign key the column or unique key of another of the owner's tables, a
+// check a column just added. Any refused finding means none of the changes
+// may run.
+func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, cfg Config) ([]change, []Finding) {
+	p := &planner{engine: render.DialectName(cfg.Dialect), cfg: cfg, o: o, live: live, canon: canon, prev: prev}
+	p.reads = catalogReads[p.engine]
+	h, err := newHints(descriptions(o.tables), o.c.Renames, o.c.Retired)
+	if err != nil {
+		p.refuse("", err.Error(), nil)
+		return nil, p.findings
+	}
+	p.h = h
+	p.prev = prev.renamed(h)
+	var create, existing []ownedTable
+	for _, t := range o.tables {
+		if _, ok := live.Tables[catalog.Key(t.desc.Schema, t.desc.Name)]; ok {
+			existing = append(existing, t)
+		} else {
+			create = append(create, t)
+		}
+	}
+	for _, t := range creationOrder(create) {
+		p.createTable(t)
+	}
+	slices.SortFunc(existing, func(a, b ownedTable) int {
+		return cmp.Or(strings.Compare(a.desc.Schema, b.desc.Schema), strings.Compare(a.desc.Name, b.desc.Name))
+	})
+	for _, t := range existing {
+		p.compareTable(t, live.Tables[catalog.Key(t.desc.Schema, t.desc.Name)])
+	}
+	for _, rt := range h.retiredTables {
+		if _, ok := live.Tables[catalog.Key(rt.Schema, rt.Name)]; ok {
+			p.retiredLeft(tablePath(schema.Table{Schema: rt.Schema, Name: rt.Name}))
+		}
+	}
+	return append(p.changes, p.constraintChanges...), p.findings
+}
+
+// liveNames is every table name an owner's plan reads from the catalogue:
+// each declared table, each name a rename hint says one had, and each
+// retired table, as catalog.Key writes them, sorted and without repeats.
+// Nothing else is read, so a table no definition names is never judged.
+func liveNames(o owned, h hints) []string {
+	var names []string
+	for _, t := range o.tables {
+		names = append(names, catalog.Key(t.desc.Schema, t.desc.Name))
+		for _, old := range h.renamedFrom[tablePath(t.desc)] {
+			names = append(names, catalog.Key(t.desc.Schema, old))
+		}
+	}
+	for _, t := range h.retiredTables {
+		names = append(names, catalog.Key(t.Schema, t.Name))
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// refuse records a refusal at the object path.
+func (p *planner) refuse(object, message string, err error) {
+	p.findings = append(p.findings, Finding{Owner: p.o.c.Owner, Object: object, Refused: true, Message: message, Err: err})
+}
+
+// report records a finding that leaves the object in place.
+func (p *planner) report(object, message string) {
+	p.findings = append(p.findings, Finding{Owner: p.o.c.Owner, Object: object, Message: message})
+}
+
+// retiredLeft handles a retired object the database still has: without
+// Config.AllowDrop it is reported and left in place; with it the run's drop
+// phase drops it or refuses (drop.go), so the diff says nothing.
+func (p *planner) retiredLeft(object string) {
+	if !p.cfg.AllowDrop {
+		p.report(object, "retired; left in place, since Config.AllowDrop is not set")
+	}
+}
+
+// notPlanned handles a difference of kind k the planner does not write as a
+// change: nothing when the engine has no such object, otherwise a refusal
+// naming the kind, wrapping ErrNotInPhase1 when the engine does not make it
+// in phase 1. A kind the engine runs never reaches it.
+func (p *planner) notPlanned(k ChangeKind, object, why string) {
+	if f, ok := notMade(k, p.engine, p.o.c.Owner, object, why); ok {
+		p.findings = append(p.findings, f)
+	}
+}
+
+// notMade is the refusal of a difference of kind k at object, owner's, that
+// the engine does not make, and whether there is one: none when the engine
+// runs the kind or has no such object.
+func notMade(k ChangeKind, engine, owner, object, why string) (Finding, bool) {
+	f := Finding{Owner: owner, Object: object, Refused: true}
+	switch changeEngines[k].on(engine) {
+	case supportSkipped, supportRuns:
+		return Finding{}, false
+	case supportNotInPhase1:
+		f.Message, f.Err = fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has", k, why, engine), ErrNotInPhase1
+	default:
+		f.Message = fmt.Sprintf("%s (%s) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has", k, why)
+	}
+	return f, true
+}
+
+// compareTable compares a declared table the database has with its live
+// shape.
+func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
+	tp := tablePath(t.desc)
+	if !slices.Equal(t.desc.PrimaryKey, lt.PrimaryKey) {
+		p.refuse(tp, fmt.Sprintf("the primary key is %s in the database and %s declared; migrate never changes a primary key", cols(lt.PrimaryKey), cols(t.desc.PrimaryKey)), nil)
+	}
+	p.compareColumns(t, lt)
+	p.compareIndexes(t, lt)
+	p.compareForeignKeys(t, lt)
+	if p.reads.checks {
+		p.compareChecks(t, p.withoutNotNullLeftovers(t.desc, lt))
+	}
+	p.compareComment(t.desc, "", tp, t.desc.Comment, lt.Comment)
+}
+
+// compareComment compares the declared comment of table t, or of its column
+// when column is not empty, with the live one. A declared comment the
+// database lacks or has otherwise is a change, even on an object declared for
+// the first time: a comment holds no data and changes no behaviour, so the
+// rule that refuses adopting an object of another shape has nothing to
+// protect, and setting it is what declaring it means. A comment the database
+// has and no definition declares is reported and left in place, as every
+// undeclared object is. An engine whose catalogue reads no comments, SQLite,
+// which has none, judges nothing, so a description carrying one is never
+// drift there.
+func (p *planner) compareComment(t schema.Table, column, path, declared, live string) {
+	switch {
+	case !p.reads.comments || declared == live:
+		return
+	case declared == "":
+		p.report(path, fmt.Sprintf("the database has the comment %q and no definition declares one; left in place", live))
+		return
+	}
+	what := fmt.Sprintf("comment: live %q, declared %q", live, declared)
+	if changeEngines[ChangeComment].on(p.engine) != supportRuns {
+		p.notPlanned(ChangeComment, path, what)
+		return
+	}
+	script, err := postgresComment(t, column, declared)
+	if err != nil {
+		p.refuse(path, "the comment does not build as a COMMENT ON: "+err.Error(), nil)
+		return
+	}
+	p.changes = append(p.changes, change{
+		owner: p.o.c.Owner, kind: RowChange, changeKind: ChangeComment, path: path, table: tableRef(t).Qualified(p.cfg.Dialect),
+		effect: EffectAdditive, generation: int64(p.o.c.Generation), detail: what, script: script,
+	})
+}
+
+// differs handles one difference of an object both sides have: on an
+// object the owner's recorded state never declared it is adopting one whose
+// shape differs, which is refused (spec 7.3); on one it declared, it is a
+// change of kind k.
+func (p *planner) differs(object string, k ChangeKind, what string) {
+	if !p.prev.declares(object) {
+		p.adopting(object, what)
+		return
+	}
+	p.notPlanned(k, object, what)
+}
+
+// adopting refuses to adopt an object declared for the first time whose
+// live shape differs: the plan never converts an object no definition owned.
+func (p *planner) adopting(object, what string) {
+	p.refuse(object, "adopting it, the database's differs: "+what+"; declare it as the database has it, or change the database first", nil)
+}
+
+// compareColumns matches the declared columns by name, adding the missing
+// ones and comparing the rest, and reports the database's undeclared ones.
+func (p *planner) compareColumns(t ownedTable, lt catalog.Table) {
+	tp := tablePath(t.desc)
+	liveCols := make(map[string]catalog.Column, len(lt.Columns))
+	for _, c := range lt.Columns {
+		liveCols[c.Name] = c
+	}
+	matched := map[string]bool{}
+	// added is every declared column the table lacks, which an undeclared
+	// live column of its type may be under an old name.
+	var added []schema.Column
+	for _, c := range t.desc.Columns {
+		cp := tp + " column " + quote(c.Name)
+		lc, ok := liveCols[c.Name]
+		if !ok {
+			if !p.reads.columnFacts && c.Generated != (schema.Generated{}) {
+				// SQLite does not list a generated column, so its
+				// absence says nothing.
+				continue
+			}
+			added = append(added, c)
+			p.addColumn(t, c, cp)
+			continue
+		}
+		matched[c.Name] = true
+		p.compareColumn(t, lt, c, lc, cp)
+	}
+	retired := p.h.retired[tp+" column"]
+	for _, c := range lt.Columns {
+		if matched[c.Name] {
+			continue
+		}
+		cp := tp + " column " + quote(c.Name)
+		if slices.Contains(retired, c.Name) {
+			p.retiredLeft(cp)
+			continue
+		}
+		p.report(cp, "the database has this column and no definition declares it; left in place"+p.renameSuggestion(c, added))
+	}
+}
+
+// renameSuggestion is what a report on the undeclared live column lc adds
+// when a declared column the table lacks has its type: the two may be one
+// column renamed, which a plan never guesses (spec 12.2), so it says how to
+// tell it so. Empty when no added column has the type.
+func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) string {
+	var names []string
+	for _, c := range added {
+		if catalog.CompareType(p.engine, c, lc) == catalog.TypeSame {
+			names = append(names, quote(c.Name))
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; if it is the declared column %s under its old name, say so with RenameColumn(<the column>, %q), or the column is added empty beside it", strings.Join(names, " or "), lc.Name)
+}
+
+// compareColumn compares one declared column of t with the live one of its
+// name, of lt. A type is compared whether it is portable or a raw spelling; a
+// different one is refused when the owner adopts the column and changed
+// (alterType) when it declared it before, and one the catalogue cannot
+// compare is reported. Its nullability and default are compared as
+// plan_default_null.go says. A change of identity, generated
+// expression or collation is refused whether or not the owner declared the
+// column before: no engine changes one in place, and dropping and adding the
+// column is not a change a plan makes.
+func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
+	switch catalog.CompareType(p.engine, c, lc) {
+	case catalog.TypeDiffers:
+		what := fmt.Sprintf("type: live %s, declared %s", liveType(lc), declaredType(p.engine, c))
+		if p.prev.declares(cp) && changeEngines[ChangeAlterType].on(p.engine) == supportRuns {
+			p.alterType(t, c, lc, lt, cp, what)
+		} else {
+			p.differs(cp, ChangeAlterType, what)
+		}
+	case catalog.TypeNotCompared:
+		// Only a MySQL raw spelling column_type prints otherwise reaches
+		// here. It is reported on every run, not only on adoption, so a
+		// later change of the spelling is never passed in silence.
+		if c.Raw != "" {
+			p.report(cp, fmt.Sprintf("its type is not compared (%s compares a raw type only as the catalogue prints it): live %s, declared %s; declare it as the database prints it to have it compared", p.engine, liveType(lc), c.Raw))
+		}
+	case catalog.TypeSame:
+	}
+	p.compareNullability(t.desc, lt, c, lc, cp)
+	p.compareDefault(t.desc, c, lc, cp)
+	if p.reads.columnFacts {
+		if c.Identity != lc.Identity {
+			p.refuse(cp, fmt.Sprintf("identity: live %s, declared %s; an identity is not changed in place, it needs the column dropped and added, which a plan never does", identityText(lc.Identity), identityText(c.Identity)), nil)
+		}
+		if what, ok := generatedDifference(c.Generated, lc.Generated); ok {
+			p.refuse(cp, "generated: "+what+"; a generated column is not changed in place, it needs the column dropped and added, which a plan never does", nil)
+		}
+		if !catalog.SameCollation(c.Collation, lc) {
+			p.refuse(cp, fmt.Sprintf("collation: live %s, declared %s; a collation is not changed in place by a plan", lc.Collation, c.Collation), nil)
+		}
+	}
+	p.compareComment(t.desc, c.Name, cp, c.Comment, lc.Comment)
+}
+
+// declaredNullable is whether the declared column holds NULL as the engine
+// will have it: Postgres and MySQL make every primary-key column NOT NULL
+// whatever its definition says; SQLite does not.
+func declaredNullable(engine string, t schema.Table, c schema.Column) bool {
+	if c.Nullable && engine != render.DialectSQLite && slices.Contains(t.PrimaryKey, c.Name) {
+		return false
+	}
+	return c.Nullable
+}
+
+// liveType is the live column's type as a message names it: with its length
+// and precision where the catalogue reads them (Postgres, MySQL), otherwise
+// the declared type SQLite keeps.
+func liveType(lc catalog.Column) string {
+	if lc.ColumnType != "" {
+		return lc.ColumnType
+	}
+	return lc.Type
+}
+
+// declaredType is the declared column's type as the engine spells it.
+func declaredType(engine string, c schema.Column) string {
+	if c.Raw != "" {
+		return c.Raw
+	}
+	if s, ok := schema.EngineType(engine, c.Type); ok {
+		return strings.ToLower(s)
+	}
+	return string(c.Type)
+}
+
+// defaultText is a default for a message, "none" for none.
+func defaultText(s string) string {
+	if !catalog.HasDefault(s) {
+		return "none"
+	}
+	return s
+}
+
+// identityText is an identity kind for a message, "none" for none.
+func identityText(k schema.IdentityKind) string {
+	if k == schema.IdentityNone {
+		return "none"
+	}
+	return string(k)
+}
+
+// deref is the string p points to, empty for nil.
+func deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// generatedDifference says how a declared generated column differs from the
+// live one, and whether it does. Whether each side is generated and whether
+// it is stored are judged; the expressions only when their normal forms are
+// equal, since the engine reprints an expression and no plan acts on a
+// reprint.
+func generatedDifference(declared, live schema.Generated) (string, bool) {
+	switch {
+	case (declared.Expr != "") != (live.Expr != ""):
+		return fmt.Sprintf("live %s, declared %s", generatedText(live), generatedText(declared)), true
+	case declared.Expr == "":
+		return "", false
+	case declared.Stored != live.Stored:
+		return fmt.Sprintf("live %s, declared %s", generatedText(live), generatedText(declared)), true
+	}
+	return "", false
+}
+
+// generatedText is a generated column for a message.
+func generatedText(g schema.Generated) string {
+	switch {
+	case g.Expr == "":
+		return "not generated"
+	case g.Stored:
+		return "stored (" + g.Expr + ")"
+	}
+	return "virtual (" + g.Expr + ")"
+}
+
+// cols is a column list for a message.
+func cols(c []string) string { return "(" + strings.Join(c, ", ") + ")" }
+
+// compareIndexes matches the declared indexes and engine indexes by name and
+// the database's by what it reports. A missing index is added, an invalid one
+// rebuilt, and one that differs from the owner's last declaration replaced
+// (plan_index.go); a temporary index an interrupted replace left is dropped
+// by the change of the index it was built for.
+func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
+	tp := tablePath(t.desc)
+	liveByName := map[string]schema.Index{}
+	for _, ix := range lt.Indexes {
+		liveByName[ix.Name] = ix
+	}
+	engineNames := map[string]bool{}
+	for _, ix := range lt.EngineIndexes {
+		engineNames[ix.Name] = true
+	}
+	invalid := map[string]bool{}
+	for _, ix := range lt.InvalidIndexes {
+		invalid[ix.Name] = true
+	}
+	exists := func(name string) bool { _, ok := liveByName[name]; return ok || engineNames[name] }
+	matched := map[string]bool{}
+	// leftover is the temporary index an interrupted replace of the index
+	// named name left, if the database has one; it is matched, so it is never
+	// judged undeclared, only dropped by the index's own change.
+	leftover := func(name string) string {
+		tmp := temporaryIndexName(name)
+		if !exists(tmp) || p.engine != render.DialectPostgres {
+			return ""
+		}
+		matched[tmp] = true
+		return tmp
+	}
+	// SQLite names no unique constraint; it reports the index behind one as
+	// sqlite_autoindex_<table>_<n>, matched by its columns.
+	autoIndexFor := func(ix schema.Index) (string, bool) {
+		if p.engine != render.DialectSQLite || !ix.Unique {
+			return "", false
+		}
+		for _, li := range lt.Indexes {
+			if isSQLiteAutoIndex(li.Name) && !matched[li.Name] && li.Unique && slices.Equal(li.Columns, ix.Columns) {
+				return li.Name, true
+			}
+		}
+		return "", false
+	}
+	var missing []indexChange
+	for _, ix := range sortedIndexes(t.desc.Indexes) {
+		ip := tp + " index " + quote(ix.Name)
+		name := ix.Name
+		if !exists(name) {
+			if auto, ok := autoIndexFor(ix); ok {
+				name = auto
+			} else {
+				missing = append(missing, indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: "the database does not have it", leftover: leftover(ix.Name)})
+				continue
+			}
+		}
+		matched[name] = true
+		if invalid[name] {
+			p.planIndex(indexChange{kind: ChangeRebuildIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: "the database holds it invalid, left by a failed concurrent build", leftover: leftover(ix.Name)})
+			continue
+		}
+		what, differs := "the database's index has an expression key", true
+		if li, plain := liveByName[name]; plain {
+			what, differs = p.indexDifference(t.desc, ix, li, ip)
+		}
+		switch {
+		case !differs:
+		case !p.prev.declares(ip):
+			p.adopting(ip, what)
+		default:
+			p.planIndex(indexChange{kind: ChangeReplaceIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: what, leftover: leftover(ix.Name)})
+		}
+	}
+	for _, ix := range sortedEngineIndexes(t.desc.EngineIndexes) {
+		ip := tp + " engine_index " + quote(ix.Name)
+		if !exists(ix.Name) {
+			p.planIndex(indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, path: ip, why: "the database does not have it", leftover: leftover(ix.Name)})
+			continue
+		}
+		matched[ix.Name] = true
+		if invalid[ix.Name] {
+			p.planIndex(indexChange{kind: ChangeRebuildIndex, t: t, name: ix.Name, path: ip, why: "the database holds it invalid, left by a failed concurrent build", leftover: leftover(ix.Name)})
+		}
+	}
+	undeclared := p.undeclaredIndexes(lt, matched)
+	for _, c := range missing {
+		if dup, ok := p.sameShape(t.desc, *c.desc, undeclared); ok {
+			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; building %q would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, %q)", dup, c.name, dup), nil)
+			continue
+		}
+		p.planIndex(c)
+	}
+	// A UNIQUE constraint is listed as its index, so one retired with
+	// RetireConstraint is found here too.
+	retired := slices.Concat(p.h.retired[tp+" index"], p.h.retired[tp+" constraint"])
+	for _, name := range undeclaredNames(lt, undeclared, matched) {
+		ip := tp + " index " + quote(name)
+		if slices.Contains(retired, name) {
+			p.retiredLeft(ip)
+			continue
+		}
+		p.report(ip, "the database has this index and no definition declares it; left in place")
+	}
+}
+
+// isSQLiteAutoIndex reports whether a SQLite index is one the engine made for
+// a UNIQUE or PRIMARY KEY constraint.
+func isSQLiteAutoIndex(name string) bool { return strings.HasPrefix(name, "sqlite_autoindex_") }
+
+// sortedIndexes is indexes sorted by name, a copy.
+func sortedIndexes(ixs []schema.Index) []schema.Index {
+	out := slices.Clone(ixs)
+	slices.SortFunc(out, func(a, b schema.Index) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
+// sortedEngineIndexes is engine indexes sorted by name, a copy.
+func sortedEngineIndexes(ixs []schema.EngineIndexRef) []schema.EngineIndexRef {
+	out := slices.Clone(ixs)
+	slices.SortFunc(out, func(a, b schema.EngineIndexRef) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
+// undeclaredIndexes is the database's plain indexes no declaration matched,
+// leaving out the ones the engine made itself: MySQL's index for a foreign
+// key, named after the constraint or, for an unnamed one, its first column.
+func (p *planner) undeclaredIndexes(lt catalog.Table, matched map[string]bool) []schema.Index {
+	var out []schema.Index
+	for _, li := range lt.Indexes {
+		if matched[li.Name] || p.engineMade(li, lt) {
+			continue
+		}
+		out = append(out, li)
+	}
+	return out
+}
+
+// engineMade reports whether a live index is one the engine made for a
+// foreign key, which nobody declares (spec 7.3).
+func (p *planner) engineMade(li schema.Index, lt catalog.Table) bool {
+	if p.engine != render.DialectMySQL {
+		return false
+	}
+	for _, fk := range lt.ForeignKeys {
+		if li.Name == fk.Name || len(fk.Columns) > 0 && li.Name == fk.Columns[0] && slices.Equal(li.Columns, fk.Columns) {
+			return true
+		}
+	}
+	return false
+}
+
+// undeclaredNames is the names of the undeclared plain indexes and of the
+// engine indexes no declaration matched, sorted.
+func undeclaredNames(lt catalog.Table, undeclared []schema.Index, matched map[string]bool) []string {
+	var names []string
+	for _, ix := range undeclared {
+		names = append(names, ix.Name)
+	}
+	for _, ix := range lt.EngineIndexes {
+		if !matched[ix.Name] {
+			names = append(names, ix.Name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// sameShape is the name of the first undeclared live index with the shape of
+// the declared ix, its columns, uniqueness, key orders and predicate, and
+// whether there is one: building ix would make a second copy of it (decision
+// A12). A predicate the engine could not compare is not the same shape.
+func (p *planner) sameShape(t schema.Table, ix schema.Index, undeclared []schema.Index) (string, bool) {
+	for _, li := range undeclared {
+		if _, differ := p.indexDifference(t, ix, li, ""); !differ {
+			return li.Name, true
+		}
+	}
+	return "", false
+}
+
+// indexDifference says how a declared index differs from a live one, and
+// whether it does: its columns, its uniqueness, the key orders it states and
+// its predicate. Two predicates whose texts differ are judged by the
+// engine's answer canonicalise gathered; one it could not give is reported
+// once, when the owner adopts the index (path not empty and not declared
+// before), and otherwise not judged.
+func (p *planner) indexDifference(t schema.Table, ix, li schema.Index, path string) (string, bool) {
+	var what []string
+	if !slices.Equal(ix.Columns, li.Columns) {
+		what = append(what, fmt.Sprintf("columns: live %s, declared %s", cols(li.Columns), cols(ix.Columns)))
+	}
+	if ix.Unique != li.Unique {
+		what = append(what, fmt.Sprintf("unique: live %t, declared %t", li.Unique, ix.Unique))
+	}
+	if d, l := catalog.OrderDifference(ix, li); d != nil {
+		what = append(what, fmt.Sprintf("order: live %s, declared %s", strings.Join(l, ", "), strings.Join(d, ", ")))
+	}
+	switch {
+	case (ix.Where == "") != (li.Where == ""):
+		what = append(what, fmt.Sprintf("predicate: live %s, declared %s", whereText(li.Where), whereText(ix.Where)))
+	case ix.Where != "":
+		switch m, why := p.canon.predicate(t, ix.Where, li.Where); m {
+		case catalog.PredicateDifferent:
+			what = append(what, fmt.Sprintf("predicate: live WHERE %s, declared WHERE %s", li.Where, ix.Where))
+		case catalog.PredicateNotCompared:
+			if path == "" {
+				return "the predicates could not be compared", true
+			}
+			if !p.prev.declares(path) {
+				p.report(path, fmt.Sprintf("adopted without comparing its predicate (%s): live WHERE %s, declared WHERE %s; check it by eye", why, li.Where, ix.Where))
+			}
+		case catalog.PredicateSame:
+		}
+	}
+	return strings.Join(what, "; "), len(what) > 0
+}
+
+// whereText is a predicate for a message, "none" for none.
+func whereText(w string) string {
+	if w == "" {
+		return "none"
+	}
+	return "WHERE " + w
+}
+
+// compareForeignKeys matches the declared foreign keys by name, or on SQLite,
+// which reports no names, by columns and referenced table. A missing one is
+// added and one the database holds NOT VALID validated (plan_constraint.go);
+// one whose shape differs is refused, since a foreign key is not changed in
+// place.
+func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
+	t := ot.desc
+	tp := tablePath(t)
+	notValid := map[string]bool{}
+	for _, n := range lt.NotValid {
+		notValid[n] = true
+	}
+	used := map[int]bool{}
+	find := func(fk schema.ForeignKey, name string) int {
+		return slices.IndexFunc(lt.ForeignKeys, func(g schema.ForeignKey) bool {
+			if p.engine == render.DialectSQLite {
+				return slices.Equal(g.Columns, fk.Columns) && catalog.SameReference(fk.RefTable, g.RefTable, p.live.DefaultSchema)
+			}
+			return g.Name == name
+		})
+	}
+	fks := slices.Clone(t.ForeignKeys)
+	slices.SortFunc(fks, func(a, b schema.ForeignKey) int { return strings.Compare(a.Name, b.Name) })
+	for _, fk := range fks {
+		fp := tp + " foreign_key " + quote(fk.Name)
+		i := find(fk, fk.Name)
+		if i < 0 {
+			p.planConstraint(constraintChange{kind: ChangeAddForeignKey, t: ot, name: fk.Name, path: fp, why: "the database does not have it", fk: &fk})
+			continue
+		}
+		used[i] = true
+		g := lt.ForeignKeys[i]
+		if what, ok := foreignKeyDifference(fk, g, p.live.DefaultSchema); ok {
+			if p.prev.declares(fp) {
+				p.refuse(fp, what+"; a foreign key is not changed in place: declare the new one under a new name", nil)
+			} else {
+				p.adopting(fp, what)
+			}
+			continue
+		}
+		if notValid[g.Name] {
+			p.planConstraint(constraintChange{kind: ChangeValidateConstraint, t: ot, name: fk.Name, path: fp, why: "the database holds it NOT VALID", fk: &fk})
+		}
+	}
+	retired := p.h.retired[tp+" constraint"]
+	for i, g := range lt.ForeignKeys {
+		if used[i] {
+			continue
+		}
+		name := g.Name
+		if name == "" {
+			name = "on " + cols(g.Columns)
+		}
+		fp := tp + " foreign_key " + quote(name)
+		if slices.Contains(retired, g.Name) {
+			p.retiredLeft(fp)
+			continue
+		}
+		p.report(fp, fmt.Sprintf("the database has a foreign key %s to %s and no definition declares it; left in place", cols(g.Columns), g.RefTable))
+	}
+}
+
+// foreignKeyDifference says how a declared foreign key differs from the live
+// one, and whether it does.
+func foreignKeyDifference(fk, g schema.ForeignKey, defaultSchema string) (string, bool) {
+	var what []string
+	if !slices.Equal(fk.Columns, g.Columns) {
+		what = append(what, fmt.Sprintf("columns: live %s, declared %s", cols(g.Columns), cols(fk.Columns)))
+	}
+	if !catalog.SameReference(fk.RefTable, g.RefTable, defaultSchema) || !slices.Equal(fk.RefColumns, g.RefColumns) {
+		what = append(what, fmt.Sprintf("references: live %s%s, declared %s%s", g.RefTable, cols(g.RefColumns), fk.RefTable, cols(fk.RefColumns)))
+	}
+	if a, b := catalog.NormalAction(fk.OnDelete), catalog.NormalAction(g.OnDelete); a != b {
+		what = append(what, fmt.Sprintf("on delete: live %s, declared %s", b, a))
+	}
+	if a, b := catalog.NormalAction(fk.OnUpdate), catalog.NormalAction(g.OnUpdate); a != b {
+		what = append(what, fmt.Sprintf("on update: live %s, declared %s", b, a))
+	}
+	return strings.Join(what, "; "), len(what) > 0
+}
+
+// compareChecks matches the declared checks by name. Two predicates whose
+// texts differ are judged by the engine's answer canonicalise gathered; one
+// it could not give is reported once, when the owner adopts the check. A
+// missing check is added, one whose predicate changed since the owner last
+// declared it replaced, and one the database holds NOT VALID validated
+// (plan_constraint.go); adopting a check whose predicate differs is refused.
+func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
+	t := ot.desc
+	tp := tablePath(t)
+	liveByName := map[string]schema.Check{}
+	for _, c := range lt.Checks {
+		liveByName[c.Name] = c
+	}
+	notValid := map[string]bool{}
+	for _, n := range lt.NotValid {
+		notValid[n] = true
+	}
+	matched := map[string]bool{}
+	checks := slices.Clone(t.Checks)
+	slices.SortFunc(checks, func(a, b schema.Check) int { return strings.Compare(a.Name, b.Name) })
+	for _, c := range checks {
+		cp := tp + " check " + quote(c.Name)
+		lc, ok := liveByName[c.Name]
+		if !ok {
+			p.planConstraint(constraintChange{kind: ChangeAddCheck, t: ot, name: c.Name, path: cp, why: "the database does not have it", check: &c})
+			continue
+		}
+		matched[c.Name] = true
+		switch m, why := p.canon.predicate(t, c.Expr, lc.Expr); m {
+		case catalog.PredicateDifferent:
+			what := fmt.Sprintf("predicate: live %s, declared %s", lc.Expr, c.Expr)
+			if !p.prev.declares(cp) {
+				p.adopting(cp, what)
+				continue
+			}
+			p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp, why: what, check: &c})
+			continue
+		case catalog.PredicateNotCompared:
+			if !p.prev.declares(cp) {
+				p.report(cp, fmt.Sprintf("adopted without comparing its predicate (%s): live %s, declared %s; check it by eye", why, lc.Expr, c.Expr))
+			}
+		case catalog.PredicateSame:
+		}
+		if notValid[c.Name] {
+			p.planConstraint(constraintChange{kind: ChangeValidateConstraint, t: ot, name: c.Name, path: cp, why: "the database holds it NOT VALID", check: &c})
+		}
+	}
+	retired := p.h.retired[tp+" constraint"]
+	names := make([]string, 0, len(lt.Checks))
+	for _, c := range lt.Checks {
+		if !matched[c.Name] {
+			names = append(names, c.Name)
+		}
+	}
+	slices.Sort(names)
+	for _, n := range names {
+		cp := tp + " check " + quote(n)
+		if slices.Contains(retired, n) {
+			p.retiredLeft(cp)
+			continue
+		}
+		p.report(cp, "the database has this check and no definition declares it; left in place")
+	}
+}

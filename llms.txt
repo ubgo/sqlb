@@ -2,7 +2,7 @@
 
 > Typed SQL builder for Go: compile-checked columns, joins and scan targets, zero dependencies, Postgres and ClickHouse packages, pgvector and ltree extension sub-packages, and a shared conformance suite that proves a driver executes what the builder renders.
 
-sqlb is an open-source Go library (github.com/ubgo/sqlb), licensed Apache-2.0. It is a query builder, not an ORM: no relation graph, no code generation, no derived DDL, no lazy loading. It exists for libraries that ship their own database tables and cannot make an application adopt an ORM.
+sqlb is an open-source Go library (github.com/ubgo/sqlb), licensed Apache-2.0. It is a query builder, not an ORM: no relation graph, no code generation, no lazy loading, and the core derives no DDL. Derived DDL lives only in the separate module contrib/migrate, whose auto mode compares every module's declared tables with the live database in one call and applies only the safe changes, recording each in one ledger; numbered migrations can be adopted. It makes every change on Postgres; on SQLite and MySQL it creates tables and adds columns, the rest comes later. It exists for libraries that ship their own database tables and cannot make an application adopt an ORM.
 
 The core module imports nothing outside the Go standard library, and a gate fails the build if that changes. Anything needing a third-party package, a database driver above all, is a separate module under contrib/.
 
@@ -11,16 +11,16 @@ The core module imports nothing outside the Go standard library, and a gate fail
 A library declares its tables as typed column values and exports them. An application joins those columns to its own, filters on them and scans into its own structs, and the compiler checks every column, join condition and scan target. Neither side needs the other's schema at compile time, and no SQL string crosses the boundary.
 
 ## Docs
-- [docs/status.md](https://github.com/ubgo/sqlb/blob/main/docs/status.md): where the project stands. Which engines are real, what is executed against a real database versus checked as text, every measured number, and every known gap. Read first.
 - [README](https://github.com/ubgo/sqlb/blob/main/README.md): what it is, install, the shape of a query, the rule the core lives by
 - [docs/core-builder.md](https://github.com/ubgo/sqlb/blob/main/docs/core-builder.md): tables, typed columns, predicates, statements, how a query carries its scan targets
 - [docs/dialects.md](https://github.com/ubgo/sqlb/blob/main/docs/dialects.md): what a dialect decides, capability interfaces, how an engine construct fails closed
 - [docs/engines.md](https://github.com/ubgo/sqlb/blob/main/docs/engines.md): the pg, sqlite and ch packages, which engines are real, and the rule that decides what may live in the core
 - [docs/extensions.md](https://github.com/ubgo/sqlb/blob/main/docs/extensions.md): Postgres extension sub-packages, and how to add one without editing pg
 - [docs/execution.md](https://github.com/ubgo/sqlb/blob/main/docs/execution.md): DBTX, One, Each, and why nothing is passed for the destination
+- [contrib/migrate](https://github.com/ubgo/sqlb/blob/main/contrib/migrate/README.md): auto mode, the guide: contributions, generations, renames and drops, extensions, statements and steps, adoption, the command line, what each engine makes
+- [docs/moving-from-numbered-migrations.md](https://github.com/ubgo/sqlb/blob/main/docs/moving-from-numbered-migrations.md): switching a module from numbered migrations to declared tables and auto mode
 - [docs/connection-poolers.md](https://github.com/ubgo/sqlb/blob/main/docs/connection-poolers.md): contrib/migrate's ledger behind a transaction-mode pooler (PgBouncer): the transaction-level lock, each engine, the lock options and timeouts
 - [docs/conformance.md](https://github.com/ubgo/sqlb/blob/main/docs/conformance.md): the shared suite in sqlbtest and what each case proves
-- [docs/contrib.md](https://github.com/ubgo/sqlb/blob/main/docs/contrib.md): how a contrib module is built and why a driver may not live in the core
 - [docs/examples.md](https://github.com/ubgo/sqlb/blob/main/docs/examples.md): the compile-checked catalogues
 - [CHANGELOG](https://github.com/ubgo/sqlb/blob/main/CHANGELOG.md): release history
 - [CONTRIBUTING](https://github.com/ubgo/sqlb/blob/main/CONTRIBUTING.md): the gate, and the rules a change is reviewed against
@@ -29,10 +29,12 @@ A library declares its tables as typed column values and exports them. An applic
 ## Modules
 - `github.com/ubgo/sqlb` — the builder, the pg and ch engine packages, the Postgres extension sub-packages, and the sqlbtest conformance suite. No third-party dependencies.
 - `github.com/ubgo/sqlb/contrib/driver-sqlite` — SQLite through modernc.org/sqlite, pure Go with no cgo, opened with the pragmas a library-owned schema needs.
+- `github.com/ubgo/sqlb/contrib/migrate` — the migration ledger and auto mode: declared tables brought to the live database, safe changes only. No third-party dependencies.
 
 ## Install
 - `go get github.com/ubgo/sqlb`
 - `go get github.com/ubgo/sqlb/contrib/driver-sqlite`
+- `go get github.com/ubgo/sqlb/contrib/migrate`
 
 ## Links
 - Repository: https://github.com/ubgo/sqlb

@@ -64,6 +64,22 @@ func OneOf[T any](c TableConstraint, col expr.Expr[T], values ...T) Constraint {
 	return check{c: c, pred: expr.In(col, values...)}
 }
 
+// ConstraintRef is the TableConstraint a check made by Check or OneOf was
+// declared with, and true; for any other constraint, one that failed when it
+// was made included, it is the zero TableConstraint and false. It exists so a
+// caller holding a CREATE TABLE's universal constraints (Constraints) can tell
+// which constraint each one is and have an engine restate it in its own ALTER
+// TABLE form, pg.CheckOf on Postgres, which adds and drops a check on a table
+// that already exists, without the author declaring it a second time. It
+// reads; the constraint is unchanged.
+func ConstraintRef(c Constraint) (TableConstraint, bool) {
+	k, ok := c.(check)
+	if !ok {
+		return TableConstraint{}, false
+	}
+	return k.c, true
+}
+
 type check struct {
 	c    TableConstraint
 	pred expr.Predicate

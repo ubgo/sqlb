@@ -192,3 +192,29 @@ func TestDescribe_FailsWhenADescriberFails(t *testing.T) {
 		t.Fatalf("got %v, want ErrZeroValue", err)
 	}
 }
+
+// TestConstraintRef_NamesAUniversalCheck reads back the TableConstraint a
+// check was declared with, through Check and OneOf, and reports false for a
+// constraint that failed when it was made and for nil, so a caller never
+// takes one of those for a named check.
+func TestConstraintRef_NamesAUniversalCheck(t *testing.T) {
+	positive := ddl.TableConstraint{Table: users, Name: "users_id_positive"}
+	known := ddl.TableConstraint{Table: users, Name: "users_email_known"}
+	for name, c := range map[string]struct {
+		con  ddl.Constraint
+		want ddl.TableConstraint
+	}{
+		"Check": {ddl.Check(positive, expr.Greater(id, int64(0))), positive},
+		"OneOf": {ddl.OneOf(known, email, "a@example.com"), known},
+	} {
+		got, ok := ddl.ConstraintRef(c.con)
+		if !ok || got != c.want {
+			t.Errorf("%s: got %+v, %t; want %+v", name, got, ok, c.want)
+		}
+	}
+	for name, c := range map[string]ddl.Constraint{"empty OneOf": ddl.OneOf(known, email), "nil": nil} {
+		if got, ok := ddl.ConstraintRef(c); ok || got != (ddl.TableConstraint{}) {
+			t.Errorf("%s: got %+v, %t; want the zero value and false", name, got, ok)
+		}
+	}
+}

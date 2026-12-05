@@ -183,7 +183,7 @@ func (l Ledger) record(m Migration, sum string, at time.Time) (ddl.Statement, er
 // checksum of the script that ran, and when. A row the migrator wrote also
 // says what kind of row it is and where it stands in the ledger's order; a row
 // Apply or Adopt wrote, or one read from a ledger an earlier release created,
-// is a RowMigration with a zero Seq, Generation and Effect.
+// is a RowMigration with a zero Seq, Generation and Effect and no Detail.
 type AppliedMigration struct {
 	Owner, Name, Checksum string
 	// AppliedAt is when Apply recorded the migration, in UTC, to the
@@ -203,6 +203,11 @@ type AppliedMigration struct {
 	// Effect is a change row's effect on code that does not know it; empty
 	// for every other row.
 	Effect Effect
+	// Detail is what the row's change did, in one line starting with the
+	// object's path, as the row that recorded it wrote it: what an older
+	// release refused by a breaking change names it by. Empty for a row
+	// written without one.
+	Detail string
 }
 
 // appliedAtLayout is how the ledger writes applied_at: text, in UTC, the
@@ -226,14 +231,21 @@ const appliedAtLayout = time.RFC3339Nano
 // It takes no lock: a row commits with its migration, so a concurrent Apply
 // shows each migration as either applied or not, never half.
 func (l Ledger) Applied(ctx context.Context, conn *sql.Conn) ([]AppliedMigration, error) {
+	return l.applied(ctx, conn)
+}
+
+// applied is Applied on q, a connection or a transaction: Auto reads the
+// ledger inside the transaction its plan reads the catalogue in, so both are
+// one moment of the database.
+func (l Ledger) applied(ctx context.Context, q execQuerier) ([]AppliedMigration, error) {
 	if l.dialect == nil {
 		return nil, fmt.Errorf("%w: a zero Ledger; use NewLedger", ErrNoLedgerDialect)
 	}
-	ok, err := l.exists(ctx, conn)
+	ok, err := l.exists(ctx, q)
 	if err != nil || !ok {
 		return []AppliedMigration{}, err
 	}
-	return l.rows(ctx, conn)
+	return l.rows(ctx, q)
 }
 
 // AppliedDB pins one connection from db and runs Applied on it.
@@ -247,19 +259,26 @@ func (l Ledger) AppliedDB(ctx context.Context, db *sql.DB) ([]AppliedMigration, 
 }
 
 // exists reports whether the ledger table is there, asked of each engine's
-// catalogue. Postgres resolves the quoted name through the search path, as
-// every other ledger statement does; MySQL looks in the current database;
-// SQLite in the main schema.
-func (l Ledger) exists(ctx context.Context, conn *sql.Conn) (bool, error) {
-	var found bool
-	var err error
+// catalogue on q, a connection or a transaction. Postgres resolves the quoted
+// name through the search path, as every other ledger statement does; MySQL
+// looks in the current database; SQLite in the main schema.
+func (l Ledger) exists(ctx context.Context, q execQuerier) (bool, error) {
+	var query, arg string
 	switch render.DialectName(l.dialect) {
 	case render.DialectPostgres:
-		err = conn.QueryRowContext(ctx, "SELECT to_regclass($1) IS NOT NULL", l.table.Qualified(l.dialect)).Scan(&found)
+		query, arg = "SELECT to_regclass($1) IS NOT NULL", l.table.Qualified(l.dialect)
 	case render.DialectMySQL:
-		err = conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)", l.table.Name).Scan(&found)
+		query, arg = "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)", l.table.Name
 	default:
-		err = conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", l.table.Name).Scan(&found)
+		query, arg = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", l.table.Name
+	}
+	var found bool
+	rows, err := q.QueryContext(ctx, query, arg)
+	if err == nil {
+		if rows.Next() {
+			err = rows.Scan(&found)
+		}
+		err = errors.Join(err, rows.Err(), rows.Close())
 	}
 	if err != nil {
 		return false, fmt.Errorf("migrate: does the ledger %s exist: %w", l.table.Name, err)
@@ -277,7 +296,7 @@ func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration,
 	}
 	var o, n, s, a string
 	var seq, gen *int64
-	var kind, effect *string
+	var kind, effect, detail *string
 	cols := []sqlb.Binding{
 		sqlb.Bind(sqlb.Col[string](l.table, colOwner), &o),
 		sqlb.Bind(sqlb.Col[string](l.table, colName), &n),
@@ -295,6 +314,9 @@ func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration,
 	}
 	if present[colEffect] {
 		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.table, colEffect), &effect))
+	}
+	if present[colDetail] {
+		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.table, colDetail), &detail))
 	}
 	q, err := sqlb.NewSelect(l.dialect).Columns(cols...).From(l.table).Build()
 	if err != nil {
@@ -318,6 +340,9 @@ func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration,
 		}
 		if effect != nil {
 			r.Effect = Effect(*effect)
+		}
+		if detail != nil {
+			r.Detail = *detail
 		}
 		out = append(out, r)
 		return nil

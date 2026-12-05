@@ -1,0 +1,197 @@
+# `catalog` — what a live database has
+
+```go
+import "github.com/ubgo/sqlb/catalog"
+```
+
+Reads the tables a caller names from a live database: their columns with type, nullability, default, identity, generated expression, collation and comment; their primary key, their indexes with key order, predicate and validity, their foreign keys and checks with whether they are validated; the objects that depend on them; their comment and estimated rows; and the extensions the database has. Beside the readers are the comparers that judge a declared default, partial-index predicate or collation against what a catalogue reported, because no two engines print one alike.
+
+It exists so the tools that compare declared tables with a database read that database one way. `contrib/vet` checks a library's tables at boot and `contrib/migrate` will plan the changes that bring a database to its definitions; a contrib module never depends on a sibling, so the readers live here, in the root, and both import them. They moved here from `contrib/vet`, which now reads through this package and keeps no SQL of its own.
+
+## Contents
+
+- [Setup](#setup)
+- [Reading the tables you own](#reading-the-tables-you-own)
+- [What a snapshot holds](#what-a-snapshot-holds)
+- [What each engine reads](#what-each-engine-reads)
+- [Reading a whole database](#reading-a-whole-database)
+- [Comparing a default](#comparing-a-default)
+- [Comparing a partial index's predicate](#comparing-a-partial-indexs-predicate)
+- [Comparing a collation](#comparing-a-collation)
+- [Comparing types, key orders and references](#comparing-types-key-orders-and-references)
+- [Errors](#errors)
+- [Where it sits](#where-it-sits)
+
+## Setup
+
+Every snippet on this page uses these declarations.
+
+```go
+import (
+	"context"
+	"database/sql"
+
+	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/dialect/postgres"
+)
+
+// Supplied by the caller in the snippets below.
+var (
+	ctx = context.Background()
+	db  *sql.DB              // a pool; a *sql.Conn or *sql.Tx works the same
+	d   = postgres.Dialect{} // which catalogue to ask
+)
+
+// Anything with QueryContext reads: the pool, a pinned connection, or the
+// transaction a migration applies its change in.
+var q catalog.Querier = db
+```
+
+## Reading the tables you own
+
+```go
+snap, err := catalog.Read(ctx, q, d, []string{"orders", catalog.Key("shop", "widgets")})
+orders, ok := snap.Tables["orders"]          // ok is false when the database lacks it
+widgets := snap.Tables["shop.widgets"]        // the key is the name exactly as given
+```
+
+`catalog.Read` reads only the names it is given, so a check or a migration that reads its own tables never inspects anybody else's. Each name is `table`, meaning the connection's default schema, or `schema.table`, the first dot separating the two; `catalog.Key(schema, name)` builds one. The engine is chosen by the dialect's name: Postgres, SQLite and MySQL are read, and any other dialect is an error.
+
+The `catalog.Snapshot` it returns holds `DefaultSchema`, the connection's (`current_schema()` on Postgres, `DATABASE()` on MySQL, `main` on SQLite), `Tables`, one entry per name the database has, keyed by that name, and `Extensions`. A name the database does not have is absent, never an empty table. Two names for one table, `orders` and `public.orders`, are both answered from one read.
+
+Each `catalog.Table` holds `Schema` and `Name` as found, so a bare name reads back qualified, then `Comment`, `EstimatedRows`, `Columns`, `PrimaryKey`, `PrimaryKeyName`, `Indexes`, `EngineIndexes`, `InvalidIndexes`, `ForeignKeys`, `Checks`, `NotValid` and `Dependents`. Each `catalog.Column` holds `Name`, `Type`, `ColumnType`, `Nullable`, `Default`, `Comment`, `Identity`, `Generated`, `Collation` and `CollationVisible`.
+
+On a `*sql.Tx` the read sees what that transaction sees, which is what a migration needs when it reads, decides and changes a table in one transaction.
+
+## What a snapshot holds
+
+- **Columns** in the table's own order. `Type` is the engine's spelling, lower-cased: `information_schema.columns.data_type` on Postgres and MySQL, the declared type on SQLite. `ColumnType` is the type with its length, precision and array marker: Postgres's `format_type`, `character varying(20)` or `integer[]` where `Type` is `character varying` or `array`, and MySQL's `column_type`, `varchar(255)` where `Type` is `varchar`; it is empty on SQLite, whose `Type` is the declaration and already carries it.
+- **Defaults** as SQL text, `nil` for none. Postgres and SQLite report SQL already; MySQL reports a literal's value unquoted, so it is quoted here (`it's` reads as `'it''s'`), and an expression default (`DEFAULT_GENERATED`) is kept as MySQL prints it. Compare them by meaning, with [`CompareDefault`](#comparing-a-default), never as strings.
+- **Nullability**, the engine's. SQLite lets a primary-key column hold NULL unless it is declared NOT NULL, the table is `STRICT` or `WITHOUT ROWID`, or the key is the rowid itself, so a `TEXT PRIMARY KEY` and an `INTEGER PRIMARY KEY DESC` read as nullable. Postgres and MySQL make every key column NOT NULL.
+- **The primary key** as its columns in key order, `nil` for none, and on Postgres its constraint's name in `PrimaryKeyName` (`widgets_pkey`), which a table rename keeps and a migrator renames with the table. It is empty on MySQL, whose key is always `PRIMARY`, on SQLite, which names none, and for a table without a key.
+- **Indexes** on plain columns, as `schema.Index` values, without the primary key's own. Each carries `Orders` (direction for every key, and the NULLS placement on Postgres, which records one for every key) and a partial index's predicate in `Where` exactly as the engine prints it (SQLite keeps the text it was created with). An `INCLUDE` column is not a key column and is not listed. An index with an expression key is not among them, because `schema.Index` has no place for one; it is named in `EngineIndexes`. MySQL's index for each foreign key is read like any other.
+- **Foreign keys** as `schema.ForeignKey` values with `RefTable` always `schema.table`. On SQLite a key written `REFERENCES t` with no column list names `t`'s primary key, and SQLite reports the referenced column as NULL, so `t`'s key is read to fill `RefColumns`, even when `t` was not named. SQLite reports no foreign-key names.
+- **Identity and generated columns.** `Identity` is a `schema.IdentityKind`: a Postgres identity's `ALWAYS` or `BY DEFAULT`, and `BY DEFAULT` for a MySQL `AUTO_INCREMENT`. `Generated` is a `schema.Generated` with the expression as the engine prints it (`(price * 2)` on Postgres, ``(`price` * 2)`` on MySQL) and whether it is stored. A Postgres identity column reads `NOT NULL` whether or not its definition said so, which is what `schema` describes for one; a generated column has no `Default`.
+- **Collations.** `Collation` is the collation the column has, empty for a type that takes none: on Postgres always `schema.name`, a column on the database default included as `pg_catalog.default`; on MySQL the collation's name, which has no schema. `CollationVisible` is whether Postgres finds that collation by its bare name through the connection's `search_path`. Compare a declared one with [`SameCollation`](#comparing-a-collation).
+- **Comments** on the table and each column, empty for none, and **`EstimatedRows`**, the engine's estimate (`reltuples`, MySQL's `table_rows`), for a message about how long a change may take and never for a decision. It is `-1` where there is none: on SQLite, for a Postgres table never vacuumed or analysed, and for a MySQL view.
+- **Engine indexes and invalid indexes.** An index with an expression key is named in `EngineIndexes`, as `schema.EngineIndexRef` values, which is how a declaration's engine index finds it. `InvalidIndexes` names every index Postgres has not finished building, each a `catalog.InvalidIndex` with `Ready` true when writes still maintain it: a failed `CREATE INDEX CONCURRENTLY` leaves one behind under its name, and an index created `ON ONLY` a partitioned table is one until its partitions' indexes are attached. An invalid index is still listed where its shape puts it, because its name is taken.
+- **Checks and validation.** `Checks` are `schema.Check` values with the predicate as the engine prints it (`(weight > 0)`). `NotValid` names, in order, every check and foreign key waiting for its validation: one added `NOT VALID` whose `VALIDATE` has not run, so a migration validates it rather than adding it again. A constraint declared `NOT ENFORCED` (Postgres 18) is never in it: Postgres stores one as not validated but refuses to validate it (`cannot validate NOT ENFORCED constraint`, measured on 18.7), so it waits for nothing. `conenforced` exists only from 18, so it is read through the row's JSON, absent and counted as enforced on 17, in one query for both.
+- **Dependents**, the objects that use the table or one of its columns, each a `catalog.Dependent` with the `Column` it uses (empty for the table as a whole), its `Kind` (a `catalog.DependentKind`), the `Table` it belongs to as `schema.table` and its `Name`. The kinds are `catalog.DependentView`, `catalog.DependentIndex` (including the index behind a primary key, unique or exclusion constraint), `catalog.DependentCheck` and `catalog.DependentForeignKey`, which is how a foreign key from a table nobody named is seen. Postgres drops an index or check on a dropped column silently and refuses the drop while a view or another table's foreign key uses it, so a migration reads these before it drops anything. A generated column is not listed: Postgres refuses to drop a column one uses, naming it.
+- **Extensions**, on Postgres, every installed extension by name as a `catalog.Extension` with its `Schema` and `Version`, whatever tables were named.
+
+Every catalogue read names the rows it means. Postgres 18 keeps each NOT NULL as a `pg_constraint` row of `contype 'n'`, so the foreign-key read says `contype = 'f'`, the check read `contype = 'c'`, and the dependents read lists the constraint kinds it means.
+
+```go
+live := snap.Tables["orders"]
+for _, ix := range live.InvalidIndexes {
+	_ = ix.Name // drop it and build it again; ix.Ready says how far the failed build got
+}
+for _, dep := range live.Dependents {
+	_ = dep.Kind == catalog.DependentView // a view on dep.Column blocks dropping it
+}
+citext, installed := snap.Extensions["citext"]
+_, _ = citext.Schema, installed
+```
+
+## What each engine reads
+
+| Read | Postgres | MySQL | SQLite |
+|---|---|---|---|
+| columns, keys, indexes, foreign keys | yes | yes | yes |
+| expression indexes by name | yes | yes | yes |
+| identity, generated, collation | yes | yes | phase 2 |
+| comments | yes | yes | none to read |
+| estimated rows | yes | yes | none to read |
+| checks | yes | yes | phase 2 |
+| index validity, `NOT VALID` | yes | none to read | none to read |
+| dependents | yes | phase 2 | phase 2 |
+| extensions | yes | none to read | none to read |
+
+The phase 2 reads are not cheap. On SQLite a check, a collation and a generated expression exist only in the `CREATE TABLE` text in `sqlite_master`, which would have to be parsed, and a generated column is not listed at all, because `pragma_table_info` leaves it out. On MySQL a table's dependents are views (`information_schema.view_table_usage`) and the foreign keys other tables point at it; the first phase of `contrib/migrate` refuses every drop on MySQL, the one change that needs them. A field an engine does not read is its zero value there.
+
+## Reading a whole database
+
+```go
+names, err := catalog.Tables(ctx, q, d) // every user table, each as "schema.table"
+all, err := catalog.Read(ctx, q, d, names)
+```
+
+`catalog.Tables` lists every user table in every user schema. On Postgres and MySQL it is what `information_schema.columns` lists, so it includes views and leaves out a table the connecting role has no privilege on; on SQLite it is every table in `main`. It is for a check that reads a whole database, `contrib/vet`'s catalogue; a migration names its own tables and never calls it.
+
+## Comparing a default
+
+```go
+switch catalog.CompareDefault(declared, live.Default) { // declared is a schema.Column
+case catalog.DefaultsEqual:
+case catalog.DefaultsDiffer:    // a default on one side only, or two literals that differ
+case catalog.DefaultsMayDiffer: // an expression the engine reprinted; for a person to look at
+}
+```
+
+`catalog.CompareDefault` compares a described column's default with the catalogue's by meaning, because each engine prints the same default its own way, all measured: Postgres prints `-5` as `'-5'::integer` and `'active'` as `'active'::text`; MySQL prints `TRUE` as `1` and `2.5` on a `DECIMAL(10,2)` as `2.50`; SQLite returns the text as written. A literal is reduced to its value and compared as one: numbers numerically, booleans as 1 and 0, strings exactly, and two times as instants. A column that stores JSON (the portable JSON type, or a raw `json` or `jsonb`) compares two strings as JSON values, because Postgres reprints a `jsonb` default normalised. An expression is reduced to a normalised spelling, and two that still differ are `catalog.DefaultsMayDiffer`, never `catalog.DefaultsDiffer`, since an engine's reprinting is not a documented format. The result is a `catalog.DefaultVerdict`.
+
+`catalog.HasDefault(text)` says whether a default's text sets a value: the empty text and NULL however wrapped or cast (`NULL::text`) do not.
+
+## Comparing a partial index's predicate
+
+```go
+cmp := catalog.PredicatesOn(ctx, tx, d) // tx is a *sql.Tx, or anything that is a sqlb.DBTX
+match, why := cmp(table, declared.Where, live.Where)
+```
+
+A `catalog.PredicateComparer` takes the table the index is on (a `schema.Table`, of which only `Schema` and `Name` are read), the declared predicate and the live one, and returns a `catalog.PredicateMatch`: `catalog.PredicateSame`, `catalog.PredicateDifferent`, or `catalog.PredicateNotCompared` with the reason.
+
+Both texts are first put in a normal form that only removes what the engines ignore: runs of white space, case outside quotes, quotes an identifier does not need, and parentheses around the whole. Equal normal forms are the same on every engine. When they differ:
+
+- **Postgres** reprints a predicate with parentheses and casts (`x = 'a'` comes back as `(x = 'a'::text)`), so `catalog.PredicatesOn` asks it. In a savepoint of the transaction it is given, it creates a temporary view over the table for each predicate, compares the two definitions `pg_get_viewdef` prints, and rolls back to the savepoint, which also recovers the transaction when Postgres refused a view. So a migration compares on the transaction its change runs in, behind a connection pooler and in a dry run, and the transaction carries on as it was. It must be a transaction: given a pool, the savepoint is refused and the answer is not compared, saying so.
+- **SQLite** keeps the text it was created with, so unequal normal forms are different.
+- **Anything else**, and `catalog.PredicatesByText` with no database at all, answers not compared, never the same.
+
+Two spellings of one condition the normal form does not join, `a = 1` against `1 = a`, are different definitions on both engines, even if equivalent.
+
+## Comparing a collation
+
+```go
+same := catalog.SameCollation(declared.Collation, live) // declared is a schema.Column, live a catalog.Column
+```
+
+A declaration and the catalogue spell one collation differently. `pg.ColumnCollate("widgets_ci")` describes `widgets_ci`, the name found through `search_path`, and `pg.ColumnCollation` describes `schema.name`; Postgres always reports `schema.name`. `catalog.SameCollation` compares both in the qualified form: a declared name is live's collation when it equals live's qualified name, or when it equals live's bare name and live's collation is visible, the one Postgres would find by that bare name. So the same name in two schemas is told apart by which one the path finds, and a bare name holding a dot, a libc collation's `en_US.utf8`, is never split. MySQL's collation names have no schema and are compared without case. An empty declared collation is always the same: a definition that states none takes the table's or the database's default and is not judged.
+
+## Comparing types, key orders and references
+
+```go
+switch catalog.CompareType(engine, declared, live) { // engine is render.DialectName(d); declared a schema.Column, live a catalog.Column
+case catalog.TypeDiffers:
+	// the column is not the type its DDL creates
+case catalog.TypeSame, catalog.TypeNotCompared:
+}
+switch catalog.Widening(engine, declared, live) {
+case catalog.WidensInPlace: // a longer varchar: only the catalogue changes
+case catalog.WidensWithRewrite: // integer to bigint: every row is rewritten
+case catalog.NotWidening: // a narrowing or a conversion; values may not fit
+}
+wantKeys, haveKeys := catalog.OrderDifference(declaredIndex, liveIndex) // nil, nil when nothing differs
+sameTable := catalog.SameReference(fk.RefTable, liveFK.RefTable, snap.DefaultSchema)
+sameAction := catalog.NormalAction(fk.OnDelete) == liveFK.OnDelete
+```
+
+The parts of a declared table that are names and spellings rather than expressions are compared here, so `contrib/vet`, which reports a difference, and `contrib/migrate`, which must tell an object it may adopt from one whose shape differs, give the same answer.
+
+- `CompareType` returns a `TypeVerdict` for a declared type, portable or a raw spelling. It is strict, because the question is whether the column is the type the DDL created: a `timestamp` is not a `timestamptz`, a `json` is not a `jsonb`, a `varchar(20)` is not a `varchar(40)` and an unconstrained `numeric` is not a `numeric(10,2)`. On Postgres the declared spelling and the catalogue's `format_type` (in `Column.ColumnType`, which carries the length, precision and array marker `data_type` leaves out) are parsed against one closed table of built-in types and their aliases, so `int4` is `integer`, `VARCHAR(20)` is `character varying(20)`, `numeric(10)` is `numeric(10,0)` and `int[]` is `integer[]`; a type outside the table, an enum or an extension's type, is the same only when it is spelled as `format_type` prints it, compared without case or spaces. A raw spelling is compared like a portable one, so an `integer` declared over a live `bigint` differs. MySQL compares with `column_type` (where `BOOLEAN` is `tinyint(1)`), and SQLite with the declared type it keeps. `TypeSame` and `TypeDiffers` are the answers; `TypeNotCompared` is a declaration with no type, an engine with no spelling table, or a MySQL raw spelling that is not the one `column_type` prints, for which there is no MySQL spelling table yet, and is never a difference.
+- `Widening` says whether changing a column from its live type to the declared one keeps every value, as a `TypeWidening`, from a closed table that is Postgres's alone: `WidensInPlace` for a longer `varchar`, `varchar` to `text`, or a `numeric` of greater precision and the same scale or unconstrained, which change only the catalogue; `WidensWithRewrite` for a wider integer (`smallint` or `integer` to a wider one), which rewrites every row; `NotWidening` for anything else, a narrowing, a conversion, an array, a type outside the table or the same type. Each widening is executed on Postgres 17 and 18 and its cost read from the table's file node, which a rewrite moves.
+- `OrderDifference` compares an index's key orders when the declaration states them, an unstated direction being ascending and an unstated `NULLS` placement Postgres's default for the direction; the placement is judged only where the catalogue reports one. It returns each differing key as declared and as the database has it (`name DESC NULLS LAST`).
+- `SameReference` tells whether a declared foreign key's referenced table, bare or qualified, is the one the catalogue reports as `schema.table`, a bare name meaning the connection's default schema.
+- `NormalAction` spells a referential action as the catalogues do, upper case, with an unstated one as `NO ACTION`, so actions compare by equality.
+
+## Errors
+
+- A dialect with no reader fails `Read` and `Tables` with `render.ErrUnsupportedDialect`, naming the engine.
+- A Postgres foreign key with a referential action letter this package has no name for fails with `catalog.ErrUnknownAction`, rather than being read as another action.
+- A column whose identity or generated kind this package has no name for fails with `catalog.ErrUnknownColumnKind`, rather than being read as an ordinary column.
+- Every database error is returned, wrapped: a refused query, a row that fails mid-read, and a `Close` that fails. Nothing reads as an empty table because a query failed.
+
+## Where it sits
+
+`catalog` imports the standard library, `render` (the dialect's name and placeholders), `schema` (the index, key and foreign-key shapes a description already uses) and `exec` (for `DBTX`, which `sqlb.DBTX` aliases). It never imports the root, and never a driver. Its queries are each engine's own catalogue SQL, chosen by the dialect's name; it builds no statement for a caller, so the rule that the core holds only universal SQL, which is about the constructs a caller writes, is not what decides where it lives. The rule that does is that no contrib module depends on a sibling. It stays out of the root facade, as `scan`, `schema` and `ddl` do: its `Table`, `Column`, `Read` and `Key` would collide with, or read as, the query builder's `sqlb.Table` and `sqlb.Col`.
+
+Every field a `Snapshot` holds is placed, per engine, against the engine case that reads it on a real server or the reason none can, by `TestSnapshot_EveryFieldIsRead`, so a new field fails the build until its read is proved.

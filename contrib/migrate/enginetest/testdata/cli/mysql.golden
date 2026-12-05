@@ -1,0 +1,276 @@
+# a fresh database, release 1
+
+$ migrate status
+exit 0
+acme/widgets generation 1, recorded 0
+  applied: 0 rows
+  pending: table "cli_widgets": create table, 2 columns, 1 indexes
+acme/orders generation 1, recorded 0
+  applied: 0 rows
+  pending: table "cli_orders": create table, 2 columns
+
+$ migrate status --strict
+exit 1
+acme/widgets generation 1, recorded 0
+  applied: 0 rows
+  pending: table "cli_widgets": create table, 2 columns, 1 indexes
+acme/orders generation 1, recorded 0
+  applied: 0 rows
+  pending: table "cli_orders": create table, 2 columns
+
+$ migrate plan
+exit 0
+acme/widgets generation 1
+  table "cli_widgets": create table, 2 columns, 1 indexes
+    CREATE TABLE `cli_widgets` (`id` BIGINT NOT NULL, `name` VARCHAR(100) NOT NULL, PRIMARY KEY (`id`))
+    CREATE INDEX `cli_widgets_by_name` ON `cli_widgets` (`name`)
+acme/orders generation 1
+  table "cli_orders": create table, 2 columns
+    CREATE TABLE `cli_orders` (`id` BIGINT NOT NULL, `widget_id` BIGINT NOT NULL, PRIMARY KEY (`id`), CONSTRAINT `cli_orders_widget_fk` FOREIGN KEY (`widget_id`) REFERENCES `cli_widgets` (`id`))
+
+$ migrate plan --format json
+exit 0
+{
+  "changes": [
+    {
+      "owner": "acme/widgets",
+      "kind": "create table",
+      "object": "table \"cli_widgets\"",
+      "effect": "additive",
+      "generation": 1,
+      "detail": "create table, 2 columns, 1 indexes",
+      "statements": [
+        {
+          "sql": "CREATE TABLE `cli_widgets` (`id` BIGINT NOT NULL, `name` VARCHAR(100) NOT NULL, PRIMARY KEY (`id`))",
+          "transactional": true
+        },
+        {
+          "sql": "CREATE INDEX `cli_widgets_by_name` ON `cli_widgets` (`name`)",
+          "transactional": true
+        }
+      ]
+    },
+    {
+      "owner": "acme/orders",
+      "kind": "create table",
+      "object": "table \"cli_orders\"",
+      "effect": "additive",
+      "generation": 1,
+      "detail": "create table, 2 columns",
+      "statements": [
+        {
+          "sql": "CREATE TABLE `cli_orders` (`id` BIGINT NOT NULL, `widget_id` BIGINT NOT NULL, PRIMARY KEY (`id`), CONSTRAINT `cli_orders_widget_fk` FOREIGN KEY (`widget_id`) REFERENCES `cli_widgets` (`id`))",
+          "transactional": true
+        }
+      ]
+    }
+  ]
+}
+
+$ migrate sql --owner acme/widgets
+exit 0
+-- migrate.Auto runs each change below in a transaction of its own, with its ledger row.
+
+-- acme/widgets generation 1: table "cli_widgets": create table, 2 columns, 1 indexes
+CREATE TABLE `cli_widgets` (`id` BIGINT NOT NULL, `name` VARCHAR(100) NOT NULL, PRIMARY KEY (`id`));
+CREATE INDEX `cli_widgets_by_name` ON `cli_widgets` (`name`);
+
+$ migrate drift
+exit 1
+acme/widgets: differs: table "cli_widgets": create table, 2 columns, 1 indexes
+acme/orders: differs: table "cli_orders": create table, 2 columns
+
+$ migrate apply
+exit 0
+applied 2 changes:
+acme/widgets generation 1
+  table "cli_widgets": create table, 2 columns, 1 indexes
+    CREATE TABLE `cli_widgets` (`id` BIGINT NOT NULL, `name` VARCHAR(100) NOT NULL, PRIMARY KEY (`id`))
+    CREATE INDEX `cli_widgets_by_name` ON `cli_widgets` (`name`)
+acme/orders generation 1
+  table "cli_orders": create table, 2 columns
+    CREATE TABLE `cli_orders` (`id` BIGINT NOT NULL, `widget_id` BIGINT NOT NULL, PRIMARY KEY (`id`), CONSTRAINT `cli_orders_widget_fk` FOREIGN KEY (`widget_id`) REFERENCES `cli_widgets` (`id`))
+
+# release 1 applied
+
+$ migrate status --strict --format json
+exit 0
+{
+  "owners": [
+    {
+      "owner": "acme/widgets",
+      "generation": 1,
+      "recorded": 1,
+      "newer": false,
+      "breaking": [],
+      "unknown": [],
+      "applied": [
+        {
+          "name": "change/1",
+          "kind": "change",
+          "seq": 1,
+          "generation": 1,
+          "effect": "additive",
+          "detail": "table \"cli_widgets\": create table, 2 columns, 1 indexes",
+          "checksum": "9997ed87c3e465f163de96077afbe8df221b3d8d4d1e7b2faf26bd52cf90963e",
+          "applied_at": "2026-12-05T09:00:00Z"
+        },
+        {
+          "name": "state/2",
+          "kind": "state",
+          "seq": 2,
+          "generation": 1,
+          "detail": "state: 1 tables",
+          "checksum": "d1:3531cb2c536143f5dc02017abd60fb240a901d17d363f4574c5b7d53f3252f1c",
+          "applied_at": "2026-12-05T09:00:00Z"
+        }
+      ],
+      "adopting": [],
+      "changed": [],
+      "pending": [],
+      "findings": []
+    },
+    {
+      "owner": "acme/orders",
+      "generation": 1,
+      "recorded": 1,
+      "newer": false,
+      "breaking": [],
+      "unknown": [],
+      "applied": [
+        {
+          "name": "change/3",
+          "kind": "change",
+          "seq": 3,
+          "generation": 1,
+          "effect": "additive",
+          "detail": "table \"cli_orders\": create table, 2 columns",
+          "checksum": "a18f829300f926c62dc0da33f8c006597a4f0ac9267442ff63f5b38cacf7bee8",
+          "applied_at": "2026-12-05T09:00:00Z"
+        },
+        {
+          "name": "state/4",
+          "kind": "state",
+          "seq": 4,
+          "generation": 1,
+          "detail": "state: 1 tables",
+          "checksum": "d1:32afa4366a00f35ecc792dc614aa1d6edcd7a91729a9466047eec94e4f8ce914",
+          "applied_at": "2026-12-05T09:00:00Z"
+        }
+      ],
+      "adopting": [],
+      "changed": [],
+      "pending": [],
+      "findings": []
+    }
+  ]
+}
+
+$ migrate drift
+exit 0
+no drift
+
+$ migrate plan --owner acme/orders
+exit 0
+nothing to apply
+
+$ migrate apply
+exit 0
+applied nothing
+
+# release 2 adds widgets.color
+
+$ migrate status --strict --owner acme/widgets
+exit 1
+acme/widgets generation 2, recorded 1
+  applied: 2 rows
+  pending: table "cli_widgets" column "color": add column, nullable
+
+$ migrate sql
+exit 0
+-- migrate.Auto runs each change below in a transaction of its own, with its ledger row.
+
+-- acme/widgets generation 2: table "cli_widgets" column "color": add column, nullable
+ALTER TABLE `cli_widgets` ADD COLUMN `color` VARCHAR(255);
+
+$ migrate apply --format json
+exit 0
+{
+  "applied": [
+    {
+      "owner": "acme/widgets",
+      "kind": "add column",
+      "object": "table \"cli_widgets\" column \"color\"",
+      "effect": "additive",
+      "generation": 2,
+      "detail": "add column, nullable",
+      "statements": [
+        {
+          "sql": "ALTER TABLE `cli_widgets` ADD COLUMN `color` VARCHAR(255)",
+          "transactional": true
+        }
+      ]
+    }
+  ],
+  "adopted": [],
+  "findings": [],
+  "older": []
+}
+
+$ migrate status
+exit 0
+acme/widgets generation 2, recorded 2
+  applied: 4 rows
+acme/orders generation 1, recorded 1
+  applied: 2 rows
+
+# a column no definition declares, added by hand
+
+$ migrate drift
+exit 1
+acme/widgets: left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place
+
+$ migrate drift --format json
+exit 1
+{
+  "changes": [],
+  "findings": [
+    {
+      "owner": "acme/widgets",
+      "object": "table \"cli_widgets\" column \"legacy_note\"",
+      "refused": false,
+      "message": "the database has this column and no definition declares it; left in place"
+    }
+  ]
+}
+
+# release 3 adds widgets.sku NOT NULL with no default, which is refused
+
+$ migrate plan
+exit 2
+stderr: migrate: refused, nothing changed for acme/widgets:
+stderr:   table "cli_widgets" column "sku": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
+
+$ migrate status --strict
+exit 2
+acme/widgets generation 3, recorded 2
+  applied: 4 rows
+  refused: table "cli_widgets" column "sku": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
+  left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place
+  apply would stop here: migrate: refused, nothing changed for acme/widgets
+acme/orders generation 1, recorded 1
+  applied: 2 rows
+
+$ migrate drift
+exit 2
+acme/widgets: refused: table "cli_widgets" column "sku": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
+acme/widgets: left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place
+
+$ migrate apply
+exit 2
+applied nothing
+acme/widgets: refused: table "cli_widgets" column "sku": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
+acme/widgets: left in place: table "cli_widgets" column "legacy_note": the database has this column and no definition declares it; left in place
+stderr: migrate: refused, nothing changed for acme/widgets:
+stderr:   table "cli_widgets" column "sku": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
+

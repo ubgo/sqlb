@@ -14,9 +14,10 @@ import (
 
 // facadeLayers are the layers the root promises to re-export in full.
 //
-// scan and schema are absent on purpose. schema.Table collides with expr.Table
-// and scan.One with the binding API's One, so re-exporting them would mean
-// renaming somebody's type to fit through a facade. Both are imported directly.
+// scan, schema, ddl and catalog are absent on purpose. schema.Table and
+// catalog.Table collide with expr.Table and scan.One with the binding API's
+// One, so re-exporting them would mean renaming somebody's type to fit through
+// a facade. Each is imported directly.
 var facadeLayers = []string{"render", "expr", "stmt", "exec", "bind"}
 
 // exportsOf returns every exported package-level name declared in a directory.

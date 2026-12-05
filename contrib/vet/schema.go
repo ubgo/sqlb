@@ -3,7 +3,6 @@ package vet
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/constant"
@@ -13,6 +12,10 @@ import (
 
 	"golang.org/x/tools/go/packages"
 
+	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/dialect/mysql"
+	"github.com/ubgo/sqlb/dialect/postgres"
+	"github.com/ubgo/sqlb/dialect/sqlite"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
 )
@@ -64,10 +67,7 @@ type Catalogue map[string]map[string]CatalogueColumn
 // CatalogueKey is the key a Catalogue stores a table under: the bare name
 // when schemaName is empty, otherwise "schemaName.name".
 func CatalogueKey(schemaName, name string) string {
-	if schemaName == "" {
-		return name
-	}
-	return schemaName + "." + name
+	return catalog.Key(schemaName, name)
 }
 
 // add stores one column under the table's qualified key and, for a table in
@@ -91,12 +91,14 @@ type CatalogueColumn struct {
 	Nullable bool
 	// Default is the column's default as SQL text, nil for none. Postgres and
 	// SQLite report it as SQL already; MySQL reports a literal's value
-	// unquoted, which ReadCatalogue quotes so every engine's is SQL. Compare
-	// by meaning with CompareTables, never by string: see defaults.go.
+	// unquoted, which the reader quotes so every engine's is SQL. Compare by
+	// meaning with CompareTables, never by string: see catalog.CompareDefault.
 	Default *string
-	// ColumnType is MySQL's column_type, the type with its length and
-	// precision, varchar(255) where Type is varchar; empty on the other
-	// engines, whose Type already carries what CompareTables needs.
+	// ColumnType is the type with its length, precision and array marker,
+	// which CompareTables compares: Postgres's format_type, character
+	// varying(20) where Type is character varying, and MySQL's column_type,
+	// varchar(255) where Type is varchar; empty on SQLite, whose Type is the
+	// declaration and already carries it.
 	ColumnType string
 }
 
@@ -239,141 +241,61 @@ func tableLiterals(pkg *packages.Package) map[types.Object]tableLit {
 	return out
 }
 
-// The catalogue queries. Each reads every user schema, not only the default
-// one, and flags the default so Catalogue.add can store it under both keys.
-// Postgres's information_schema shows only columns the connecting role can
-// access, so a role without privileges on a table sees it as missing; the
-// system schemas, and pg_toast and the pg_temp_N schemas, are excluded by
-// prefix rather than by LIKE so no escape character is involved.
-const (
-	pgCatalogueQuery = `SELECT table_schema, table_name, column_name, lower(data_type), is_nullable = 'YES', table_schema = current_schema(), column_default, '', ''
-		FROM information_schema.columns
-		WHERE table_schema <> 'information_schema' AND left(table_schema, 3) <> 'pg_'
-		ORDER BY table_schema, table_name, ordinal_position`
-	mysqlCatalogueQuery = `SELECT table_schema, table_name, column_name, lower(data_type), is_nullable = 'YES', table_schema = DATABASE(), column_default, extra, lower(column_type)
-		FROM information_schema.columns
-		WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
-		ORDER BY table_schema, table_name, ordinal_position`
-	// sqliteTablesQuery reads strict and wr (WITHOUT ROWID) from
-	// pragma_table_list, SQLite 3.37 or later, because both decide whether a
-	// primary-key column may hold NULL.
-	sqliteTablesQuery  = `SELECT name, "strict", wr FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'`
-	sqliteColumnsQuery = `SELECT name, lower(type), "notnull", pk, dflt_value FROM pragma_table_info(?)`
-	// sqlitePKIndexQuery counts the index SQLite made for a primary key. A
-	// rowid table's key has one unless the key is the rowid itself, which is
-	// the one case SQLite enforces NOT NULL without being told.
-	sqlitePKIndexQuery = `SELECT count(*) FROM pragma_index_list(?) WHERE origin = 'pk'`
-	// sqliteMainSchema is the schema name of SQLite's own database file.
-	sqliteMainSchema = "main"
-)
-
-// ReadCatalogue reads every user table's columns from the database, in every
-// user schema. dialect is render.DialectPostgres, render.DialectSQLite or
-// render.DialectMySQL; the query is the engine's own catalogue.
+// ReadCatalogue reads every user table's columns, in every user schema: the
+// tables catalog.Tables lists, read by catalog.Read, the reader of a live
+// database that contrib/migrate shares. dialect is render.DialectPostgres,
+// render.DialectSQLite or render.DialectMySQL. Postgres's information_schema
+// shows only the columns the connecting role can access, so a table the role
+// has no privilege on reads as missing.
 func ReadCatalogue(ctx context.Context, db *sql.DB, dialect string) (Catalogue, error) {
-	switch dialect {
-	case render.DialectPostgres:
-		return readInformationSchema(ctx, db, pgCatalogueQuery, false)
-	case render.DialectMySQL:
-		return readInformationSchema(ctx, db, mysqlCatalogueQuery, true)
-	case render.DialectSQLite:
-		return readSQLite(ctx, db)
-	}
-	return nil, fmt.Errorf("sqlb vet: unknown dialect %q", dialect)
-}
-
-// readInformationSchema reads a catalogue query's rows. mysqlDefaults says
-// the default column holds MySQL's unquoted value, which is quoted by the
-// EXTRA column beside it.
-func readInformationSchema(ctx context.Context, db *sql.DB, query string, mysqlDefaults bool) (Catalogue, error) {
-	cat := Catalogue{}
-	rows, err := db.QueryContext(ctx, query)
+	snap, err := readEveryTable(ctx, db, dialect)
 	if err != nil {
-		return nil, fmt.Errorf("sqlb vet: catalogue: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var sch, t, c, typ, extra, colType string
-		var nullable, isDefault bool
-		var def sql.NullString
-		if err := rows.Scan(&sch, &t, &c, &typ, &nullable, &isDefault, &def, &extra, &colType); err != nil {
-			return nil, err
-		}
-		col := CatalogueColumn{Type: typ, Nullable: nullable, ColumnType: colType}
-		if def.Valid {
-			v := def.String
-			col.Default = &v
-			if mysqlDefaults {
-				col.Default = mysqlCatalogueDefault(&v, extra)
-			}
-		}
-		cat.add(sch, t, c, col, isDefault)
-	}
-	return cat, rows.Err()
-}
-
-// readSQLite reads SQLite's catalogue. A primary-key column's nullability is
-// SQLite's rule, not the SQL standard's: it holds NULL unless it is declared
-// NOT NULL, the table is STRICT or WITHOUT ROWID, or the key is the rowid
-// itself (https://www.sqlite.org/lang_createtable.html). Treating every key
-// column as NOT NULL, as this did until 2026-09-22, approved a Col[string] on
-// a TEXT PRIMARY KEY that can hold NULL, which fails at Scan.
-func readSQLite(ctx context.Context, db *sql.DB) (Catalogue, error) {
-	type table struct {
-		name       string
-		strict, wr bool
-	}
-	tabs, err := db.QueryContext(ctx, sqliteTablesQuery)
-	if err != nil {
-		return nil, fmt.Errorf("sqlb vet: catalogue: %w", err)
-	}
-	var tables []table
-	for tabs.Next() {
-		var t table
-		if err := tabs.Scan(&t.name, &t.strict, &t.wr); err != nil {
-			_ = tabs.Close()
-			return nil, err
-		}
-		tables = append(tables, t)
-	}
-	if err := errors.Join(tabs.Err(), tabs.Close()); err != nil {
 		return nil, err
 	}
+	return catalogueOf(snap), nil
+}
+
+// readEveryTable reads every table catalog.Tables lists, which is what
+// ReadCatalogue and ReadKeys cover. CheckTables knows its tables and reads
+// only those.
+func readEveryTable(ctx context.Context, db *sql.DB, dialect string) (catalog.Snapshot, error) {
+	d, err := engineDialect(dialect)
+	if err != nil {
+		return catalog.Snapshot{}, err
+	}
+	names, err := catalog.Tables(ctx, db, d)
+	if err != nil {
+		return catalog.Snapshot{}, err
+	}
+	return catalog.Read(ctx, db, d, names)
+}
+
+// engineDialect is the dialect catalog reads through for an engine name vet's
+// exported functions take. Any other name is an error, before anything is
+// read.
+func engineDialect(name string) (render.Dialect, error) {
+	switch name {
+	case render.DialectPostgres:
+		return postgres.Dialect{}, nil
+	case render.DialectMySQL:
+		return mysql.Dialect{}, nil
+	case render.DialectSQLite:
+		return sqlite.Dialect{}, nil
+	}
+	return nil, fmt.Errorf("sqlb vet: unknown dialect %q", name)
+}
+
+// catalogueOf is a snapshot as a Catalogue: every table under its qualified
+// key and, in the default schema, under its bare name too.
+func catalogueOf(snap catalog.Snapshot) Catalogue {
 	cat := Catalogue{}
-	for _, t := range tables {
-		var pkIndexes int
-		if err := db.QueryRowContext(ctx, sqlitePKIndexQuery, t.name).Scan(&pkIndexes); err != nil {
-			return nil, err
-		}
-		keyEnforced := t.strict || t.wr || pkIndexes == 0
-		rows, err := db.QueryContext(ctx, sqliteColumnsQuery, t.name)
-		if err != nil {
-			return nil, err
-		}
-		cols := map[string]CatalogueColumn{}
-		for rows.Next() {
-			var c, typ string
-			var notnull, pk int
-			var def sql.NullString
-			if err := rows.Scan(&c, &typ, &notnull, &pk, &def); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			col := CatalogueColumn{Type: typ, Nullable: notnull == 0 && (pk == 0 || !keyEnforced)}
-			if def.Valid {
-				v := def.String
-				col.Default = &v
-			}
-			cols[c] = col
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return nil, err
-		}
-		for c, col := range cols {
-			cat.add(sqliteMainSchema, t.name, c, col, true)
+	for _, t := range snap.Tables {
+		for _, c := range t.Columns {
+			col := CatalogueColumn{Type: c.Type, Nullable: c.Nullable, Default: c.Default, ColumnType: c.ColumnType}
+			cat.add(t.Schema, t.Name, c.Name, col, t.Schema == snap.DefaultSchema)
 		}
 	}
-	return cat, nil
+	return cat
 }
 
 // portableTypes says which portable types a catalogue type may be: on
@@ -584,10 +506,10 @@ func Schema(ctx context.Context, db *sql.DB, dialect, dir string, patterns ...st
 // is positioned at "table.column", or "schema.table.column" for a table with
 // a schema, since a description has no source line. A column wrong in both
 // nullability and type gets a finding for each. A default is compared by
-// meaning, as defaults.go describes: a default on one side only, or two
-// literals that differ, is an error, and two expressions that still differ
-// once normalised are a warning, since the engine reprints an expression in a
-// form nobody documents. Keys, indexes and foreign keys are CompareKeys's.
+// meaning, as catalog.CompareDefault describes: a default on one side only,
+// or two literals that differ, is an error, and two expressions that still
+// differ once normalised are a warning, since the engine reprints an
+// expression in a form nobody documents. Keys, indexes and foreign keys are CompareKeys's.
 func CompareTables(dialect string, tables []schema.Table, cat Catalogue) []Finding {
 	var out []Finding
 	finding := func(pos, msg string, warn bool) {
@@ -621,10 +543,10 @@ func CompareTables(dialect string, tables []schema.Table, cat Catalogue) []Findi
 			if c.Raw == "" && c.Type != "" && !typeIs(dialect, got, c.Type) {
 				finding(pos, fmt.Sprintf("the DDL says %s, the database has %s", c.Type, got.Type), false)
 			}
-			switch compareDefaultsAs(c.Default, got.Default, isJSONColumn(c)) {
-			case defaultsDiffer:
+			switch catalog.CompareDefault(c, got.Default) {
+			case catalog.DefaultsDiffer:
 				finding(pos, fmt.Sprintf("the DDL's default is %s, the database's is %s", describeDefault(c.Default), describeDefault(deref(got.Default))), false)
-			case defaultsMayDiffer:
+			case catalog.DefaultsMayDiffer:
 				finding(pos, fmt.Sprintf("the DDL's default is %s and the database prints %s; the engine reprints an expression, so check it by eye", c.Default, deref(got.Default)), true)
 			}
 		}
@@ -651,7 +573,7 @@ func deref(s *string) string {
 }
 
 func describeDefault(s string) string {
-	if parseDefault(s).kind == kindNone {
+	if !catalog.HasDefault(s) {
 		return "none"
 	}
 	return s
@@ -673,48 +595,13 @@ func isKey(t schema.Table, col string) bool {
 }
 
 // typeIs reports whether the catalogue's type is exactly the one the DDL's
-// portable type is written as. It is strict where typeAllowed is lenient,
-// because CompareTables asks "is this the column the DDL created" and Compare
-// asks "can this Go type hold it"; until 2026-09-22 CompareTables reused the
-// lenient readings and passed a timestamptz that had become a timestamp.
+// portable type is written as, through catalog.CompareType. It is strict where
+// typeAllowed is lenient, because CompareTables asks "is this the column the
+// DDL created" and Compare asks "can this Go type hold it"; until 2026-09-22
+// CompareTables reused the lenient readings and passed a timestamptz that had
+// become a timestamp. An engine with no type table has no spelling to
+// compare, so it is not reported.
 func typeIs(dialect string, got CatalogueColumn, want schema.Type) bool {
-	spelling, ok := schema.EngineType(dialect, want)
-	if !ok {
-		return true // an engine with no type table has no spelling to compare
-	}
-	have := got.Type
-	switch dialect {
-	case render.DialectPostgres:
-		have = pgStrict[got.Type]
-	case render.DialectMySQL:
-		have = got.ColumnType
-		if strings.EqualFold(spelling, mysqlBoolean) {
-			spelling = mysqlBooleanColumnType
-		}
-	}
-	return normaliseType(have) == normaliseType(spelling)
-}
-
-// pgStrict maps information_schema.columns.data_type onto the spelling the
-// schema table writes, for exactly the types that table writes. Unlike
-// pgAliases, which answers whether a Go type can hold a column, this answers
-// whether a column is the type the DDL created, so a timestamp without time
-// zone is not a timestamptz, a real is not a double precision and a json is
-// not a jsonb: each reads back differently, and each is drift.
-var pgStrict = map[string]string{
-	"text": "TEXT", "integer": "INTEGER", "bigint": "BIGINT", "boolean": "BOOLEAN",
-	"double precision": "DOUBLE PRECISION", "bytea": "BYTEA", "timestamp with time zone": "TIMESTAMPTZ",
-	"date": "DATE", "uuid": "UUID", "jsonb": "JSONB", "numeric": "NUMERIC",
-}
-
-// MySQL writes BOOLEAN as tinyint(1) and reports it that way in column_type.
-const (
-	mysqlBoolean           = "BOOLEAN"
-	mysqlBooleanColumnType = "tinyint(1)"
-)
-
-// normaliseType lower-cases a type spelling and drops its spaces, so
-// DECIMAL(38, 10) and decimal(38,10) compare equal.
-func normaliseType(s string) string {
-	return strings.ReplaceAll(strings.ToLower(s), " ", "")
+	live := catalog.Column{Type: got.Type, ColumnType: got.ColumnType}
+	return catalog.CompareType(dialect, schema.Column{Type: want}, live) != catalog.TypeDiffers
 }

@@ -1,0 +1,798 @@
+package migrate
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
+)
+
+// Validation checks every contribution before a run uses a connection, so a
+// definition the run could not apply faithfully stops the start with the
+// owner and the object named, instead of failing half-way through a plan or,
+// worse, applying something other than what was written.
+//
+// It is a list of rules, each looking at every contribution, and every
+// refusal of every rule is reported at once, so a developer fixes them in one
+// pass. The list is the source of truth: the test that every rule is reached
+// walks it, so a rule added without a refusal case fails the build.
+
+// errInvalidContribution is what every refusal wraps.
+var errInvalidContribution error = invalid("migrate: a contribution was refused")
+
+// refusal is one thing validation refuses: which rule, which owner, which
+// object, and why.
+type refusal struct {
+	// rule is the name of the rule that refused, as in rules.
+	rule string
+	// owner names the contribution: its Owner, or its position when it has
+	// none.
+	owner string
+	// object is the path of the object refused, in the canonical encoding's
+	// form (table "widgets" index "by_name"); empty when it is the
+	// contribution itself.
+	object string
+	// reason says what is wrong and, where there is one, what to do.
+	reason string
+}
+
+// Error names the owner and the object, then the reason.
+func (r refusal) Error() string {
+	if r.object == "" {
+		return "migrate: refused " + r.owner + ": " + r.reason
+	}
+	return "migrate: refused " + r.owner + ": " + r.object + ": " + r.reason
+}
+
+// Unwrap makes every refusal an errInvalidContribution.
+func (r refusal) Unwrap() error { return errInvalidContribution }
+
+// identifierLimit is the longest name an engine keeps, decision A17: Postgres
+// 63 bytes, MySQL 64 characters, SQLite none. Postgres truncates a longer name
+// with only a notice, and the next run's IF NOT EXISTS then finds the
+// truncated object under another name, so a long name would be planned again
+// on every run.
+type identifierLimit struct {
+	// max is the limit, zero for none.
+	max int
+	// chars counts characters rather than bytes.
+	chars bool
+}
+
+// identifierLimits is the limit of each engine the ledger runs on; an engine
+// missing from it has no ledger.
+var identifierLimits = map[string]identifierLimit{
+	render.DialectPostgres: {max: 63},
+	render.DialectMySQL:    {max: 64, chars: true},
+	render.DialectSQLite:   {},
+}
+
+// length is n's length as the limit counts it.
+func (l identifierLimit) length(n string) int {
+	if l.chars {
+		return utf8.RuneCountInString(n)
+	}
+	return len(n)
+}
+
+// unit names what the limit counts.
+func (l identifierLimit) unit() string {
+	if l.chars {
+		return "characters"
+	}
+	return "bytes"
+}
+
+// temporaryIndexSuffix makes an index's temporary name: a changed index is
+// built under it, the old one dropped and the new one renamed into place, so
+// the temporary name must fit the engine's limit as the real one does.
+const temporaryIndexSuffix = "_sqlb_new"
+
+// temporaryIndexName is the name a changed index named n is built under.
+func temporaryIndexName(n string) string { return n + temporaryIndexSuffix }
+
+// owned is one contribution with its tables described.
+type owned struct {
+	c Contribution
+	// label names the contribution in a refusal.
+	label  string
+	tables []ownedTable
+	// statements are the contribution's statements, rendered for the run's
+	// engine, in the order written.
+	statements []ownedStatement
+}
+
+// ownedTable is one table with its description.
+type ownedTable struct {
+	def  Table
+	desc schema.Table
+}
+
+// validation is what every rule reads.
+type validation struct {
+	// engine is the run's engine, as render.DialectName reports it.
+	engine string
+	limit  identifierLimit
+	owners []owned
+	// legacy is every owner Config.Legacy names an old ledger of, whose
+	// hand-written migrations are in the database rather than in its code.
+	legacy map[string]bool
+	// declared is every extension Config.Extensions declares, by name.
+	declared map[string]bool
+}
+
+// rules are validation's rules, in the order their refusals are reported.
+var rules = []struct {
+	name  string
+	check func(v *validation) []refusal
+}{
+	{"owner name", checkOwnerName},
+	{"owner unique", checkOwnerUnique},
+	{"generation", checkGeneration},
+	{"engines", checkEngines},
+	{"table dialect", checkTableDialect},
+	{"lower case", checkLowerCase},
+	{"name length", checkNameLength},
+	{"named", checkNamed},
+	{"names unique", checkNamesUnique},
+	{"retired", checkRetired},
+	{"renamed", checkRenamed},
+	{"migration owner", checkMigrationOwner},
+	{"concurrent if not exists", checkConcurrentIfNotExists},
+	{"statements", checkStatements},
+	{"statement engines", checkStatementEngines},
+	{"done by", checkDoneBy},
+	{"idempotent", checkIdempotent},
+	{"requires", checkRequires},
+}
+
+// validateContributions checks contributions for a run against cfg.Dialect, returning
+// each contribution with its tables described and its statements rendered,
+// in the order given, or every refusal joined, each wrapping
+// errInvalidContribution. A dialect with no ledger is refused first, and a
+// table that is nil or does not describe itself, or a statement that does not
+// render, stops validation there, since the rules read what they made.
+func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
+	engine := render.DialectName(cfg.Dialect)
+	limit, ok := identifierLimits[engine]
+	if !ok {
+		return nil, fmt.Errorf("%w: Config.Dialect is %s; migrate runs on postgres, sqlite and mysql", errInvalidContribution, engine)
+	}
+	v := &validation{engine: engine, limit: limit, legacy: map[string]bool{}, declared: map[string]bool{}}
+	for _, f := range cfg.Legacy {
+		v.legacy[f.Owner] = true
+	}
+	for _, x := range cfg.Extensions {
+		v.declared[x.Name] = true
+	}
+	var errs []error
+	for i, c := range cs {
+		o := owned{c: c, label: c.Owner}
+		if o.label == "" {
+			o.label = fmt.Sprintf("contribution %d (no owner)", i+1)
+		}
+		for j, t := range c.Tables {
+			if isNil(t) {
+				errs = append(errs, refusal{rule: "describes", owner: o.label, object: fmt.Sprintf("table %d", j), reason: "a nil table"})
+				continue
+			}
+			desc, err := t.Describe()
+			if err != nil {
+				errs = append(errs, refusal{rule: "describes", owner: o.label, object: fmt.Sprintf("table %d", j), reason: err.Error()})
+				continue
+			}
+			o.tables = append(o.tables, ownedTable{def: t, desc: desc})
+		}
+		for _, st := range c.Statements {
+			script, rows, err := st.render(cfg.Dialect)
+			if err != nil {
+				errs = append(errs, refusal{rule: "renders", owner: o.label, object: st.path(), reason: err.Error()})
+				continue
+			}
+			o.statements = append(o.statements, ownedStatement{s: st, script: script, rows: rows})
+		}
+		v.owners = append(v.owners, o)
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	for _, r := range rules {
+		for _, f := range r.check(v) {
+			f.rule = r.name
+			errs = append(errs, f)
+		}
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return v.owners, nil
+}
+
+// checkOwnerName refuses an empty owner, which would record rows under no
+// name, and the owner "app", which the run writes the application's own rows
+// under, its extensions (decision A19).
+func checkOwnerName(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		switch o.c.Owner {
+		case "":
+			out = append(out, refusal{owner: o.label, reason: "a contribution needs an owner, the name its ledger rows are recorded under"})
+		case appOwner:
+			out = append(out, refusal{owner: o.label, reason: `the owner "app" is reserved for the rows the run writes for the application itself, its extensions`})
+		}
+	}
+	return out
+}
+
+// checkOwnerUnique refuses an owner two contributions share: one owner's rows
+// would be judged against two sets of definitions.
+func checkOwnerUnique(v *validation) []refusal {
+	var out []refusal
+	first := map[string]int{}
+	for i, o := range v.owners {
+		if o.c.Owner == "" {
+			continue
+		}
+		if j, ok := first[o.c.Owner]; ok {
+			out = append(out, refusal{owner: o.label, reason: fmt.Sprintf("contribution %d has the same owner; an owner is one contribution", j+1)})
+			continue
+		}
+		first[o.c.Owner] = i
+	}
+	return out
+}
+
+// checkGeneration refuses a generation below 1: generations start at 1, and
+// zero is what a contribution that never set one holds.
+func checkGeneration(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		if o.c.Generation < 1 {
+			out = append(out, refusal{owner: o.label, reason: fmt.Sprintf("generation %d; generations start at 1 and are raised whenever the owner's definitions change", o.c.Generation)})
+		}
+	}
+	return out
+}
+
+// checkEngines refuses an engine outside the closed set, and a run against an
+// engine a contribution's non-empty list leaves out.
+func checkEngines(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		listed := false
+		for _, e := range o.c.Engines {
+			if !e.known() {
+				out = append(out, refusal{owner: o.label, reason: fmt.Sprintf("engine %q is not one of postgres, sqlite and mysql", string(e))})
+			}
+			listed = listed || string(e) == v.engine
+		}
+		if len(o.c.Engines) > 0 && !listed {
+			out = append(out, refusal{owner: o.label, reason: fmt.Sprintf("its tables are written for %s only, and this database is %s", joinEngines(o.c.Engines), v.engine)})
+		}
+	}
+	return out
+}
+
+// joinEngines is a list of engines for a message.
+func joinEngines(es []Engine) string {
+	s := make([]string, len(es))
+	for i, e := range es {
+		s[i] = string(e)
+	}
+	return strings.Join(s, ", ")
+}
+
+// dialectNamer is a table that says which dialect it is written for, as
+// every CREATE TABLE builder does through ddl.CreateTableReady.Dialect.
+type dialectNamer interface {
+	Dialect() render.Dialect
+}
+
+// checkTableDialect refuses a table written for another engine than the run's,
+// and one that cannot say which engine it is written for. A table's defaults,
+// predicates and generated expressions are text in its own dialect, and the
+// state records them under the run's engine, so a SQLite table in a Postgres
+// run would be compared and recorded as something it is not.
+func checkTableDialect(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		for _, t := range o.tables {
+			dn, ok := t.def.(dialectNamer)
+			if !ok {
+				out = append(out, refusal{owner: o.label, object: tablePath(t.desc), reason: "the table cannot say which dialect it is written for; give it a Dialect() render.Dialect method, which every CREATE TABLE builder has"})
+				continue
+			}
+			if got := render.DialectName(dn.Dialect()); got != v.engine {
+				out = append(out, refusal{owner: o.label, object: tablePath(t.desc), reason: fmt.Sprintf("written for %s, and this database is %s", got, v.engine)})
+			}
+		}
+	}
+	return out
+}
+
+// declaredName is one name a table's description declares, with the path a
+// refusal names it by.
+type declaredName struct {
+	path, name string
+	// index is true for an index, whose temporary name must fit too.
+	index bool
+}
+
+// declaredNames is every name a table declares: its schema and name, its
+// columns, and its named indexes, foreign keys, checks and engine indexes.
+// Unnamed objects are checkNamed's.
+func declaredNames(t schema.Table) []declaredName {
+	tp := tablePath(t)
+	var out []declaredName
+	if t.Schema != "" {
+		out = append(out, declaredName{path: tp, name: t.Schema})
+	}
+	out = append(out, declaredName{path: tp, name: t.Name})
+	for _, c := range t.Columns {
+		out = append(out, declaredName{path: tp + " column " + quote(c.Name), name: c.Name})
+	}
+	for _, ix := range t.Indexes {
+		if ix.Name != "" {
+			out = append(out, declaredName{path: tp + " index " + quote(ix.Name), name: ix.Name, index: true})
+		}
+	}
+	for _, fk := range t.ForeignKeys {
+		if fk.Name != "" {
+			out = append(out, declaredName{path: tp + " foreign_key " + quote(fk.Name), name: fk.Name})
+		}
+	}
+	for _, c := range t.Checks {
+		out = append(out, declaredName{path: tp + " check " + quote(c.Name), name: c.Name})
+	}
+	for _, ix := range t.EngineIndexes {
+		out = append(out, declaredName{path: tp + " engine_index " + quote(ix.Name), name: ix.Name})
+	}
+	return out
+}
+
+// checkLowerCase refuses a declared name with an upper-case letter. Engines
+// fold unquoted names differently (Postgres to lower case, MySQL by
+// lower_case_table_names, per platform), so two names differing only in case
+// are one object on one database and two on another; lower case everywhere
+// is the one spelling every engine keeps.
+func checkLowerCase(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		for _, t := range o.tables {
+			for _, n := range declaredNames(t.desc) {
+				if n.name != strings.ToLower(n.name) {
+					out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("the name %q must be lower case", n.name)})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// checkNameLength refuses a declared name, or an index's temporary name,
+// longer than the engine keeps (identifierLimits).
+func checkNameLength(v *validation) []refusal {
+	if v.limit.max == 0 {
+		return nil
+	}
+	var out []refusal
+	for _, o := range v.owners {
+		for _, t := range o.tables {
+			for _, n := range declaredNames(t.desc) {
+				if l := v.limit.length(n.name); l > v.limit.max {
+					out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("the name %q is %d %s; %s keeps %d", n.name, l, v.limit.unit(), v.engine, v.limit.max)})
+					continue
+				}
+				if !n.index {
+					continue
+				}
+				if tmp := temporaryIndexName(n.name); v.limit.length(tmp) > v.limit.max {
+					out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("its temporary name %q, which a changed index is built under, is %d %s; %s keeps %d", tmp, v.limit.length(tmp), v.limit.unit(), v.engine, v.limit.max)})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// checkNamed refuses an unnamed index or foreign key. A plan matches indexes
+// and constraints by name, and the encoding numbers unnamed ones in sorted
+// order, which shifts when one is added, so an unnamed object has no
+// identity to match against the database.
+func checkNamed(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		for _, t := range o.tables {
+			tp := tablePath(t.desc)
+			for _, ix := range t.desc.Indexes {
+				if ix.Name == "" {
+					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("an index on %v has no name; name every index", ix.Columns)})
+				}
+			}
+			for _, fk := range t.desc.ForeignKeys {
+				if fk.Name == "" {
+					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("a foreign key on %v to %s has no name; name every foreign key", fk.Columns, fk.RefTable)})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// checkNamesUnique refuses a table or index name another table or index in
+// the same schema already has, in this contribution or another. Postgres and
+// SQLite keep tables and indexes in one namespace per schema, so an index
+// cannot share a table's name either; MySQL keeps index names per table, and
+// the rule holds there too, so a definition means the same on every engine.
+func checkNamesUnique(v *validation) []refusal {
+	type holder struct{ owner, path string }
+	seen := map[string]holder{}
+	var out []refusal
+	claim := func(o owned, schemaName, name, path string) {
+		key := schemaName + "\x00" + name
+		if h, ok := seen[key]; ok {
+			out = append(out, refusal{owner: o.label, object: path, reason: fmt.Sprintf("the name %q is also %s of %s", name, h.path, h.owner)})
+			return
+		}
+		seen[key] = holder{owner: o.label, path: path}
+	}
+	for _, o := range v.owners {
+		for _, t := range o.tables {
+			tp := tablePath(t.desc)
+			claim(o, t.desc.Schema, t.desc.Name, tp)
+			for _, ix := range t.desc.Indexes {
+				if ix.Name != "" {
+					claim(o, t.desc.Schema, ix.Name, tp+" index "+quote(ix.Name))
+				}
+			}
+			for _, ix := range t.desc.EngineIndexes {
+				claim(o, t.desc.Schema, ix.Name, tp+" engine_index "+quote(ix.Name))
+			}
+		}
+	}
+	return out
+}
+
+// checkRetired refuses a retirement that does not resolve against the owner's
+// tables (resolveRetirement), a retired table any owner still declares, and a
+// foreign key of any owner that references a retired table, which a drop
+// would leave pointing at nothing.
+func checkRetired(v *validation) []refusal {
+	var out []refusal
+	declared := map[string]string{}
+	for _, o := range v.owners {
+		for _, t := range o.tables {
+			declared[ddl.RefTableName(t.desc.Schema, t.desc.Name)] = o.label
+		}
+	}
+	retiredBy := map[string]string{}
+	for _, o := range v.owners {
+		byName := ownerTables(descriptions(o.tables))
+		for _, r := range o.c.Retired {
+			if _, problem := resolveRetirement(byName, r); problem != "" {
+				out = append(out, refusal{owner: o.label, object: retirementPath(r), reason: problem})
+				continue
+			}
+			if r.kind != kindTable {
+				continue
+			}
+			ref := refName(r.table)
+			retiredBy[ref] = o.label
+			if by, ok := declared[ref]; ok {
+				out = append(out, refusal{owner: o.label, object: retirementPath(r), reason: "retired, but " + by + " still declares it"})
+			}
+		}
+	}
+	for _, o := range v.owners {
+		for _, t := range o.tables {
+			for _, fk := range t.desc.ForeignKeys {
+				if by, ok := retiredBy[fk.RefTable]; ok {
+					out = append(out, refusal{owner: o.label, object: tablePath(t.desc), reason: fmt.Sprintf("a foreign key on %v references table %q, which %s retired", fk.Columns, fk.RefTable, by)})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// retirementPath names a retirement in a refusal: its table, then the object.
+func retirementPath(r Retirement) string {
+	tp := tablePath(schema.Table{Schema: r.table.Schema, Name: r.table.Name})
+	if r.kind == kindTable || r.kind == 0 {
+		return tp
+	}
+	return tp + " " + r.kind.word() + " " + quote(r.name)
+}
+
+// checkRenamed refuses a rename that does not resolve against the owner's
+// tables (resolveRename: its new name not declared, its old one still
+// declared), and a table renamed from a name another owner declares.
+func checkRenamed(v *validation) []refusal {
+	var out []refusal
+	declared := map[string]string{}
+	for _, o := range v.owners {
+		for _, t := range o.tables {
+			declared[ddl.RefTableName(t.desc.Schema, t.desc.Name)] = o.label
+		}
+	}
+	for _, o := range v.owners {
+		byName := ownerTables(descriptions(o.tables))
+		for _, r := range o.c.Renames {
+			if _, problem := resolveRename(byName, r); problem != "" {
+				out = append(out, refusal{owner: o.label, object: renamePath(r), reason: problem})
+				continue
+			}
+			if r.kind != kindTable {
+				continue
+			}
+			if by, ok := declared[ddl.RefTableName(r.table.Schema, r.from)]; ok {
+				out = append(out, refusal{owner: o.label, object: renamePath(r), reason: fmt.Sprintf("renamed from %q, which %s still declares", r.from, by)})
+			}
+		}
+	}
+	return out
+}
+
+// renamePath names a rename in a refusal: its table, then the object by its
+// new name.
+func renamePath(r Rename) string {
+	tp := tablePath(schema.Table{Schema: r.table.Schema, Name: r.table.Name})
+	if r.kind == kindTable || r.kind == 0 {
+		return tp
+	}
+	return tp + " " + r.kind.word() + " " + quote(r.to)
+}
+
+// descriptions is the descriptions of an owner's tables.
+func descriptions(ts []ownedTable) []schema.Table {
+	out := make([]schema.Table, len(ts))
+	for i, t := range ts {
+		out[i] = t.desc
+	}
+	return out
+}
+
+// checkMigrationOwner refuses a hand-written migration recorded under another
+// owner than its contribution's (decision A20); an empty Owner means the
+// contribution's.
+func checkMigrationOwner(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		for _, m := range o.c.Migrations {
+			if m.Owner != "" && m.Owner != o.c.Owner {
+				out = append(out, refusal{owner: o.label, object: "migration " + quote(m.Name), reason: fmt.Sprintf("its Owner is %q; a contribution's migrations are its own, so leave Owner empty", m.Owner)})
+			}
+		}
+	}
+	return out
+}
+
+// checkConcurrentIfNotExists refuses a table whose statements build an index
+// CONCURRENTLY with IF NOT EXISTS. A concurrent build that fails leaves an
+// invalid index of that name behind, which IF NOT EXISTS then finds and skips
+// on every later run without a word (measured on Postgres 17), so the table
+// would never get a working index. It reads the statements the table builds,
+// which are exactly what a run executes, so it holds for any Table, not only
+// the engines' builders.
+func checkConcurrentIfNotExists(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		for _, t := range o.tables {
+			script, err := t.def.Build()
+			if err != nil {
+				out = append(out, refusal{owner: o.label, object: tablePath(t.desc), reason: err.Error()})
+				continue
+			}
+			for _, st := range script {
+				if concurrentIfNotExists(st.SQL) {
+					out = append(out, refusal{owner: o.label, object: tablePath(t.desc), reason: "builds an index CONCURRENTLY with IF NOT EXISTS, which skips the invalid index a failed build leaves: " + st.SQL})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// concurrentIfNotExists reports whether a statement starts CREATE [UNIQUE]
+// INDEX CONCURRENTLY IF NOT EXISTS, in any case and spacing. Postgres fixes
+// that order of the words, so no other spelling of the pair exists.
+func concurrentIfNotExists(sql string) bool {
+	w := strings.Fields(strings.ToUpper(sql))
+	if len(w) > 1 && w[1] == "UNIQUE" {
+		w = slices.Delete(slices.Clone(w), 1, 2)
+	}
+	want := []string{"CREATE", "INDEX", "CONCURRENTLY", "IF", "NOT", "EXISTS"}
+	return len(w) >= len(want) && slices.Equal(w[:len(want)], want)
+}
+
+// checkStatements refuses a statement its ledger row could not name or run:
+// one not made by Once, OnChange or Step; an empty name, or one holding "/",
+// which separates the parts of a row's name; a name another statement of the
+// owner has, since its row is named by it; a Once or OnChange statement with
+// no script, or with a script not made by its constructor (a nil builder,
+// empty Raw text); a Step with a version below 1 or no function.
+func checkStatements(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		seen := map[string]bool{}
+		for _, st := range o.statements {
+			s := st.s
+			refuse := func(reason string) { out = append(out, refusal{owner: o.label, object: s.path(), reason: reason}) }
+			switch {
+			case s.kind == 0:
+				refuse("a Statement not made by Once, OnChange or Step names nothing to run")
+				continue
+			case s.name == "":
+				refuse("a statement needs a name, which its ledger row is named by")
+			case strings.Contains(s.name, "/"):
+				refuse(`its name holds "/", which separates the parts of a ledger row's name`)
+			case seen[s.name]:
+				refuse("another statement or step of the owner has this name, and each one's ledger row is named by it")
+			}
+			seen[s.name] = true
+			if s.kind == runStep {
+				if s.version < 1 {
+					refuse(fmt.Sprintf("its version is %d; a step's version is 1 or more, and raising it runs the step again", s.version))
+				}
+				if s.step == nil {
+					refuse("a Step with no function has nothing to run")
+				}
+				continue
+			}
+			if len(s.scripts) == 0 {
+				refuse("it has no script to run")
+			}
+			for i, sc := range s.scripts {
+				if sc.build == nil {
+					refuse(fmt.Sprintf("script %d was not made by Postgres, SQLite, MySQL, Portable, Write or Raw, or was made from a nil builder or empty Raw text", i+1))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// checkStatementEngines refuses a Raw script for an engine outside the closed
+// set, and a Once or OnChange statement with no script for an engine the
+// owner runs on: every engine its Engines lists, or all three when it lists
+// none. The statement would otherwise run nothing there and be recorded as
+// run. Every engine is checked, not only the run's, so a contribution tested
+// on one engine is refused there for the others too. A statement checkStatements
+// refuses for its shape is left to it.
+func checkStatementEngines(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		engines := o.c.Engines
+		if len(engines) == 0 {
+			engines = []Engine{EnginePostgres, EngineSQLite, EngineMySQL}
+		}
+	statements:
+		for _, st := range o.statements {
+			s := st.s
+			if s.kind != runOnce && s.kind != runOnChange || len(s.scripts) == 0 {
+				continue
+			}
+			for _, sc := range s.scripts {
+				if sc.build == nil {
+					continue statements
+				}
+			}
+			for i, sc := range s.scripts {
+				if !sc.every && !sc.engine.known() {
+					out = append(out, refusal{owner: o.label, object: s.path(), reason: fmt.Sprintf("script %d is for engine %q, which is not one of postgres, sqlite and mysql", i+1, string(sc.engine))})
+				}
+			}
+			for _, e := range engines {
+				covered := false
+				for _, sc := range s.scripts {
+					covered = covered || sc.applies(string(e))
+				}
+				if !covered && e.known() {
+					out = append(out, refusal{owner: o.label, object: s.path(), reason: fmt.Sprintf("it has no script for %s, which the owner runs on; give it one, or list the engines the owner runs on in Contribution.Engines", e)})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// checkDoneBy refuses a DoneBy that could never tell a done statement from
+// one to run: on an OnChange statement or a step, which run again by design,
+// so no migration can have done their work for good; an empty migration
+// name, or one named twice; and a name the owner cannot have had, because
+// it lists no migration of that name in Contribution.Migrations and
+// Config.Legacy names no old ledger of the owner's, the only places its
+// hand-written migrations can be. A name in an old ledger cannot be checked
+// before the database is read; the plan refuses one the ledger does not
+// record when it records others (doneByChange). A statement not made by a
+// constructor is left to checkStatements.
+func checkDoneBy(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		listed := map[string]bool{}
+		for _, m := range o.c.Migrations {
+			listed[m.Name] = true
+		}
+		for _, st := range o.statements {
+			s := st.s
+			if len(s.doneBy) == 0 || s.kind == 0 {
+				continue
+			}
+			refuse := func(reason string) { out = append(out, refusal{owner: o.label, object: s.path(), reason: reason}) }
+			if s.kind != runOnce {
+				refuse("DoneBy is for a Once statement: an OnChange statement runs again when its text changes and a step when its version is raised, so no migration can have done their work for good")
+				continue
+			}
+			seen := map[string]bool{}
+			for _, m := range s.doneBy {
+				switch {
+				case m == "":
+					refuse("DoneBy names a migration with no name")
+				case seen[m]:
+					refuse(fmt.Sprintf("DoneBy names migration %q twice", m))
+				case !listed[m] && !v.legacy[o.c.Owner]:
+					refuse(fmt.Sprintf("DoneBy names migration %q, which the owner never had: Contribution.Migrations lists none of that name and Config.Legacy names no old ledger of the owner's", m))
+				}
+				seen[m] = true
+			}
+		}
+	}
+	return out
+}
+
+// checkIdempotent refuses, for an owner that runs on MySQL, a Once statement
+// with a script MySQL runs alone, any but Write, that its author did not mark
+// Idempotent; and Idempotent on an OnChange statement or a step. MySQL
+// commits DDL implicitly, so such a script runs outside the change's
+// transaction and its ledger row is written after it (runner.go): a process
+// that dies between the two leaves the work done and no row, and the next
+// start runs the statement again, which a statement that cannot run twice
+// fails, or does its work twice. The rule reads which scripts apply to MySQL,
+// never their text, so it gives the same answer whatever engine the run is
+// on, and a library tested on Postgres or SQLite finds out there, as
+// checkStatementEngines does. A statement checkStatements refuses for its
+// shape is left to it.
+func checkIdempotent(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		onMySQL := len(o.c.Engines) == 0 || slices.Contains(o.c.Engines, EngineMySQL)
+		for _, st := range o.statements {
+			s := st.s
+			refuse := func(reason string) { out = append(out, refusal{owner: o.label, object: s.path(), reason: reason}) }
+			switch {
+			case s.kind == 0:
+				// Not made by a constructor: checkStatements refuses it.
+			case s.idempotent && s.kind != runOnce:
+				refuse("Idempotent is for a Once statement: an OnChange statement must be idempotent already, since it runs again whenever its text changes, and a step runs in one transaction with its ledger row on every engine")
+			case s.kind == runOnce && onMySQL && !s.idempotent:
+				if i := s.aloneOnMySQL(); i > 0 {
+					refuse(fmt.Sprintf("on MySQL, which commits DDL implicitly, its script %d runs outside the change's transaction with the ledger row written after it, so a process that dies between the two runs the statement again on the next start; make it safe to run twice (IF NOT EXISTS, OR REPLACE, a SkipIf guard, a WHERE that finds only the rows still to change) and mark it Idempotent(), or change rows with Write, which MySQL commits with its row", i))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// checkRequires refuses an extension a contribution requires that the
+// application does not declare in Config.Extensions. The application declares
+// each extension once, with its schema and version, so two libraries can
+// never ask for one extension in two places, and a library never creates one
+// itself; a requirement nobody declared would otherwise surface later, as a
+// type or function missing from the first table that uses it.
+func checkRequires(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		for _, name := range o.c.Requires {
+			if !v.declared[name] {
+				out = append(out, refusal{owner: o.label, object: extensionPath(name), reason: "required, and the application does not declare it in Config.Extensions; declare it there once, with its schema and version, for every library that requires it"})
+			}
+		}
+	}
+	return out
+}

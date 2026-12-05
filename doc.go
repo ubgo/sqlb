@@ -58,11 +58,13 @@
 //	bind     results written through caller pointers, re-exported here
 //	scan     results returned as values, imported directly
 //	schema   what tables exist, for generators and migrations, imported directly
+//	catalog  what a live database has, read back for checks and migrations, imported directly
 //
 // Every layer compiles and is useful without anything above it and never
 // imports upward, which is what lets a package outside this module replace any
-// one of them. scan and schema are absent from this facade because their names
-// would collide with ones already here, not because they are lesser.
+// one of them. scan, schema and catalog are absent from this facade because
+// their names would collide with ones already here, not because they are
+// lesser.
 //
 // # What belongs here
 //

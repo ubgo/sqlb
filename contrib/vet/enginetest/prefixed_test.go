@@ -92,7 +92,7 @@ func engineCases(t *testing.T) []engineCase {
 
 // install applies the library's numbered migrations through the ledger, the
 // way the library's own Migrate function would, and returns what ran.
-func install(t *testing.T, ctx context.Context, db *sql.DB, c engineCase, tables widgets.Tables, prefix string) []string {
+func install(ctx context.Context, t *testing.T, db *sql.DB, c engineCase, tables widgets.Tables, prefix string) []string {
 	t.Helper()
 	ms, err := tables.Migrations(c.engine)
 	if err != nil {
@@ -121,7 +121,7 @@ func toLedger(ms []widgets.Migration) []migrate.Migration {
 // declaration's description, through sqlb vet's library function. Only the
 // library's own tables are passed, so another prefix's tables in the same
 // database are not judged.
-func selfCheck(t *testing.T, ctx context.Context, db *sql.DB, c engineCase, tables widgets.Tables) {
+func selfCheck(ctx context.Context, t *testing.T, db *sql.DB, c engineCase, tables widgets.Tables) {
 	t.Helper()
 	desc, err := tables.Describe(c.engine)
 	if err != nil {
@@ -150,14 +150,14 @@ func TestTask_DeclareOnceWithAPrefix(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if ran := install(t, ctx, db, c, tables, prefix); !slices.Equal(ran, []string{widgets.Owner + "/0001", widgets.Owner + "/0002", widgets.Owner + "/0003"}) {
+				if ran := install(ctx, t, db, c, tables, prefix); !slices.Equal(ran, []string{widgets.Owner + "/0001", widgets.Owner + "/0002", widgets.Owner + "/0003"}) {
 					t.Fatalf("%q: ran %v", prefix, ran)
 				}
-				if ran := install(t, ctx, db, c, tables, prefix); len(ran) != 0 {
+				if ran := install(ctx, t, db, c, tables, prefix); len(ran) != 0 {
 					t.Fatalf("%q: a second deploy ran %v", prefix, ran)
 				}
-				selfCheck(t, ctx, db, c, tables)
-				exercise(t, ctx, db, c, tables)
+				selfCheck(ctx, t, db, c, tables)
+				exercise(ctx, t, db, c, tables)
 			}
 		})
 	}
@@ -166,7 +166,7 @@ func TestTask_DeclareOnceWithAPrefix(t *testing.T) {
 // exercise runs every query the library has: an upsert that inserts and
 // then conflicts, with RETURNING; an insert that ignores a duplicate; a
 // locking read in a transaction; and a listing.
-func exercise(t *testing.T, ctx context.Context, db *sql.DB, c engineCase, tables widgets.Tables) {
+func exercise(ctx context.Context, t *testing.T, db *sql.DB, c engineCase, tables widgets.Tables) {
 	t.Helper()
 	s := widgets.Store{T: tables, Engine: c.engine, DB: db}
 	born := time.Date(1990, 5, 17, 0, 0, 0, 0, time.UTC)
@@ -242,10 +242,10 @@ func TestTask_AdoptTablesAnEarlierReleaseCreated(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ran := install(t, ctx, db, c, tables, "legacy_"); !slices.Equal(ran, []string{widgets.Owner + "/0001", widgets.Owner + "/0002", widgets.Owner + "/0003"}) {
+			if ran := install(ctx, t, db, c, tables, "legacy_"); !slices.Equal(ran, []string{widgets.Owner + "/0001", widgets.Owner + "/0002", widgets.Owner + "/0003"}) {
 				t.Fatalf("ran %v", ran)
 			}
-			selfCheck(t, ctx, db, c, tables)
+			selfCheck(ctx, t, db, c, tables)
 			var email string
 			var active bool
 			if err := db.QueryRowContext(ctx, `SELECT email, active FROM legacy_accounts WHERE id = 7`).Scan(&email, &active); err != nil {
@@ -270,7 +270,7 @@ func TestTask_ABorrowingPackageGetsTypedColumnsFromTheDescription(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	install(t, ctx, db, c, tables, "acme_")
+	install(ctx, t, db, c, tables, "acme_")
 	if _, err := db.ExecContext(ctx, `INSERT INTO acme_accounts (id, email, created_at) VALUES (3, 'carol@example.com', '2026-01-01 00:00:00+00:00')`); err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +307,7 @@ func TestTask_AnEditedReleasedMigrationIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	install(t, ctx, db, c, tables, "")
+	install(ctx, t, db, c, tables, "")
 	ms, err := tables.Migrations(c.engine)
 	if err != nil {
 		t.Fatal(err)

@@ -1,0 +1,566 @@
+== an empty database: both tables created, widgets first (postgres)
+change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"
+    CREATE TABLE "widgets" ("id" BIGINT NOT NULL, "name" TEXT NOT NULL, PRIMARY KEY ("id"))
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+change: create table table "orders" [additive] "create table, 2 columns"
+    CREATE TABLE "orders" ("id" BIGINT NOT NULL, "widget_id" BIGINT NOT NULL, PRIMARY KEY ("id"), CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id"))
+
+== an empty database: both tables created, widgets first (sqlite)
+change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"
+    CREATE TABLE "widgets" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, PRIMARY KEY ("id"))
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+change: create table table "orders" [additive] "create table, 2 columns"
+    CREATE TABLE "orders" ("id" INTEGER NOT NULL, "widget_id" INTEGER NOT NULL, PRIMARY KEY ("id"), CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id"))
+
+== an empty database: both tables created, widgets first (mysql)
+change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"
+    CREATE TABLE `widgets` (`id` BIGINT NOT NULL, `name` VARCHAR(100) NOT NULL, PRIMARY KEY (`id`))
+    CREATE INDEX `widgets_by_name` ON `widgets` (`name`)
+change: create table table "orders" [additive] "create table, 2 columns"
+    CREATE TABLE `orders` (`id` BIGINT NOT NULL, `widget_id` BIGINT NOT NULL, PRIMARY KEY (`id`), CONSTRAINT `orders_widget_fk` FOREIGN KEY (`widget_id`) REFERENCES `widgets` (`id`))
+
+== nothing differs: an empty plan (postgres)
+(nothing to do)
+
+== nothing differs: an empty plan (sqlite)
+(nothing to do)
+
+== nothing differs: an empty plan (mysql)
+(nothing to do)
+
+== add a nullable column (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+
+== add a nullable column (sqlite)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+
+== add a nullable column (mysql)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks `widgets`
+    ALTER TABLE `widgets` ADD COLUMN `color` VARCHAR(255)
+
+== add a NOT NULL column with a literal default (postgres)
+change: add column table "widgets" column "sku" [additive] "add column" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "sku" TEXT NOT NULL DEFAULT ''
+
+== add a NOT NULL column with a literal default (sqlite)
+change: add column table "widgets" column "sku" [additive] "add column" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "sku" TEXT NOT NULL DEFAULT ''
+
+== add a NOT NULL column with a literal default (mysql)
+change: add column table "widgets" column "sku" [additive] "add column" locks `widgets`
+    ALTER TABLE `widgets` ADD COLUMN `sku` VARCHAR(255) NOT NULL DEFAULT ''
+
+== add a NOT NULL column with no default: refused (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+finding: refused acme/widgets: table "widgets" column "qty": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
+
+== add a NOT NULL column with no default: refused (sqlite)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+finding: refused acme/widgets: table "widgets" column "qty": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
+
+== add a NOT NULL column with no default: refused (mysql)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks `widgets`
+    ALTER TABLE `widgets` ADD COLUMN `color` VARCHAR(255)
+finding: refused acme/widgets: table "widgets" column "qty": a NOT NULL column with no default cannot be added to a table that may have rows; give it a default, or make it nullable
+
+== add a column with an expression default (postgres)
+change: add column table "widgets" column "token" [additive] "add column" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "token" TEXT NOT NULL DEFAULT (lower('X'))
+
+== add a column with an expression default (sqlite)
+finding: refused acme/widgets: table "widgets" column "token": add column on sqlite: sqlb/ddl: this dialect cannot add a column with an expression default: token; SQLite adds such a column only by rebuilding the table, which is not made in phase 1 [migrate: this change is not made on this engine in phase 1]
+
+== add a column with an expression default (mysql)
+change: add column table "widgets" column "token" [additive, rewrites] "add column, rewrites the table: MySQL copies the table for an expression default" locks `widgets`
+    ALTER TABLE `widgets` ADD COLUMN `token` VARCHAR(255) NOT NULL DEFAULT (lower('X'))
+
+== add a column with a volatile default: flagged (postgres)
+change: add column table "widgets" column "weight" [additive, rewrites] "add column, rewrites the table: the default is volatile, so Postgres computes it for every row" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "weight" DOUBLE PRECISION NOT NULL DEFAULT (random())
+
+== add a column whose default was not measured: flagged (postgres)
+change: add column table "widgets" column "weight" [additive, rewrites] "add column, rewrites the table: the default's volatility was not measured" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "weight" DOUBLE PRECISION NOT NULL DEFAULT (random())
+
+== add an identity column: flagged (postgres)
+change: add column table "widgets" column "seq" [additive, rewrites] "add column, rewrites the table: an identity numbers every row" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "seq" BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY
+
+== a table that is not the engine's builder: created, but not altered (postgres)
+change: create table table "orders" [additive] "create table, 2 columns"
+    CREATE TABLE "orders" ("id" BIGINT NOT NULL, "widget_id" BIGINT NOT NULL, PRIMARY KEY ("id"), CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id"))
+finding: refused acme/widgets: table "widgets" column "color": the table can be created but not altered: adding a column needs the engine's own CREATE TABLE builder (pg.CreateTable), whose column definitions and clauses an ADD COLUMN takes, and this table is a migrate.definedTable
+
+== a table that is not the engine's builder: created, but not altered (sqlite)
+change: create table table "orders" [additive] "create table, 2 columns"
+    CREATE TABLE "orders" ("id" INTEGER NOT NULL, "widget_id" INTEGER NOT NULL, PRIMARY KEY ("id"), CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id"))
+finding: refused acme/widgets: table "widgets" column "color": the table can be created but not altered: adding a column needs the engine's own CREATE TABLE builder (sqlite.CreateTable), whose column definitions and clauses an ADD COLUMN takes, and this table is a migrate.definedTable
+
+== a table that is not the engine's builder: created, but not altered (mysql)
+change: create table table "orders" [additive] "create table, 2 columns"
+    CREATE TABLE `orders` (`id` BIGINT NOT NULL, `widget_id` BIGINT NOT NULL, PRIMARY KEY (`id`), CONSTRAINT `orders_widget_fk` FOREIGN KEY (`widget_id`) REFERENCES `widgets` (`id`))
+finding: refused acme/widgets: table "widgets" column "color": the table can be created but not altered: adding a column needs the engine's own CREATE TABLE builder (mysql.CreateTable), whose column definitions and clauses an ADD COLUMN takes, and this table is a migrate.definedTable
+
+== adopting a column of another type: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "id": adopting it, the database's differs: type: live text, declared bigint; declare it as the database has it, or change the database first
+
+== adopting a column of another type: refused (sqlite)
+finding: refused acme/widgets: table "widgets" column "id": adopting it, the database's differs: type: live text, declared integer; declare it as the database has it, or change the database first
+
+== adopting a column of another type: refused (mysql)
+finding: refused acme/widgets: table "widgets" column "id": adopting it, the database's differs: type: live text, declared bigint; declare it as the database has it, or change the database first
+
+== a recorded column whose type changed (postgres)
+finding: refused acme/widgets: table "widgets" column "id": type: live text, declared bigint; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change
+
+== a recorded column whose type changed (sqlite)
+finding: refused acme/widgets: table "widgets" column "id": alter type (type: live text, declared integer) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded column whose type changed (mysql)
+finding: refused acme/widgets: table "widgets" column "id": alter type (type: live text, declared bigint) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a raw type adopted: compared by meaning, an integer over a bigint refused (postgres)
+finding: refused acme/widgets: table "widgets" column "qty": adopting it, the database's differs: type: live bigint, declared integer; declare it as the database has it, or change the database first
+
+== a raw type MySQL prints in another spelling: not compared, reported (mysql)
+finding: acme/widgets: table "widgets" column "qty": its type is not compared (mysql compares a raw type only as the catalogue prints it): live int, declared INTEGER; declare it as the database prints it to have it compared
+
+== recorded columns widened: a wider integer rewrites, a longer varchar, varchar to text and a wider numeric in place (postgres)
+change: alter type table "widgets" column "name" [additive] "alter type, widens in place; type: live character varying(20), declared text" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "name" SET DATA TYPE TEXT
+change: alter type table "widgets" column "qty" [additive, rewrites] "alter type, widens, rewrites the table: every row is written again at the wider size; type: live integer, declared bigint" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "qty" SET DATA TYPE BIGINT
+change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET DATA TYPE varchar(40)
+change: alter type table "widgets" column "weight" [additive] "alter type, widens in place; type: live numeric(10,2), declared numeric(12,2)" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "weight" SET DATA TYPE numeric(12,2)
+
+== a recorded raw column narrowed: refused without AllowTypeChange (postgres)
+finding: refused acme/widgets: table "widgets" column "qty": type: live bigint, declared integer; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change
+
+== a recorded raw column narrowed under AllowTypeChange: converted, checked, breaking (postgres)
+change: alter type table "widgets" column "qty" [breaking, rewrites] "alter type, converts every value, rewrites the table: allowed by AllowTypeChange, each value checked first; type: live bigint, declared integer" locks "widgets" (data check)
+    ALTER TABLE "widgets" ALTER COLUMN "qty" SET DATA TYPE integer USING CAST(CAST("qty" AS text) AS integer)
+
+== a type change that would drop the column's collation: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "sku": type: live character varying(20), declared varchar(40); the column has the collation pg_catalog.C and the definition declares none, and changing its type without one gives it the type's default: declare it with pg.ColumnCollate
+
+== a type change keeps a declared collation (postgres)
+change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET DATA TYPE varchar(40) COLLATE "C"
+
+== a type change on a column a view uses: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "qty": type: live integer, declared bigint; Postgres refuses to change the type of a column a view uses (public.widget_totals): change it by hand, dropping and creating the view around it
+
+== a recorded column whose nullability and default changed (postgres)
+change: set not null table "widgets" column "sku" [breaking] "set not null, step 1 of 3: adds the check \"widgets_sku_sqlb_nn\" (sku IS NOT NULL) NOT VALID, which refuses a NULL from now on without reading the rows; nullability: live NULL, declared NOT NULL" locks "widgets" (data check)
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_sku_sqlb_nn" CHECK ("sku" IS NOT NULL) NOT VALID
+change: set not null table "widgets" column "sku" [additive] "set not null, step 2 of 3: validates the check \"widgets_sku_sqlb_nn\", reading every row under a lock that lets writes through; nullability: live NULL, declared NOT NULL" locks "widgets"
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_sku_sqlb_nn"
+change: set not null table "widgets" column "sku" [additive] "set not null, step 3 of 3: SET NOT NULL, which the validated check proves without reading the rows, then drops the check \"widgets_sku_sqlb_nn\"; nullability: live NULL, declared NOT NULL" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET NOT NULL
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_sku_sqlb_nn"
+change: set default table "widgets" column "sku" [additive] "set default; default: live none, declared ''" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET DEFAULT ('')
+
+== a recorded column whose nullability and default changed (sqlite)
+finding: refused acme/widgets: table "widgets" column "sku": set not null (nullability: live NULL, declared NOT NULL) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+finding: refused acme/widgets: table "widgets" column "sku": set default (default: live none, declared '') is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded column whose nullability and default changed (mysql)
+finding: refused acme/widgets: table "widgets" column "sku": set not null (nullability: live NULL, declared NOT NULL) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+finding: refused acme/widgets: table "widgets" column "sku": set default (default: live none, declared '') is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded literal default dropped (postgres)
+change: drop default table "widgets" column "sku" [additive] "drop default; default: live 'x', declared none" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" DROP DEFAULT
+
+== a recorded literal default dropped (sqlite)
+finding: refused acme/widgets: table "widgets" column "sku": drop default (default: live 'x', declared none) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded literal default dropped (mysql)
+finding: refused acme/widgets: table "widgets" column "sku": drop default (default: live 'x', declared none) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded column made nullable (postgres)
+change: drop not null table "widgets" column "color" [additive] "drop not null; nullability: live NOT NULL, declared NULL" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "color" DROP NOT NULL
+
+== a recorded column made nullable (sqlite)
+finding: refused acme/widgets: table "widgets" column "color": drop not null (nullability: live NOT NULL, declared NULL) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded column made nullable (mysql)
+finding: refused acme/widgets: table "widgets" column "color": drop not null (nullability: live NOT NULL, declared NULL) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== adopting a column whose nullability differs: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "sku": adopting it, the database's differs: nullability: live NULL, declared NOT NULL; declare it as the database has it, or change the database first
+
+== adopting a column whose nullability differs: refused (sqlite)
+finding: refused acme/widgets: table "widgets" column "sku": adopting it, the database's differs: nullability: live NULL, declared NOT NULL; declare it as the database has it, or change the database first
+
+== adopting a column whose nullability differs: refused (mysql)
+finding: refused acme/widgets: table "widgets" column "sku": adopting it, the database's differs: nullability: live NULL, declared NOT NULL; declare it as the database has it, or change the database first
+
+== an expression default the catalogue prints otherwise, unchanged since the recorded state: nothing (postgres)
+(nothing to do)
+
+== an expression default changed since the recorded state: set (postgres)
+change: set default table "widgets" column "expires_at" [additive] "set default; default: live (now() + '1 day'::interval), declared (now() + interval '7 days'); the definition changed since the recorded state" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "expires_at" SET DEFAULT ((now() + interval '7 days'))
+
+== an expression default adopted that may differ: reported (postgres)
+finding: acme/widgets: table "widgets" column "expires_at": adopted without comparing its default (the engine prints an expression in a form of its own): live (now() + '1 day'::interval), declared (now() + interval '1 day'); check it by eye
+
+== set not null resumed: the temporary check left NOT VALID (postgres)
+change: set not null table "widgets" column "sku" [additive] "set not null, step 2 of 3: validates the check \"widgets_sku_sqlb_nn\", reading every row under a lock that lets writes through; nullability: live NULL, declared NOT NULL" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_sku_sqlb_nn"
+change: set not null table "widgets" column "sku" [additive] "set not null, step 3 of 3: SET NOT NULL, which the validated check proves without reading the rows, then drops the check \"widgets_sku_sqlb_nn\"; nullability: live NULL, declared NOT NULL" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET NOT NULL
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_sku_sqlb_nn"
+
+== set not null resumed: the temporary check left validated (postgres)
+change: set not null table "widgets" column "sku" [additive] "set not null, step 3 of 3: SET NOT NULL, which the validated check proves without reading the rows, then drops the check \"widgets_sku_sqlb_nn\"; nullability: live NULL, declared NOT NULL" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET NOT NULL
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_sku_sqlb_nn"
+
+== a temporary check left on a column now declared nullable: dropped (postgres)
+change: drop not null table "widgets" column "color" [additive] "drop not null; drops the check \"widgets_color_sqlb_nn\" an interrupted set not null left" locks "widgets"
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_color_sqlb_nn"
+
+== undeclared objects: reported and left in place (postgres)
+finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since Config.AllowDrop is not set
+finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
+finding: acme/widgets: table "widgets" index "widgets_by_legacy": the database has this index and no definition declares it; left in place
+finding: acme/widgets: table "widgets" foreign_key "widgets_self_fk": the database has a foreign key (legacy) to public.widgets and no definition declares it; left in place
+finding: acme/widgets: table "widgets" check "widgets_name_ok": the database has this check and no definition declares it; left in place
+
+== undeclared objects: reported and left in place (sqlite)
+finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since Config.AllowDrop is not set
+finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
+finding: acme/widgets: table "widgets" index "widgets_by_legacy": the database has this index and no definition declares it; left in place
+finding: acme/widgets: table "widgets" foreign_key "on (legacy)": the database has a foreign key (legacy) to main.widgets and no definition declares it; left in place
+
+== undeclared objects: reported and left in place (mysql)
+finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since Config.AllowDrop is not set
+finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
+finding: acme/widgets: table "widgets" index "widgets_by_legacy": the database has this index and no definition declares it; left in place
+finding: acme/widgets: table "widgets" foreign_key "widgets_self_fk": the database has a foreign key (legacy) to app.widgets and no definition declares it; left in place
+finding: acme/widgets: table "widgets" check "widgets_name_ok": the database has this check and no definition declares it; left in place
+
+== retired objects under AllowDrop: the drop phase's, so not reported; the undeclared ones are (postgres)
+finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
+
+== retired objects under AllowDrop: the drop phase's, so not reported; the undeclared ones are (sqlite)
+finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
+
+== retired objects under AllowDrop: the drop phase's, so not reported; the undeclared ones are (mysql)
+finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
+
+== an index the database has under another name: refused, RenameIndex suggested (postgres)
+finding: refused acme/widgets: table "widgets" index "widgets_by_name": the database has index "idx_widgets_name" with the same shape and no definition declares it; building "widgets_by_name" would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, "idx_widgets_name")
+finding: acme/widgets: table "widgets" index "idx_widgets_name": the database has this index and no definition declares it; left in place
+
+== an index the database has under another name: refused, RenameIndex suggested (sqlite)
+finding: refused acme/widgets: table "widgets" index "widgets_by_name": the database has index "idx_widgets_name" with the same shape and no definition declares it; building "widgets_by_name" would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, "idx_widgets_name")
+finding: acme/widgets: table "widgets" index "idx_widgets_name": the database has this index and no definition declares it; left in place
+
+== an index the database has under another name: refused, RenameIndex suggested (mysql)
+finding: refused acme/widgets: table "widgets" index "widgets_by_name": the database has index "idx_widgets_name" with the same shape and no definition declares it; building "widgets_by_name" would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, "idx_widgets_name")
+finding: acme/widgets: table "widgets" index "idx_widgets_name": the database has this index and no definition declares it; left in place
+
+== a missing index (postgres)
+change: add index table "widgets" index "widgets_by_name" [additive] "add index: the database does not have it" locks "widgets"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+
+== a missing index (sqlite)
+finding: refused acme/widgets: table "widgets" index "widgets_by_name": add index (the database does not have it) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a missing index (mysql)
+finding: refused acme/widgets: table "widgets" index "widgets_by_name": add index (the database does not have it) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== an invalid index (postgres)
+change: rebuild index table "widgets" index "widgets_by_name" [additive] "rebuild index: the database holds it invalid, left by a failed concurrent build" locks "widgets"
+    DROP INDEX CONCURRENTLY "widgets_by_name"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+
+== a missing unique partial index, built concurrently (postgres)
+change: add index table "widgets" index "widgets_sku" [breaking] "add index, unique, partial, concurrently: the database does not have it" locks "widgets" (data check)
+    CREATE UNIQUE INDEX CONCURRENTLY "widgets_sku" ON "widgets" ("sku") WHERE "color" IS NOT NULL
+
+== a missing index, its temporary name left by an interrupted replace (postgres)
+change: add index table "widgets" index "widgets_by_name" [additive] "add index, dropping \"widgets_by_name_sqlb_new\", left by an interrupted replace: the database does not have it" locks "widgets"
+    DROP INDEX "widgets_by_name_sqlb_new"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+
+== a recorded index whose columns changed: replaced (postgres)
+change: replace index table "widgets" index "widgets_by_sku" [additive] "replace index: columns: live (sku), declared (sku, color)" locks "widgets"
+    CREATE INDEX "widgets_by_sku_sqlb_new" ON "widgets" ("sku", "color")
+    DROP INDEX "widgets_by_sku"
+    ALTER INDEX "widgets_by_sku_sqlb_new" RENAME TO "widgets_by_sku"
+
+== a recorded concurrent index made unique, its interrupted replace left behind (postgres)
+change: replace index table "widgets" index "widgets_by_sku" [breaking] "replace index, unique, concurrently, dropping \"widgets_by_sku_sqlb_new\", left by an interrupted replace: unique: live false, declared true" locks "widgets" (data check)
+    DROP INDEX CONCURRENTLY "widgets_by_sku_sqlb_new"
+    CREATE UNIQUE INDEX CONCURRENTLY "widgets_by_sku_sqlb_new" ON "widgets" ("sku")
+    DROP INDEX CONCURRENTLY "widgets_by_sku"
+    ALTER INDEX "widgets_by_sku_sqlb_new" RENAME TO "widgets_by_sku"
+
+== engine indexes: one missing, one invalid (postgres)
+change: add index table "widgets" engine_index "widgets_lower_name" [additive] "add index, engine index: the database does not have it" locks "widgets"
+    CREATE INDEX "widgets_lower_name" ON "widgets" ((lower("name")))
+change: rebuild index table "widgets" engine_index "widgets_lower_sku" [additive] "rebuild index, engine index, concurrently: the database holds it invalid, left by a failed concurrent build" locks "widgets"
+    DROP INDEX CONCURRENTLY "widgets_lower_sku"
+    CREATE INDEX CONCURRENTLY "widgets_lower_sku" ON "widgets" ((lower("sku")))
+
+== a missing UNIQUE constraint: added as a constraint (postgres)
+change: add index table "widgets" index "widgets_sku_key" [breaking] "add index, unique: the database does not have it" locks "widgets" (data check)
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_sku_key" UNIQUE ("sku")
+
+== a recorded UNIQUE constraint whose columns changed: refused (postgres)
+finding: refused acme/widgets: table "widgets" index "widgets_sku_key": replace index (columns: live (sku), declared (sku, color)): it is declared as a UNIQUE constraint, which cannot be built under a temporary name beside the old one; declare it as the database has it, or under a new name, or change the database by hand
+
+== a missing index on a table that is not the engine's builder: refused (postgres)
+finding: refused acme/widgets: table "widgets" index "widgets_by_name": add index (the database does not have it): the table can be created but not altered: changing an index needs the engine's own CREATE TABLE builder (pg.CreateTable), which carries the index's statement, and this table is a migrate.definedTable
+
+== a renamed column whose old name the database has (postgres)
+change: rename column table "widgets" column "color" [breaking] "rename column from \"colour\"; breaking: a release from before it still uses \"colour\"" locks "widgets"
+    ALTER TABLE "widgets" RENAME COLUMN "colour" TO "color"
+
+== a renamed column whose old name the database has (sqlite)
+finding: refused acme/widgets: table "widgets" column "color": rename column (the database has it as "colour") is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a renamed column whose old name the database has (mysql)
+finding: refused acme/widgets: table "widgets" column "color": rename column (the database has it as "colour") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a column dropped and one of its type added, no hint: added, the hint suggested (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place; if it is the declared column "color" under its old name, say so with RenameColumn(<the column>, "colour"), or the column is added empty beside it
+
+== a column dropped and one of its type added, no hint: added, the hint suggested (sqlite)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place; if it is the declared column "color" under its old name, say so with RenameColumn(<the column>, "colour"), or the column is added empty beside it
+
+== a column dropped and one of its type added, no hint: added, the hint suggested (mysql)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks `widgets`
+    ALTER TABLE `widgets` ADD COLUMN `color` VARCHAR(255)
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place; if it is the declared column "color" under its old name, say so with RenameColumn(<the column>, "colour"), or the column is added empty beside it
+
+== a column dropped and one of another type added, no hint: added, nothing suggested (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place
+
+== a renamed table, its primary key and a foreign key to it (postgres)
+change: rename table table "widgets" [breaking] "rename table from \"old_widgets\", and its primary key from \"old_widgets_pkey\" to \"widgets_pkey\"; breaking: a release from before it still uses \"old_widgets\"" locks "old_widgets"
+    ALTER TABLE "old_widgets" RENAME TO "widgets"
+    ALTER TABLE "widgets" RENAME CONSTRAINT "old_widgets_pkey" TO "widgets_pkey"
+
+== a renamed table whose primary key has a name of its own: the key keeps it (postgres)
+change: rename table table "widgets" [breaking] "rename table from \"old_widgets\"; breaking: a release from before it still uses \"old_widgets\"" locks "old_widgets"
+    ALTER TABLE "old_widgets" RENAME TO "widgets"
+
+== a renamed table, column, index, foreign key and check, each from its hint (postgres)
+change: rename constraint table "orders" foreign_key "orders_widget_fk" [breaking] "rename constraint from \"orders_widgets_fkey\"; breaking: a release from before it still uses \"orders_widgets_fkey\"" locks "orders"
+    ALTER TABLE "orders" RENAME CONSTRAINT "orders_widgets_fkey" TO "orders_widget_fk"
+change: rename table table "widgets" [breaking] "rename table from \"old_widgets\", and its primary key from \"old_widgets_pkey\" to \"widgets_pkey\"; breaking: a release from before it still uses \"old_widgets\"" locks "old_widgets"
+    ALTER TABLE "old_widgets" RENAME TO "widgets"
+    ALTER TABLE "widgets" RENAME CONSTRAINT "old_widgets_pkey" TO "widgets_pkey"
+change: rename column table "widgets" column "sku" [breaking] "rename column from \"code\"; breaking: a release from before it still uses \"code\"" locks "widgets"
+    ALTER TABLE "widgets" RENAME COLUMN "code" TO "sku"
+change: rename index table "widgets" index "widgets_by_sku" [breaking] "rename index from \"widgets_by_code\"; breaking: a release from before it still uses \"widgets_by_code\"" locks "widgets"
+    ALTER INDEX "widgets_by_code" RENAME TO "widgets_by_sku"
+change: rename constraint table "widgets" check "widgets_qty_positive" [breaking] "rename constraint from \"widgets_qty_check\"; breaking: a release from before it still uses \"widgets_qty_check\"" locks "widgets"
+    ALTER TABLE "widgets" RENAME CONSTRAINT "widgets_qty_check" TO "widgets_qty_positive"
+
+== a renamed column whose default changed in the same generation: set, not refused as adopted (postgres)
+change: rename column table "widgets" column "color" [breaking] "rename column from \"colour\"; breaking: a release from before it still uses \"colour\"" locks "widgets"
+    ALTER TABLE "widgets" RENAME COLUMN "colour" TO "color"
+change: set default table "widgets" column "color" [additive] "set default; default: live none, declared 'red'" locks "widgets"
+    ALTER TABLE "widgets" ALTER COLUMN "color" SET DEFAULT ('red')
+
+== a table under both its name and its old name: refused (postgres)
+finding: refused acme/widgets: table "widgets": the database has both table "widgets" and "old_widgets", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared table by hand, or remove the hint
+
+== a table under both its name and its old name: refused (sqlite)
+finding: refused acme/widgets: table "widgets": the database has both table "widgets" and "old_widgets", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared table by hand, or remove the hint
+
+== a table under both its name and its old name: refused (mysql)
+finding: refused acme/widgets: table "widgets": the database has both table "widgets" and "old_widgets", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared table by hand, or remove the hint
+
+== a column under both its name and its old name: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "color": the database has both column "color" and "colour", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared column by hand, or remove the hint
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place
+
+== a column under both its name and its old name: refused (sqlite)
+finding: refused acme/widgets: table "widgets" column "color": the database has both column "color" and "colour", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared column by hand, or remove the hint
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place
+
+== a column under both its name and its old name: refused (mysql)
+finding: refused acme/widgets: table "widgets" column "color": the database has both column "color" and "colour", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared column by hand, or remove the hint
+finding: acme/widgets: table "widgets" column "colour": the database has this column and no definition declares it; left in place
+
+== an index, a check and a foreign key each under both names: refused (postgres)
+finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": the database has both constraint "orders_widget_fk" and "orders_widgets_fkey", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared constraint by hand, or remove the hint
+finding: refused acme/widgets: table "widgets" index "widgets_by_sku": the database has both index "widgets_by_sku" and "widgets_by_code", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared index by hand, or remove the hint
+finding: refused acme/widgets: table "widgets" check "widgets_qty_positive": the database has both constraint "widgets_qty_positive" and "widgets_qty_check", the name a rename hint says it had; a rename cannot leave both, and either may hold the data: drop or rename the one that is not the declared constraint by hand, or remove the hint
+finding: acme/widgets: table "orders" foreign_key "orders_widgets_fkey": the database has a foreign key (widget_id) to public.widgets and no definition declares it; left in place
+finding: acme/widgets: table "widgets" index "widgets_by_code": the database has this index and no definition declares it; left in place
+finding: acme/widgets: table "widgets" check "widgets_qty_check": the database has this check and no definition declares it; left in place
+
+== a primary key that differs: refused (postgres)
+finding: refused acme/widgets: table "widgets": the primary key is (id, name) in the database and (id) declared; migrate never changes a primary key
+
+== a primary key that differs: refused (sqlite)
+finding: refused acme/widgets: table "widgets": the primary key is (id, name) in the database and (id) declared; migrate never changes a primary key
+
+== a primary key that differs: refused (mysql)
+finding: refused acme/widgets: table "widgets": the primary key is (id, name) in the database and (id) declared; migrate never changes a primary key
+
+== an identity the database lacks: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "seq": identity: live none, declared BY DEFAULT; an identity is not changed in place, it needs the column dropped and added, which a plan never does
+
+== a unique constraint SQLite reports under its own name (sqlite)
+(nothing to do)
+
+== a partial index the engine reprints: the same by the engine's answer (postgres)
+(nothing to do)
+
+== a partial index the engine was not asked about: adopted, reported (postgres)
+finding: acme/widgets: table "widgets" index "widgets_coloured": adopted without comparing its predicate (the engine was not asked): live WHERE NOT (color IS NULL), declared WHERE "color" IS NOT NULL; check it by eye
+
+== a partial index whose predicate differs: refused (postgres)
+finding: refused acme/widgets: table "widgets" index "widgets_coloured": adopting it, the database's differs: predicate: live WHERE NOT (color IS NULL), declared WHERE "color" IS NOT NULL; declare it as the database has it, or change the database first
+
+== a foreign key the database has differently (postgres)
+finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": adopting it, the database's differs: on delete: live CASCADE, declared NO ACTION; declare it as the database has it, or change the database first
+
+== a foreign key the database has differently (mysql)
+finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": adopting it, the database's differs: on delete: live CASCADE, declared NO ACTION; declare it as the database has it, or change the database first
+
+== a foreign key held NOT VALID (postgres)
+change: validate constraint table "orders" foreign_key "orders_widget_fk" [additive] "validate constraint: the database holds it NOT VALID" locks "orders" (data check)
+    ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_widget_fk"
+
+== a missing foreign key: added NOT VALID, then validated, both checked for orphans (postgres)
+change: add foreign key table "orders" foreign_key "orders_widget_fk" [breaking] "add foreign key, NOT VALID, validated by the next change: the database does not have it" locks "orders" (data check)
+    ALTER TABLE "orders" ADD CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") NOT VALID
+change: validate constraint table "orders" foreign_key "orders_widget_fk" [additive] "validate constraint: after add foreign key" locks "orders" (data check)
+    ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_widget_fk"
+
+== a missing foreign key: added NOT VALID, then validated, both checked for orphans (sqlite)
+finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": add foreign key (the database does not have it) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a missing foreign key: added NOT VALID, then validated, both checked for orphans (mysql)
+finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": add foreign key (the database does not have it) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a missing foreign key beside a column another table gains: the constraint runs after it (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+change: add foreign key table "orders" foreign_key "orders_widget_fk" [breaking] "add foreign key, NOT VALID, validated by the next change: the database does not have it" locks "orders" (data check)
+    ALTER TABLE "orders" ADD CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") NOT VALID
+change: validate constraint table "orders" foreign_key "orders_widget_fk" [additive] "validate constraint: after add foreign key" locks "orders" (data check)
+    ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_widget_fk"
+
+== a missing foreign key declared NOT ENFORCED: added plainly, nothing to validate (postgres)
+change: add foreign key table "orders" foreign_key "orders_widget_fk" [additive] "add foreign key, NOT ENFORCED, so there is nothing to validate: the database does not have it" locks "orders"
+    ALTER TABLE "orders" ADD CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id") NOT ENFORCED
+
+== missing checks: a pg.Check, a portable ddl.OneOf, and one NOT ENFORCED (postgres)
+change: add check table "widgets" check "widgets_qty_positive" [breaking] "add check, NOT VALID, validated by the next change: the database does not have it" locks "widgets" (data check)
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_qty_positive" CHECK ("qty" > 0) NOT VALID
+change: validate constraint table "widgets" check "widgets_qty_positive" [additive] "validate constraint: after add check" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_qty_positive"
+change: add check table "widgets" check "widgets_qty_small" [additive] "add check, NOT ENFORCED, so there is nothing to validate: the database does not have it" locks "widgets"
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_qty_small" CHECK ("qty" < 1000) NOT ENFORCED
+change: add check table "widgets" check "widgets_sku_known" [breaking] "add check, NOT VALID, validated by the next change: the database does not have it" locks "widgets" (data check)
+    ALTER TABLE "widgets" ADD CONSTRAINT "widgets_sku_known" CHECK ("sku" IN ('A-1', 'B-2')) NOT VALID
+change: validate constraint table "widgets" check "widgets_sku_known" [additive] "validate constraint: after add check" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_sku_known"
+
+== a missing check on MySQL: not in phase 1 (mysql)
+finding: refused acme/widgets: table "widgets" check "widgets_qty_positive": add check (the database does not have it) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== a recorded check whose predicate changed: dropped and added NOT VALID, then validated (postgres)
+change: replace check table "widgets" check "widgets_qty_positive" [breaking] "replace check, NOT VALID, validated by the next change: predicate: live (qty > 1), declared \"qty\" > 0" locks "widgets" (data check)
+    ALTER TABLE "widgets" DROP CONSTRAINT "widgets_qty_positive", ADD CONSTRAINT "widgets_qty_positive" CHECK ("qty" > 0) NOT VALID
+change: validate constraint table "widgets" check "widgets_qty_positive" [additive] "validate constraint: after replace check" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_qty_positive"
+
+== adopting a check whose predicate differs: refused (postgres)
+finding: refused acme/widgets: table "widgets" check "widgets_qty_positive": adopting it, the database's differs: predicate: live (qty > 1), declared "qty" > 0; declare it as the database has it, or change the database first
+
+== a check held NOT VALID: validated, not added again (postgres)
+change: validate constraint table "widgets" check "widgets_qty_positive" [additive] "validate constraint: the database holds it NOT VALID" locks "widgets" (data check)
+    ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_qty_positive"
+
+== a missing check on a table that is not the engine's builder: refused (postgres)
+finding: refused acme/widgets: table "widgets" check "widgets_qty_positive": add check (the database does not have it): the table can be created but not altered: adding a constraint needs the engine's own CREATE TABLE builder (pg.CreateTable), which carries the constraint, and this table is a migrate.definedTable
+
+== comments declared on an empty database: created with the table (postgres)
+change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"
+    CREATE TABLE "widgets" ("id" BIGINT NOT NULL, "name" TEXT NOT NULL, PRIMARY KEY ("id"))
+    COMMENT ON TABLE "widgets" IS 'things for sale'
+    COMMENT ON COLUMN "widgets"."name" IS 'shown on the label'
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+
+== comments declared on an empty database: created with the table (sqlite)
+change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"
+    CREATE TABLE "widgets" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, PRIMARY KEY ("id"))
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+
+== comments declared on an empty database: created with the table (mysql)
+change: create table table "widgets" [additive] "create table, 2 columns, 1 indexes"
+    CREATE TABLE `widgets` (`id` BIGINT NOT NULL, `name` VARCHAR(100) NOT NULL COMMENT 'shown on the label', PRIMARY KEY (`id`)) COMMENT = 'things for sale'
+    CREATE INDEX `widgets_by_name` ON `widgets` (`name`)
+
+== a column declared with a comment: added with it (postgres)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
+    ALTER TABLE "widgets" ADD COLUMN "color" TEXT
+    COMMENT ON COLUMN "widgets"."color" IS 'as painted'
+
+== a column declared with a comment: added with it (mysql)
+change: add column table "widgets" column "color" [additive] "add column, nullable" locks `widgets`
+    ALTER TABLE `widgets` ADD COLUMN `color` VARCHAR(255) COMMENT 'as painted'
+
+== a recorded table whose comments changed: set (postgres)
+change: comment table "widgets" column "name" [additive] "comment: live \"it's old\", declared \"shown on the label\"" locks "widgets"
+    COMMENT ON COLUMN "widgets"."name" IS 'shown on the label'
+change: comment table "widgets" [additive] "comment: live \"old\", declared \"things for sale\"" locks "widgets"
+    COMMENT ON TABLE "widgets" IS 'things for sale'
+
+== a recorded table whose comments changed: set (sqlite)
+(nothing to do)
+
+== a recorded table whose comments changed: set (mysql)
+finding: refused acme/widgets: table "widgets" column "name": comment (comment: live "it's old", declared "shown on the label") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+finding: refused acme/widgets: table "widgets": comment (comment: live "old", declared "things for sale") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== adopting a table without the comments it declares: set, not refused (postgres)
+change: comment table "widgets" column "name" [additive] "comment: live \"\", declared \"shown on the label\"" locks "widgets"
+    COMMENT ON COLUMN "widgets"."name" IS 'shown on the label'
+change: comment table "widgets" [additive] "comment: live \"\", declared \"things for sale\"" locks "widgets"
+    COMMENT ON TABLE "widgets" IS 'things for sale'
+
+== adopting a table without the comments it declares: set, not refused (sqlite)
+(nothing to do)
+
+== adopting a table without the comments it declares: set, not refused (mysql)
+finding: refused acme/widgets: table "widgets" column "name": comment (comment: live "", declared "shown on the label") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+finding: refused acme/widgets: table "widgets": comment (comment: live "", declared "things for sale") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+
+== comments the database has and no definition declares: reported, left in place (postgres)
+finding: acme/widgets: table "widgets" column "name": the database has the comment "also by hand" and no definition declares one; left in place
+finding: acme/widgets: table "widgets": the database has the comment "written by hand" and no definition declares one; left in place
+
+== comments the database has and no definition declares: reported, left in place (sqlite)
+(nothing to do)
+
+== comments the database has and no definition declares: reported, left in place (mysql)
+finding: acme/widgets: table "widgets" column "name": the database has the comment "also by hand" and no definition declares one; left in place
+finding: acme/widgets: table "widgets": the database has the comment "written by hand" and no definition declares one; left in place
+

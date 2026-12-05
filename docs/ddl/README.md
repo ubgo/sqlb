@@ -13,6 +13,8 @@ It is **authored** DDL, never derived. A builder renders the statement its autho
 - [Setup](#setup)
 - [Creating a table](#creating-a-table)
 - [A table and its indexes](#a-table-and-its-indexes)
+- [A table's comments](#a-tables-comments)
+- [Reading a table's parts](#reading-a-tables-parts)
 - [Column types](#column-types)
 - [Defaults](#defaults)
 - [Constraints](#constraints)
@@ -130,6 +132,75 @@ CREATE INDEX IF NOT EXISTS "account_recent" ON "account" ("created_at" DESC)
 
 Executed in each driver module: the table installed twice, the unique index enforced, and the catalogue's indexes compared with the description, on SQLite, Postgres 17 and MySQL 8.4.
 
+## A table's comments
+
+A comment on a table or a column is declared on its `CREATE TABLE`, so the description carries it and a tool that compares the description with a database, `contrib/migrate`, creates it with the table and sets it again when the declaration changes. Each engine writes it its own way, so the clause is the engine's:
+
+```go
+pg.CreateTable(accounts).Column(ddl.Column(accID), ddl.Column(accEmail)).Clause(
+	pg.PrimaryKey(accID),
+	pg.TableComment(accounts, "one row per person who signs in"),
+	pg.ColumnComment(accEmail, "as typed at sign-up"),
+).Build()
+
+mysql.CreateTable(accounts).Column(ddl.Column(accID), ddl.Column(accEmail)).Clause(
+	mysql.PrimaryKey(accID),
+	mysql.TableComment("one row per person who signs in"),
+	mysql.ColumnComment(accEmail, "as typed at sign-up"),
+).Build()
+```
+
+```sql
+CREATE TABLE "account" ("id" BIGINT NOT NULL, "email" TEXT NOT NULL, PRIMARY KEY ("id"))
+COMMENT ON TABLE "account" IS 'one row per person who signs in'
+COMMENT ON COLUMN "account"."email" IS 'as typed at sign-up'
+
+CREATE TABLE `account` (`id` BIGINT NOT NULL, `email` VARCHAR(255) NOT NULL COMMENT 'as typed at sign-up', PRIMARY KEY (`id`)) COMMENT = 'one row per person who signs in'
+```
+
+- **Postgres has no inline comment**, so `pg.TableComment` and `pg.ColumnComment` are clauses at `PositionAfter`: each is a `COMMENT ON` of its own in the same Script, right after the `CREATE TABLE` and before the indexes it carries, spelled by the same code as `pg.CommentOnTable(t).Is(text)` and `pg.CommentOnColumn(col).Is(text)`. `pg.TableComment` takes the table because the statement names it; a table that is not the statement's own fails `Build` with `ErrForeignColumn`, and a column the statement does not define with `ErrUnknownColumn`.
+- **MySQL writes them inline**, a table option and a column attribute, so a MySQL `ADD COLUMN` carries the column's comment too.
+- **SQLite has no comment**, and there is no SQLite clause: a Postgres or MySQL comment clause on a SQLite `CREATE TABLE` does not compile. Measured on 3.50.3: `COMMENT ON` and a `COMMENT` table option are syntax errors, and `"x" INT COMMENT 'c'` is accepted only because SQLite reads `INT COMMENT 'c'` as the column's type name, storing no comment at all. A clause that described a comment the database cannot hold would describe something that never exists.
+- **The text is a literal**, written by the dialect: a quote is doubled, and on Postgres a backslash takes the `E'...'` form. MySQL refuses a backslash, as it does in every literal.
+
+Executed on Postgres 17 and 18 in `contrib/driver-pgx`, where both comments are read back from `obj_description` and `col_description` and through `catalog.Read`, and on MySQL 8.4 in `contrib/migrate`'s engine cases.
+
+## Reading a table's parts
+
+A complete `CREATE TABLE` gives back what it was built from: `ColumnSpecs()` its columns, `Constraints()` its universal constraints, `TableClauses()` its engine clauses and `CarriedIndexes()` the indexes it carries, each in the order given. They exist for a tool that renders other statements from the table an application declares, such as `contrib/migrate` writing an `ADD COLUMN` for a column the live table lacks, so the statement it writes uses the author's own typed values instead of re-deriving SQL text. They decide nothing: what to write stays with the caller (ADR-0003). `Dialect()` gives back the dialect the statement was started with, as a `render.Dialect`, so a caller holding the statement behind an interface that cannot name its type parameter, as `contrib/migrate` holds every table, can refuse one written for another engine.
+
+```go
+widgets := expr.Table{Name: "widgets"}
+widgetID := expr.Col[int64](widgets, "id")
+widgetSeq := expr.Col[int64](widgets, "seq")
+widgetSlug := expr.Col[*string](widgets, "slug")
+def := pg.CreateTable(widgets).
+	Column(ddl.Column(widgetID), ddl.Column(widgetSeq), ddl.Column(widgetSlug)).
+	Clause(pg.Identity(widgetSeq, pg.ByDefault), pg.ColumnCollate(widgetSlug, "C"))
+
+// The live table has only id: add the other two as declared.
+for _, col := range def.ColumnSpecs()[1:] {
+	var with []ddl.ColumnClause[pg.Dialect]
+	for _, cl := range def.TableClauses() {
+		if cc, ok := cl.(ddl.ColumnClause[pg.Dialect]); ok && cc.Target().Name() == col.ColumnName() {
+			with = append(with, cc)
+		}
+	}
+	printScript(pg.AlterTable(widgets).Clause(pg.AddColumn(col, with...)).Build())
+}
+```
+
+```sql
+ALTER TABLE "widgets" ADD COLUMN "seq" BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY
+ALTER TABLE "widgets" ADD COLUMN "slug" TEXT COLLATE "C"
+```
+
+- **Each returns a copy.** Writing into the slice a reader returned changes neither the statement nor the next read, so a definition shared by the `CREATE TABLE` and a tool reading it cannot be changed through the tool. The elements themselves are shared, which is safe because every column definition, clause and index statement here is an immutable value.
+- **Named for what they return.** The readers are not called `Columns` or `Indexes`: `CreateTable.Columns(list)` is a builder, and the same name reading on the complete form would mean "add" on one form of the statement and "read" on the other.
+- **A column's clauses are among the table clauses.** An identity, a generated expression or a collation is a `ddl.ColumnClause` that names its column through `Target`, which is how the loop above picks the clauses of one column; `pg.AddColumn` refuses a clause naming another column with `ErrUnknownColumn`.
+
+Executed in `contrib/driver-pgx` on Postgres 17 and 18: four declared columns added to a table holding rows in one `ALTER TABLE`, and the identity, collation, default and stored generated column read back from the catalogue.
+
 ## Column types
 
 The type is inferred from Go through the spelling table in `schema`, the same one `contrib/migrate` and `contrib/vet` read: `int64` is `BIGINT` on Postgres and `INTEGER` on SQLite. A Go type with no obvious SQL type, such as `json.RawMessage`, fails with `ErrNoDefaultType` rather than guessing. `As` overrides the inference, with a `Portable` type the table spells per engine or a `RawType` written out for one engine.
@@ -221,7 +292,7 @@ What each one checks at compile time:
 
 - `pg.Identity` takes only `int16`, `int32` and `int64` columns, the types Postgres accepts. A column with an identity cannot also have a default, which `Build` refuses with `ErrDefaultOnGenerated`.
 - `pg.GeneratedStored(col, e)` takes an expression of the column's own Go type. `NOT NULL` is not written on a generated column, because the application never writes it and the expression decides.
-- `pg.References(local, ref)` and `pg.RefPair(local, ref)` take two columns of one Go type, so a `bigint` referencing a `text` column does not compile. A composite key is `pg.ForeignKey(name, pg.RefPair(a, x), pg.RefPair(b, y))`, a list of pairs, because Go cannot express two variadic lists of matching types. Its options are `OnDelete` and `OnUpdate` with `pg.RefCascade`, `RefRestrict`, `RefSetNull`, `RefSetDefault` or `RefNoAction`, and `Deferrable(pg.InitiallyDeferred)`.
+- `pg.References(local, ref)` and `pg.RefPair(local, ref)` take two columns of one Go type, so a `bigint` referencing a `text` column does not compile. A composite key is `pg.ForeignKey(name, pg.RefPair(a, x), pg.RefPair(b, y))`, a list of pairs, because Go cannot express two variadic lists of matching types. Its options are `OnDelete` and `OnUpdate` with `pg.RefCascade`, `RefRestrict`, `RefSetNull`, `RefSetDefault` or `RefNoAction`, and `Deferrable(pg.InitiallyDeferred)`. A nullable column referencing a `NOT NULL` key, the optional reference, pairs with the key viewed as nullable: `pg.RefPair(orderWidget, sqlb.Nullable(widgetID))` (see [An optional reference](../pg/README.md#an-optional-reference)).
 - `pg.Unique(name, cols...)` takes a name, because a unique constraint is what a later migration drops. `NullsNotDistinct()` makes two NULLs collide.
 - `pg.Exclude(name, pg.GiST, pg.ExcludeOn(room, pg.OpEquals), pg.ExcludeOn(during, pg.OpOverlaps))` is the constraint `UNIQUE` cannot express: no two rows where every element's operator is true, a room booked for two overlapping ranges. `Where` limits it to live rows. `ExcludeOp` is open, as index methods are, with `OpOverlaps`, `OpEquals` and `OpAdjacent` named; an equality element on a scalar needs the `btree_gist` extension.
 - `pg.CreateTableLike(t, src, opts...)` copies a table's columns, and each `LikeOption` names one more thing to copy: `IncludingDefaults`, `IncludingConstraints`, `IncludingGenerated`, `IncludingIdentity`, `IncludingIndexes`, `IncludingComments`, `IncludingStatistics`, `IncludingStorage` and `IncludingCompression`. There is no "everything" option on purpose: without `IncludingGenerated`, Postgres silently makes a generated column a plain one, which the execution test shows.
@@ -292,9 +363,9 @@ ALTER TABLE "sessions" VALIDATE CONSTRAINT "sessions_user_fk";
 ALTER TABLE "sessions" RENAME CONSTRAINT "sessions_user_fk" TO "sessions_owner_fk"
 ```
 
-The column actions are `AddColumnIfNotExists` (which takes column clauses such as `pg.ColumnCollate` for the added column, rendered through `ddl.WriteColumnWith`), `DropColumnIfExists` with `Cascade`, `SetDefault`, `SetDefaultExpr`, `DropDefault`, `SetNotNull`, `DropNotNull`, `AlterType(col, type).Using(e)` and `AddIdentity`. The generated column and identity a table was created with are changed by `SetExpression(col, e)` (Postgres 17 and later), `DropExpression(col).IfExists()`, `SetIdentityKind(col, kind)`, `RestartIdentity(col).With(n)` and `DropIdentity(col).IfExists()`, which are the inverses and adjustments of `pg.GeneratedStored` and `pg.Identity`. Each is typed to the column: `SetDefault` takes a value of the column's Go type, `AlterType` a type for it, `SetExpression` and `Using` an expression of it, and `RestartIdentity(col).With(n)` a value of it, since `col` is the column's new declaration.
+The column actions are `AddColumn` and `AddColumnIfNotExists`, which take column clauses such as `pg.Identity`, `pg.GeneratedStored` or `pg.ColumnCollate` for the added column, rendered through `ddl.WriteAddColumn` and `ddl.WriteColumnWith` respectively (`AddColumn` fails when the column exists, so a tool that thought it missing is not satisfied by a column of another shape; see [Reading a table's parts](#reading-a-tables-parts)), `DropColumnIfExists` with `Cascade`, `SetDefault`, `SetDefaultExpr`, `DropDefault`, `SetNotNull`, `DropNotNull`, `AlterType(col, type).Using(e)` and `AddIdentity`. The generated column and identity a table was created with are changed by `SetExpression(col, e)` (Postgres 17 and later), `DropExpression(col).IfExists()`, `SetIdentityKind(col, kind)`, `RestartIdentity(col).With(n)` and `DropIdentity(col).IfExists()`, which are the inverses and adjustments of `pg.GeneratedStored` and `pg.Identity`. Each is typed to the column: `SetDefault` takes a value of the column's Go type, `AlterType` a type for it, `SetExpression` and `Using` an expression of it, and `RestartIdentity(col).With(n)` a value of it, since `col` is the column's new declaration.
 
-The constraint actions are `AddConstraint`, which takes any `pg.Constraint` (a primary key, a unique key, a foreign key or a check), `AddConstraintNotValid`, which takes only a `pg.Validatable` (a foreign key or a check, the two Postgres can add unchecked), so `NOT VALID` on a unique key does not compile; `ValidateConstraint(c)`, `DropConstraint(c).IfExists().Cascade()` and `RenameConstraint(from, to)`, each over a declared `TableConstraint`. `AddUniqueUsingIndex(c, ix)` and `AddPrimaryKeyUsingIndex(c, ix)` promote an index already built to a named constraint, which is the cheap second half of a zero-downtime key migration: build the index with `CreateIndex(...).Concurrently()` outside a transaction, then attach it here. Postgres writes the index name bare there, and an index cannot be created outside its table's schema at all, so an `Index` whose `Schema` disagrees with the table's fails `Build` with `ErrIndexSchema` rather than having the field dropped in silence; declare the schema on both values or on neither. The table actions are `RenameTo`, `SetSchema` and `EnableRowLevelSecurity`.
+The constraint actions are `AddConstraint`, which takes any `pg.Constraint` (a primary key, a unique key, a foreign key or a check), `AddConstraintNotValid`, which takes only a `pg.Validatable` (a foreign key or a check, the two Postgres can add unchecked), so `NOT VALID` on a unique key does not compile; `pg.CheckOf(c)`, which restates a check declared for every engine (`ddl.Check`, `ddl.OneOf`) as Postgres's, so a portable `CREATE TABLE`'s check can be added to a table that already exists (`AddConstraintNotValid(pg.CheckOf(c))`, written exactly as `CREATE TABLE` writes it and named as it was declared; `ddl.ConstraintRef(c)` reads that name back, and an empty `OneOf` still fails with `ErrEmptyOneOf`); `ValidateConstraint(c)`, `DropConstraint(c).IfExists().Cascade()` and `RenameConstraint(from, to)`, each over a declared `TableConstraint`. `AddUniqueUsingIndex(c, ix)` and `AddPrimaryKeyUsingIndex(c, ix)` promote an index already built to a named constraint, which is the cheap second half of a zero-downtime key migration: build the index with `CreateIndex(...).Concurrently()` outside a transaction, then attach it here. Postgres writes the index name bare there, and an index cannot be created outside its table's schema at all, so an `Index` whose `Schema` disagrees with the table's fails `Build` with `ErrIndexSchema` rather than having the field dropped in silence; declare the schema on both values or on neither. The table actions are `RenameTo`, `SetSchema` and `EnableRowLevelSecurity`.
 
 `RENAME CONSTRAINT`, `RENAME TO` and `SET SCHEMA` are standalone forms in Postgres's grammar and each gets its own statement; the rest share one. An engine action that belongs to one table says so by implementing `ddl.TableNamer`, and one that names columns by implementing `ddl.ColumnNamer`, and the statement refuses it on another table with `ErrForeignColumn`. Every action runs against Postgres 17 in `contrib/driver-pgx`, read back from the catalog.
 
@@ -416,7 +487,7 @@ pg.Guarded(pg.CreatePolicy(pg.Policy{Name: "sessions_owner", Table: sessions}).F
 
 - `sqlite.PrimaryKey(cols...)` and `sqlite.Unique(cols...)`, each with `Named` and `OnConflict`, which takes the same `OrAction` constants as `InsertOr`: a key that resolves its own conflicts is SQLite's alone. A single `INTEGER` primary key is the rowid alias.
 - `sqlite.AutoincrementKey(col)` is `INTEGER PRIMARY KEY AUTOINCREMENT`, written in the column's definition because that is the only place SQLite accepts it, and only on an integer column. Use it only when rowids must never be reused.
-- `sqlite.References(local, ref)`, `ForeignKey(name, pairs...)` and `RefPair`, with `OnDelete`, `OnUpdate` (`sqlite.RefCascade`, `RefRestrict`, `RefSetNull`, `RefSetDefault`, `RefNoAction`) and `Deferred`. SQLite enforces them only with `PRAGMA foreign_keys` on, which `contrib/driver-sqlite` sets.
+- `sqlite.References(local, ref)`, `ForeignKey(name, pairs...)` and `RefPair`, with `OnDelete`, `OnUpdate` (`sqlite.RefCascade`, `RefRestrict`, `RefSetNull`, `RefSetDefault`, `RefNoAction`) and `Deferred`. SQLite enforces them only with `PRAGMA foreign_keys` on, which `contrib/driver-sqlite` sets. A nullable column references a `NOT NULL` key as `sqlite.RefPair(orderWidget, sqlb.Nullable(widgetID))` (see [An optional reference](../sqlite/README.md#an-optional-reference)).
 - `sqlite.ColumnCollate(col, sqlite.NoCase)`, with `Binary` and `RTrim` the other `Collation` values.
 - `sqlite.GeneratedVirtual(col, e)` and `GeneratedStored(col, e)`.
 - `sqlite.Strict()` makes SQLite enforce column types, which a library scanning into typed Go values wants, and `sqlite.WithoutRowID()` stores the table as its primary key's index. Both are written in SQLite's comma list, `) STRICT, WITHOUT ROWID`, through `ddl.ListedOption`.
@@ -516,7 +587,7 @@ Every clause and statement type is a struct, so `pg.PrimaryKeyClause{}` compiles
 
 ## Engine clauses
 
-A clause that only one engine has lives in that engine's package, and reaches a statement through a typed position rather than a string. `NewTableClause` places one at a `Position` in `CREATE TABLE`: `PositionModifier` between `CREATE` and `TABLE`, `PositionElement` after the columns inside the parentheses, and `PositionOption` after them. `PositionValues` lists all three.
+A clause that only one engine has lives in that engine's package, and reaches a statement through a typed position rather than a string. `NewTableClause` places one at a `Position` in `CREATE TABLE`: `PositionModifier` between `CREATE` and `TABLE`, `PositionElement` after the columns inside the parentheses, `PositionOption` after them, and `PositionAfter` as a statement of its own, right after the `CREATE TABLE` and before the indexes it carries, for what an engine declares about a table and has no inline form for, Postgres's `COMMENT ON`. A clause at `PositionAfter` writes the whole statement, and is checked and written with columns bare like a clause anywhere else. `PositionValues` lists every position.
 
 ```go
 unlogged := ddl.NewTableClause[postgres.Dialect](ddl.PositionModifier, func(*render.Args) string { return "UNLOGGED" })
@@ -529,7 +600,7 @@ CREATE UNLOGGED TABLE "account" ("id" BIGINT NOT NULL)
 
 A clause whose validity depends on the rest of the table implements `ddl.TableChecker`: `CREATE TABLE` describes itself, as `Describe` does, and passes the description to `CheckTable`, and an error fails `Build`. MySQL's `Partitioning` uses it to require every primary and unique key to include the partition columns and to refuse any foreign key.
 
-The clause is a `TableClause[postgres.Dialect]`, so on a SQLite statement it does not compile. `PositionColumn` is the fourth position, inside one column's definition, and only a `ColumnClause` may use it.
+The clause is a `TableClause[postgres.Dialect]`, so on a SQLite statement it does not compile. `PositionColumn` is one more position, inside one column's definition, and only a `ColumnClause` may use it.
 
 A clause that belongs to one column, an identity or a collation, is made with `NewColumnClause`, which names the column as a `ColumnRef` (any column made by `Col` is one) and says which `ColumnPart` of the definition it fills: `PartAfterType` straight after the type, `PartConstraint` after the default, `PartValueSource` for a constraint that supplies the value and so refuses a default, `PartComputed` for a generated expression, which also writes no `NOT NULL`, and `PartAfterNotNull` immediately after the `NOT NULL` and before the default. `ColumnPartValues` lists all five, and a test renders every one of them in a single column definition, so a part cannot be added without being written.
 
@@ -608,7 +679,7 @@ That only ever affects a caller's own clause, because every order-sensitive clau
 
 A column describes itself through `ColumnDescriber`, which `ColumnDef` implements. Its type is a portable `schema.Type` when it has one, and otherwise the dialect's spelling in `Raw`: a `RawType`, or an engine type such as `pg.Enum`. Nullability comes from the definition, and the default is the literal or expression the dialect writes. A generated column is described nullable whatever its definition says, because the statement writes no `NOT NULL` on one.
 
-An engine clause adds what it knows through one of three interfaces. `Describer` is for a clause with no SQL text to describe: a primary key, a unique or plain index, a foreign key whose `RefTable` is written by `RefTableName` so a `schema.Set` can resolve it, a MySQL table comment. `RenderingDescriber` is for one whose description is SQL text: `ddl.Check`, `pg.Check` and `mysql.Check` add a `schema.Check` with the predicate rendered in the statement's own dialect with columns bare, exactly as `Build` writes it. `ColumnClauseDescriber` is for a column clause, handed the description of the column it names: `pg.Identity` sets `Identity` and, since Postgres makes every identity `NOT NULL`, clears `Nullable`; `pg.GeneratedStored`, `pg.GeneratedVirtual` and the SQLite and MySQL generated columns set `Generated`; `pg.ColumnCollate`, `pg.ColumnCollation`, `sqlite.ColumnCollate` and `mysql.ColumnCollate` set `Collation`; `mysql.AutoIncrement` sets `IdentityByDefault`; `mysql.ColumnComment` sets `Comment`. A clause with nothing to describe, `UNLOGGED`, `STRICT` or a storage parameter, is left out, and a test in `pg` lists every such clause in the three engines with the reason, so a new clause cannot be added without deciding whether a description needs it.
+An engine clause adds what it knows through one of three interfaces. `Describer` is for a clause with no SQL text to describe: a primary key, a unique or plain index, a foreign key whose `RefTable` is written by `RefTableName` so a `schema.Set` can resolve it, a MySQL table comment, and `pg.TableComment` and `pg.ColumnComment`, which set the table's or the column's `Comment`. `RenderingDescriber` is for one whose description is SQL text: `ddl.Check`, `pg.Check` and `mysql.Check` add a `schema.Check` with the predicate rendered in the statement's own dialect with columns bare, exactly as `Build` writes it. `ColumnClauseDescriber` is for a column clause, handed the description of the column it names: `pg.Identity` sets `Identity` and, since Postgres makes every identity `NOT NULL`, clears `Nullable`; `pg.GeneratedStored`, `pg.GeneratedVirtual` and the SQLite and MySQL generated columns set `Generated`; `pg.ColumnCollate`, `pg.ColumnCollation`, `sqlite.ColumnCollate` and `mysql.ColumnCollate` set `Collation`; `mysql.AutoIncrement` sets `IdentityByDefault`; `mysql.ColumnComment` sets `Comment`. A clause with nothing to describe, `UNLOGGED`, `STRICT` or a storage parameter, is left out, and a test in `pg` lists every such clause in the three engines with the reason, so a new clause cannot be added without deciding whether a description needs it.
 
 A separate `CREATE INDEX` describes itself: `Describe()` on `pg.CreateIndex`, `sqlite.CreateIndex` and `mysql.CreateIndex` returns its `schema.Index`, with every key's sort order and a partial index's predicate, so `contrib/vet` verifies both. Give the index to the table with `Index` and the table's `Describe` lists it (see [A table and its indexes](#a-table-and-its-indexes)); nothing has to be appended by hand. An expression key, and a MySQL `FULLTEXT` or `SPATIAL` index, has no place in `schema.Index` and is `ddl.ErrNotDescribable` on its own, and named in a table's `EngineIndexes` rather than its `Indexes`; the access method, `INCLUDE` columns, operator classes, storage parameters, collations and MySQL prefix lengths are not described. A `sqlite.UniqueOn` key with a direction describes its order too; a key given none states no order, as before.
 
@@ -637,7 +708,7 @@ Four groups of construct need Postgres 18 or later. Postgres 17 refuses the stat
 
 `pg.GeneratedVirtual(col, e)` is a generated column evaluated when it is read rather than stored, which is 18's default for `GENERATED ALWAYS AS`. It takes no disk space and cannot be indexed; `pg.GeneratedStored` stays the one to index.
 
-`NotEnforced` on `pg.Check` and `pg.ForeignKey` declares a constraint Postgres records but does not apply, which is how one is introduced over data that is not yet clean. Enforcing it afterwards is `pg.AlterConstraint(c).Enforced()`, and that is for a foreign key: Postgres 18 refuses to change a check's enforceability, measured, so a check is turned on by dropping it and adding it enforced. `AlterConstraint` also carries `Deferrable`, `NotDeferrable`, `NotEnforced`, and `Inherit`/`NoInherit` for a `NOT NULL` constraint, which the grammar has as a form of its own: combining them with the others fails `Build` with `pg.ErrConstraintAlterMix`.
+`NotEnforced` on `pg.Check` and `pg.ForeignKey` declares a constraint Postgres records but does not apply, which is how one is introduced over data that is not yet clean. Enforcing it afterwards is `pg.AlterConstraint(c).Enforced()`, and that is for a foreign key: Postgres 18 refuses to change a check's enforceability, measured, so a check is turned on by dropping it and adding it enforced. Postgres 18 stores a constraint that is not enforced as not validated (`convalidated` false) and refuses `VALIDATE CONSTRAINT` on it, measured; `Enforced()` on `pg.CheckClause` and `pg.ForeignKeyClause` says which a declaration is, so a tool adding one to an existing table adds it with a plain `AddConstraint` and validates nothing, as `contrib/migrate` does, and `catalog` never reports one as waiting for validation. `AlterConstraint` also carries `Deferrable`, `NotDeferrable`, `NotEnforced`, and `Inherit`/`NoInherit` for a `NOT NULL` constraint, which the grammar has as a form of its own: combining them with the others fails `Build` with `pg.ErrConstraintAlterMix`.
 
 A temporal key is a key over a range column: two rows may share the other key columns as long as their periods do not overlap, which is what a booking or a price valid over an interval needs. `pg.Period(col)` marks the range column, and the key takes it last.
 
