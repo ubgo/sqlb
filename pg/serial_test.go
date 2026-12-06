@@ -60,7 +60,9 @@ func TestSerial_RefusesADefaultAndAnotherEngine(t *testing.T) {
 	if _, err := withDefault.DescribeColumn(pg.Dialect{}); !errors.Is(err, ddl.ErrDefaultOnGenerated) {
 		t.Errorf("a default beside bigserial described: %v", err)
 	}
-	if _, err := sqlite.CreateTable(tb).Column(ddl.Column(id).As(pg.BigSerial[int64]())).Build(); !errors.Is(err, sqlb.ErrUnsupportedDialect) {
-		t.Errorf("bigserial on SQLite built: %v", err)
+	// Asked of the type itself: a SQLite statement holding it is what
+	// sqlb vet reports, and the repository keeps no such statement.
+	if _, err := pg.BigSerial[int64]().Spelling(sqlite.Dialect{}); !errors.Is(err, sqlb.ErrUnsupportedDialect) {
+		t.Errorf("bigserial spelled for SQLite: %v", err)
 	}
 }
