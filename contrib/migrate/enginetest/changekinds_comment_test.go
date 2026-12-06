@@ -2,7 +2,6 @@ package enginetest
 
 import (
 	"database/sql"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -111,12 +110,12 @@ func TestChangeComment_Postgres(t *testing.T) {
 	widgetsIntact(t, e, db, "kn")
 }
 
-// TestChangeComment_MySQL_CreatedButNotChanged pins what phase 1 does with a
-// comment on MySQL: CREATE TABLE and ADD COLUMN write the declared comments
-// inline, so the plan afterwards is empty, and a changed comment is refused
-// with ErrNotInPhase1 and left as it is, since a column's comment changes
-// only by MODIFY COLUMN restating the whole column.
-func TestChangeComment_MySQL_CreatedButNotChanged(t *testing.T) {
+// TestChangeComment_MySQL pins comments on MySQL: CREATE TABLE and ADD
+// COLUMN write the declared comments inline, so the plan afterwards is empty;
+// a changed table comment is ALTER TABLE ... COMMENT and a changed column
+// comment the column's MODIFY COLUMN, restated from its declaration, each
+// read back from information_schema, the rows intact.
+func TestChangeComment_MySQL(t *testing.T) {
 	e := autoEngines()[render.DialectMySQL]
 	db := freshAutoDB(t, e, "km")
 	cfg := autoConfig(e, "km")
@@ -160,12 +159,18 @@ func TestChangeComment_MySQL_CreatedButNotChanged(t *testing.T) {
 		t.Errorf("the plan afterwards:\n%s", text)
 	}
 
-	_, err = migrate.Auto(t.Context(), db, cfg, at(3, "things we sell", []ddl.ColumnSpec{ddl.Column(color)}, mysql.ColumnComment(color, "as painted")))
-	if !errors.Is(err, migrate.ErrNotInPhase1) || !strings.Contains(err.Error(), `table "km_widgets": comment`) {
-		t.Fatalf("a changed comment on MySQL gave %v, want ErrNotInPhase1 naming the table", err)
+	gen3 := at(3, "things we sell", []ddl.ColumnSpec{ddl.Column(color)}, mysql.ColumnComment(color, "as it's painted"))
+	res, err = migrate.Auto(t.Context(), db, cfg, gen3)
+	if err != nil || !slices.Equal(appliedKinds(res), []string{`comment table "km_widgets" column "color"`, `comment table "km_widgets"`}) {
+		t.Fatalf("a changed comment on MySQL: applied %v, %v", appliedKinds(res), err)
 	}
-	if got := comment(""); got != "things for sale" {
-		t.Errorf("the refused run changed the comment to %q", got)
+	for column, want := range map[string]string{"": "things we sell", "name": "shown on the label", "color": "as it's painted"} {
+		if got := comment(column); got != want {
+			t.Errorf("the comment on %q is %q, want %q", column, got, want)
+		}
+	}
+	if text := planText(t, db, cfg, gen3); text != "nothing to apply\n" {
+		t.Errorf("the plan afterwards:\n%s", text)
 	}
 	widgetsIntact(t, e, db, "km")
 }

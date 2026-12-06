@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ubgo/sqlb/catalog"
@@ -133,6 +134,11 @@ type planner struct {
 	rebuild []rebuildDifference
 	// tableBeingCompared is the declared table compareTable is comparing.
 	tableBeingCompared schema.Table
+	// modify is every difference of the MySQL column being compared that
+	// only MODIFY COLUMN makes, and defaultDiff its default's difference,
+	// both folded into the column's one change (plan_mysql.go).
+	modify      []columnDifference
+	defaultDiff *columnDifference
 }
 
 // diff plans one owner: o's tables against live, the catalogue's snapshot of
@@ -223,8 +229,7 @@ func (p *planner) retiredLeft(object string) {
 
 // notPlanned handles a difference of kind k the planner does not write as a
 // change: nothing when the engine has no such object, otherwise a refusal
-// naming the kind, wrapping ErrNotInPhase1 when the engine does not make it
-// in phase 1. A kind the engine runs never reaches it.
+// naming the kind as not built yet. A kind the engine runs never reaches it.
 func (p *planner) notPlanned(k ChangeKind, object, why string) {
 	if f, ok := notMade(k, p.engine, p.o.c.Owner, object, why); ok {
 		p.findings = append(p.findings, f)
@@ -239,8 +244,6 @@ func notMade(k ChangeKind, engine, owner, object, why string) (Finding, bool) {
 	switch changeEngines[k].on(engine) {
 	case supportSkipped, supportRuns:
 		return Finding{}, false
-	case supportNotInPhase1:
-		f.Message, f.Err = fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has", k, why, engine), ErrNotInPhase1
 	default:
 		f.Message = fmt.Sprintf("%s (%s) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has", k, why)
 	}
@@ -287,8 +290,15 @@ func (p *planner) compareComment(t schema.Table, column, path, declared, live st
 		return
 	}
 	what := fmt.Sprintf("comment: live %q, declared %q", live, declared)
-	if changeEngines[ChangeComment].on(p.engine) != supportRuns {
+	switch {
+	case changeEngines[ChangeComment].on(p.engine) != supportRuns:
 		p.notPlanned(ChangeComment, path, what)
+		return
+	case p.engine == render.DialectMySQL && column != "":
+		p.needModify(columnDifference{kind: ChangeComment, what: what, effect: EffectAdditive})
+		return
+	case p.engine == render.DialectMySQL:
+		p.mysqlTableComment(t, path, declared, what)
 		return
 	}
 	script, err := postgresComment(t, column, declared)
@@ -389,6 +399,9 @@ func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) str
 // column before: no engine changes one in place, and dropping and adding the
 // column is not a change a plan makes.
 func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
+	if p.engine == render.DialectMySQL {
+		defer p.planMySQLColumn(t, c, lc, cp)
+	}
 	switch catalog.CompareType(p.engine, c, lc) {
 	case catalog.TypeDiffers:
 		what := fmt.Sprintf("type: live %s, declared %s", liveType(lc), declaredType(p.engine, c))
@@ -402,7 +415,7 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 		// here. It is reported on every run, not only on adoption, so a
 		// later change of the spelling is never passed in silence.
 		if c.Raw != "" {
-			p.report(cp, fmt.Sprintf("its type is not compared (%s compares a raw type only as the catalogue prints it): live %s, declared %s; declare it as the database prints it to have it compared", p.engine, liveType(lc), c.Raw))
+			p.report(cp, fmt.Sprintf("its type is not compared (%s compares this raw type only as the catalogue prints it): live %s, declared %s; declare it as the database prints it to have it compared", p.engine, liveType(lc), c.Raw))
 		}
 	case catalog.TypeSame:
 	}
@@ -534,20 +547,30 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	// judged undeclared, only dropped by the index's own change.
 	leftover := func(name string) string {
 		tmp := temporaryIndexName(name)
-		if !exists(tmp) || p.engine != render.DialectPostgres {
+		if !exists(tmp) || p.engine == render.DialectSQLite {
 			return ""
 		}
 		matched[tmp] = true
 		return tmp
 	}
-	// SQLite names no unique constraint; it reports the index behind one as
-	// sqlite_autoindex_<table>_<n>, matched by its columns.
+	// The index an engine named for a unique key, matched by its columns:
+	// SQLite names no unique constraint and reports the index behind a named
+	// one as sqlite_autoindex_<table>_<n>; MySQL names an unnamed key after
+	// its first column, numbered _2, _3 when that is taken.
 	autoIndexFor := func(ix schema.Index) (string, bool) {
-		if p.engine != render.DialectSQLite || !ix.Unique {
+		var engineNamed func(string) bool
+		switch {
+		case !ix.Unique:
+			return "", false
+		case p.engine == render.DialectSQLite:
+			engineNamed = isSQLiteAutoIndex
+		case p.engine == render.DialectMySQL && ix.Name == "":
+			engineNamed = func(name string) bool { return isMySQLKeyName(name, ix.Columns[0]) }
+		default:
 			return "", false
 		}
 		for _, li := range lt.Indexes {
-			if isSQLiteAutoIndex(li.Name) && !matched[li.Name] && li.Unique && slices.Equal(li.Columns, ix.Columns) {
+			if engineNamed(li.Name) && !matched[li.Name] && li.Unique && slices.Equal(li.Columns, ix.Columns) {
 				return li.Name, true
 			}
 		}
@@ -555,7 +578,7 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	}
 	var missing []indexChange
 	for _, ix := range sortedIndexes(t.desc.Indexes) {
-		ip := tp + " index " + quote(ix.Name)
+		ip := indexPath(tp, ix)
 		name := ix.Name
 		if !exists(name) {
 			if auto, ok := autoIndexFor(ix); ok {
@@ -595,7 +618,12 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	}
 	undeclared := p.undeclaredIndexes(lt, matched)
 	for _, c := range missing {
-		if dup, ok := p.sameShape(t.desc, *c.desc, undeclared); ok {
+		dup, ok := p.sameShape(t.desc, *c.desc, undeclared)
+		switch {
+		case ok && c.name == "":
+			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; declaring this key would make a second copy. Declare that index by its name instead", dup), nil)
+			continue
+		case ok:
 			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; building %q would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, %q)", dup, c.name, dup), nil)
 			continue
 		}
@@ -612,6 +640,37 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.report(ip, "the database has this index and no definition declares it; left in place")
 	}
+}
+
+// keyPath is the path an unnamed key, which only MySQL declares, has in a
+// plan and a finding: its table's path, the word key, and its columns as the
+// encoding lists them. The encoding numbers unnamed indexes (index #1) in
+// the order of their lines, so a key's number moves when another is
+// declared before it; its columns do not, and they are its identity.
+func keyPath(table string, columns []string) string { return table + " key " + listText(columns) }
+
+// indexPath is a declared index's path in a plan: under its name, or for an
+// unnamed key under its columns (keyPath).
+func indexPath(table string, ix schema.Index) string {
+	if ix.Name == "" {
+		return keyPath(table, ix.Columns)
+	}
+	return table + " index " + quote(ix.Name)
+}
+
+// isMySQLKeyName reports whether name is one MySQL gives an unnamed key whose
+// first column is first: first itself, or first_<n> for a number n of 2 or
+// more, which it uses when the name is taken on the table (measured on 8.4).
+func isMySQLKeyName(name, first string) bool {
+	if name == first {
+		return true
+	}
+	n, ok := strings.CutPrefix(name, first+"_")
+	if !ok || n == "" || n[0] == '0' {
+		return false
+	}
+	v, err := strconv.Atoi(n)
+	return err == nil && v >= 2
 }
 
 // isSQLiteAutoIndex reports whether a SQLite index is one the engine made for
@@ -877,8 +936,17 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 			p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp, why: what, check: &c})
 			continue
 		case catalog.PredicateNotCompared:
-			if !p.prev.declares(cp) {
+			switch recorded := p.prev.checkOf(cp); {
+			case !p.prev.declares(cp):
 				p.report(cp, fmt.Sprintf("adopted without comparing its predicate (%s): live %s, declared %s; check it by eye", why, lc.Expr, c.Expr))
+			case p.engine == render.DialectMySQL && recorded != "" && recorded != c.Expr:
+				// MySQL reprints a predicate (parentheses, backticks,
+				// character sets), so the text cannot judge it; a
+				// definition changed since the recorded state is the
+				// change, as for an expression default (decision A5).
+				p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp,
+					why: fmt.Sprintf("predicate: live %s, declared %s; the definition changed since the recorded state", lc.Expr, c.Expr), check: &c})
+				continue
 			}
 		case catalog.PredicateSame:
 		}

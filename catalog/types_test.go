@@ -92,8 +92,9 @@ func TestCompareType_PostgresPortableTypesAreTheirSpelling(t *testing.T) {
 // TestWidening_IsAClosedPostgresTable pins every widening a migration makes
 // without asking, with its cost, and the changes next to them that are not
 // one: a narrowing, a change of scale, an array, a type outside the table,
-// the same type, MySQL, which has no table, and SQLite's one row, two
-// spellings of one affinity (TestWidening_SQLiteKeepsAnAffinity has the rest).
+// the same type, and SQLite's one row, two spellings of one affinity
+// (TestWidening_SQLiteKeepsAnAffinity has the rest; MySQL's table is
+// TestWidening_IsAClosedMySQLTable).
 func TestWidening_IsAClosedPostgresTable(t *testing.T) {
 	for _, c := range []struct {
 		engine         string
@@ -122,7 +123,6 @@ func TestWidening_IsAClosedPostgresTable(t *testing.T) {
 		{render.DialectPostgres, "double precision", "real", catalog.NotWidening},
 		{render.DialectPostgres, "text", "citext", catalog.NotWidening},
 		{render.DialectPostgres, "bigint", "text", catalog.NotWidening},
-		{render.DialectMySQL, "bigint", "int", catalog.NotWidening},
 		{render.DialectSQLite, "text", "varchar(20)", catalog.WidensWithRewrite},
 	} {
 		live := catalog.Column{Type: c.live, ColumnType: c.live}
@@ -135,5 +135,57 @@ func TestWidening_IsAClosedPostgresTable(t *testing.T) {
 	}
 	if got := catalog.Widening(render.DialectPostgres, schema.Column{}, catalog.Column{ColumnType: "integer"}); got != catalog.NotWidening {
 		t.Errorf("a declaration with no type: Widening = %v, want NotWidening", got)
+	}
+}
+
+// TestWidening_IsAClosedMySQLTable pins MySQL's widenings, with their cost,
+// and the changes beside them that are not one: a narrowing, a signed
+// integer made unsigned, a VARCHAR too long for the TEXT type at four bytes a
+// character, a change of scale, and the same type.
+func TestWidening_IsAClosedMySQLTable(t *testing.T) {
+	for _, c := range []struct {
+		declared, live string
+		want           catalog.TypeWidening
+	}{
+		{"BIGINT", "int", catalog.WidensWithRewrite},
+		{"INT", "tinyint(1)", catalog.WidensWithRewrite},
+		{"bigint unsigned", "int unsigned", catalog.WidensWithRewrite},
+		{"BIGINT", "int unsigned", catalog.WidensWithRewrite},
+		{"INT", "int unsigned", catalog.NotWidening},
+		{"bigint unsigned", "int", catalog.NotWidening},
+		{"INT", "bigint", catalog.NotWidening},
+		{"INTEGER", "int", catalog.NotWidening},
+		{"VARCHAR(60)", "varchar(20)", catalog.WidensInPlace},
+		{"VARCHAR(400)", "varchar(300)", catalog.WidensInPlace},
+		{"VARCHAR(100)", "varchar(20)", catalog.WidensWithRewrite},
+		{"VARCHAR(10)", "varchar(20)", catalog.NotWidening},
+		{"VARCHAR(20)", "varchar(20)", catalog.NotWidening},
+		{"VARBINARY(32)", "varbinary(16)", catalog.WidensInPlace},
+		{"TEXT", "varchar(100)", catalog.WidensWithRewrite},
+		{"TEXT", "varchar(16383)", catalog.WidensWithRewrite},
+		{"TEXT", "varchar(16384)", catalog.NotWidening},
+		{"MEDIUMTEXT", "varchar(16384)", catalog.WidensWithRewrite},
+		{"TINYTEXT", "varchar(63)", catalog.WidensWithRewrite},
+		{"TINYTEXT", "varchar(64)", catalog.NotWidening},
+		{"LONGTEXT", "text", catalog.WidensWithRewrite},
+		{"TEXT", "mediumtext", catalog.NotWidening},
+		{"BLOB", "varbinary(100)", catalog.WidensWithRewrite},
+		{"MEDIUMBLOB", "blob", catalog.WidensWithRewrite},
+		{"DECIMAL(12,2)", "decimal(10,2)", catalog.WidensWithRewrite},
+		{"NUMERIC(12,2)", "decimal(10,2)", catalog.WidensWithRewrite},
+		{"DECIMAL(12,3)", "decimal(10,2)", catalog.NotWidening},
+		{"DECIMAL(8,2)", "decimal(10,2)", catalog.NotWidening},
+		{"DOUBLE", "float", catalog.WidensWithRewrite},
+		{"FLOAT", "double", catalog.NotWidening},
+		{"VARCHAR(20)", "int", catalog.NotWidening},
+		{"BIGINT", "varchar(20)", catalog.NotWidening},
+	} {
+		live := catalog.Column{Type: c.live, ColumnType: c.live}
+		if got := catalog.Widening(render.DialectMySQL, schema.Column{Raw: c.declared}, live); got != c.want {
+			t.Errorf("%s over %s: Widening = %v, want %v", c.declared, c.live, got, c.want)
+		}
+	}
+	if got := catalog.Widening(render.DialectMySQL, schema.Column{Type: schema.TypeBigInt}, catalog.Column{ColumnType: "int"}); got != catalog.WidensWithRewrite {
+		t.Errorf("a portable bigint over a live int: Widening = %v, want WidensWithRewrite", got)
 	}
 }

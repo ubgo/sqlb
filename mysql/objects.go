@@ -286,6 +286,17 @@ func (k columnKey) describeKey() (string, schema.KeyOrder, bool) {
 	return k.ref.Name(), schema.KeyOrder{}, true
 }
 
+// Named is the same index under the name ix gives: the same table, keys and
+// options, only the name changed, so a tool that changes an index without
+// leaving the table without one builds the new definition beside the old
+// under a temporary name, then drops the old and renames the new into place
+// in one ALTER TABLE, all from the one declaration, as pg's Named does.
+func (x *CreateIndexReady) Named(ix Index) *CreateIndexReady {
+	c := x.core.derive()
+	c.ix = ix
+	return &CreateIndexReady{core: c}
+}
+
 // IfNotExists makes the index repeatable. MySQL has no IF NOT EXISTS for
 // CREATE INDEX, so the statement carries a SkipIf query for the index in
 // information_schema.statistics, which contrib/migrate's Execute runs first

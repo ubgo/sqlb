@@ -50,8 +50,11 @@ import (
 // on the table under the change's lock_timeout, unless its retirement says
 // Concurrently, which makes it DROP INDEX CONCURRENTLY, run alone on
 // Config.Direct. SQLite drops through sqliteChange (plan_sqlite.go), with its
-// own checks, since its catalogue reads no dependents; MySQL refuses a drop
-// with ErrNotInPhase1.
+// own checks, since its catalogue reads no dependents. MySQL drops through
+// mysqlChange (plan_mysql.go), its dependents put together by the catalogue
+// from view_table_usage and its keys, since MySQL has no pg_depend: a view
+// is on the table as a whole, so it refuses the drop of any column, since
+// MySQL names no column a view uses and a dropped one leaves it broken.
 
 // dropTarget is one retired object a run may drop.
 type dropTarget struct {
@@ -145,7 +148,7 @@ func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([
 		}
 		lt := live.Tables[t.key()]
 		var blocking []string
-		for _, dep := range t.dependents(lt) {
+		for _, dep := range t.dependents(lt, engine) {
 			if !gone.covers(dep) {
 				blocking = append(blocking, dependentText(dep))
 			}
@@ -257,7 +260,7 @@ func referencedByAnother(t dropTarget, tables []dropTarget, live catalog.Snapsho
 // unique index or UNIQUE constraint, the foreign keys that reference one of
 // its columns, from another table or the table itself. A plain index, a
 // foreign key and a check have nothing depending on them.
-func (t dropTarget) dependents(lt catalog.Table) []catalog.Dependent {
+func (t dropTarget) dependents(lt catalog.Table, engine string) []catalog.Dependent {
 	self := catalog.Key(lt.Schema, lt.Name)
 	var out []catalog.Dependent
 	for _, d := range lt.Dependents {
@@ -266,7 +269,9 @@ func (t dropTarget) dependents(lt catalog.Table) []catalog.Dependent {
 		case ChangeDropTable:
 			depends = d.Table != self
 		case ChangeDropColumn:
-			depends = d.Column == t.name
+			// MySQL does not say which columns a view or an expression
+			// index uses, so one on the table as a whole may use any.
+			depends = d.Column == t.name || engine == render.DialectMySQL && d.Column == ""
 		default:
 			ix, unique := uniqueIndex(lt, t.name)
 			depends = unique && d.Kind == catalog.DependentForeignKey && slices.Contains(ix.Columns, d.Column) && !outgoing(lt, self, d)
@@ -322,8 +327,11 @@ func (g dropped) covers(d catalog.Dependent) bool {
 // change is the change that drops the target from lt, on Postgres, or on
 // SQLite through sqliteChange.
 func (t dropTarget) change(d render.Dialect, lt catalog.Table) (change, error) {
-	if render.DialectName(d) == render.DialectSQLite {
+	switch render.DialectName(d) {
+	case render.DialectSQLite:
 		return t.sqliteChange(d, lt)
+	case render.DialectMySQL:
+		return t.mysqlChange(d, lt)
 	}
 	var script ddl.Script
 	var err error

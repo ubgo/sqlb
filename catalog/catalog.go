@@ -39,12 +39,13 @@
 //
 // What is read on which engine. Postgres is read in full. MySQL adds to the
 // columns, keys and foreign keys its comments, identity (AUTO_INCREMENT),
-// generated columns, collations, checks, estimated rows and indexes with an
-// expression key by name; it has no index validity, NOT VALID constraint or
-// extension to read. Left to phase 2, because none of it is a cheap read:
-// on MySQL, a table's dependents (information_schema.view_table_usage and
-// the foreign keys other tables point at it), which phase 1 does not need
-// because it refuses every drop on MySQL; on SQLite, identity, generated
+// generated columns, collations, checks, estimated rows, indexes with an
+// expression key by name, what EXTRA says of a column that no schema.Column
+// field holds (Column.Unmodelled), and a table's dependents, put together
+// from view_table_usage, the foreign keys referencing it and its own indexes,
+// keys and checks, since MySQL has no pg_depend; it has no index validity,
+// NOT VALID constraint or extension to read. Left to a later phase, because
+// none of it is a cheap read: on SQLite, identity, generated
 // columns and collations, which exist only in the CREATE TABLE text in
 // sqlite_master and would have to be parsed. SQLite's checks are read from
 // that text: every CHECK of the element list, named by its CONSTRAINT or
@@ -210,9 +211,11 @@ const (
 // comment, empty for none.
 //
 // Identity is the engine supplying the value: a Postgres identity's kind,
-// and schema.IdentityByDefault for a MySQL AUTO_INCREMENT. Generated is a
-// generated column's expression as the engine prints it and whether it is
-// stored; an identity or generated column has no Default.
+// schema.IdentitySerial for a Postgres serial (a default drawn from a
+// sequence the column owns), and schema.IdentityByDefault for a MySQL
+// AUTO_INCREMENT. Generated is a generated column's expression as the engine
+// prints it and whether it is stored; an identity, serial or generated column
+// has no Default.
 //
 // Collation is the collation the column has, empty for a type that takes
 // none: on Postgres always qualified, "schema.name", the database default
@@ -221,6 +224,14 @@ const (
 // its bare name through the connection's search_path, which is what lets a
 // declaration name it bare; compare a declared collation with
 // [SameCollation], never as a string.
+//
+// Unmodelled is what the catalogue reads of the column that no schema.Column
+// field holds, as the engine prints it, empty for none: on MySQL an
+// ON UPDATE CURRENT_TIMESTAMP, INVISIBLE, a spatial column's SRID, and
+// whatever else EXTRA says beyond AUTO_INCREMENT, an expression default and a
+// generated column; always empty on Postgres and SQLite. A statement that
+// restates the whole column from its declaration, MySQL's MODIFY COLUMN,
+// would drop it, so a migration refuses to write one while it is set.
 type Column struct {
 	Name             string
 	Type             string
@@ -232,6 +243,7 @@ type Column struct {
 	Generated        schema.Generated
 	Collation        string
 	CollationVisible bool
+	Unmodelled       string
 }
 
 // Key is the name a table is given to [Read] and kept under in

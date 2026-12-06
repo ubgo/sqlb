@@ -20,7 +20,8 @@ import (
 
 // recordedState is what an owner's last state row declared: the set of
 // object paths, in the canonical encoding's path form (table "widgets" column
-// "sku"), and each column's default as its definition wrote it. Its zero
+// "sku"), each column's default as its definition wrote it, and each check's
+// predicate as its definition wrote it. Its zero
 // value is an owner with no state recorded, which declared nothing: every
 // object is declared for the first time.
 type recordedState struct {
@@ -28,6 +29,8 @@ type recordedState struct {
 	// defaults is each recorded column's default text, by the column's path;
 	// a column recorded with no default is absent.
 	defaults map[string]string
+	// checks is each recorded check's predicate text, by the check's path.
+	checks map[string]string
 }
 
 // declares reports whether the recorded state declared the object at path.
@@ -39,6 +42,12 @@ func (r recordedState) declares(path string) bool { return r.declared[path] }
 // only prints otherwise (decision A5): the two texts are the definition's own,
 // in the contribution's dialect, so they are compared exactly.
 func (r recordedState) defaultOf(path string) string { return r.defaults[path] }
+
+// checkOf is the predicate the recorded state declared for the check at path,
+// as Describe gave it to the encoding, and empty for none. It tells a check
+// whose definition changed from one MySQL only reprints, the way defaultOf
+// does for an expression default (decision A5).
+func (r recordedState) checkOf(path string) string { return r.checks[path] }
 
 // renamed is r read through the rename hints of h: every path recorded
 // under a name a table or an object had is the path it has now, a table's
@@ -65,12 +74,15 @@ func (r recordedState) renamed(h hints) recordedState {
 		}
 		return path
 	}
-	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults))}
+	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults)), checks: make(map[string]string, len(r.checks))}
 	for p := range r.declared {
 		out.declared[move(p)] = true
 	}
 	for p, d := range r.defaults {
 		out.defaults[move(p)] = d
+	}
+	for p, c := range r.checks {
+		out.checks[move(p)] = c
 	}
 	return out
 }
@@ -88,12 +100,12 @@ var pathWords = map[string]bool{
 }
 
 // parseState reads the paths a state row's encoding declares, and the value
-// of every column's default line. Every path a line names is declared, and so
+// of every column's default line and every check's expr line. Every path a line names is declared, and so
 // is every path that path is inside, except the path of a `retired true`
 // line: a retired object is one the owner no longer declared. An empty text
 // is no state recorded.
 func parseState(text string) (recordedState, error) {
-	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}}
+	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}}
 	if text == "" {
 		return r, nil
 	}
@@ -113,6 +125,14 @@ func parseState(text string) (recordedState, error) {
 				return recordedState{}, fmt.Errorf("%w: line %d: a default that is not quoted: %q", errBadState, i+3, value)
 			}
 			r.defaults[prefixes[len(prefixes)-1]] = def
+		}
+		if field == "expr" && strings.Contains(prefixes[len(prefixes)-1], " check ") {
+			// A check writes its predicate on its expr line (writeCheck).
+			expr, err := strconv.Unquote(value)
+			if err != nil {
+				return recordedState{}, fmt.Errorf("%w: line %d: a check predicate that is not quoted: %q", errBadState, i+3, value)
+			}
+			r.checks[prefixes[len(prefixes)-1]] = expr
 		}
 		last := len(prefixes)
 		if field == "retired" {

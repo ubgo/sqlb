@@ -64,7 +64,7 @@ Columns are categories, not products, and every cell is a claim about this repos
 | A library can export typed columns for code that has never seen its schema | ✅ | ⚠️ only if both sides adopt the same tool | ❌ | ❌ |
 | An engine-only construct fails before reaching the database | ✅ | ⚠️ varies | ❌ | ❌ |
 | Driver proven by a shared conformance suite | ✅ | ⚠️ varies | ❌ | ❌ |
-| Migrations from the tables you declare | ✅ in [`contrib/migrate`](contrib/migrate/README.md#auto-mode): every change on Postgres; SQLite and MySQL create tables and add columns | ✅ | ❌ | ❌ |
+| Migrations from the tables you declare | ✅ in [`contrib/migrate`](contrib/migrate/README.md#auto-mode): every change on Postgres, SQLite and MySQL | ✅ | ❌ | ❌ |
 | Relation graph, generated models | ❌ | ✅ | ❌ | ❌ |
 
 If you want a relation graph and generated models, an ORM is the right tool. If you want a library's tables to be joinable by code that has never seen its schema, without either side adopting the other's ORM, that is `sqlb`.
@@ -73,7 +73,7 @@ If you want a relation graph and generated models, an ORM is the right tool. If 
 
 It is not an ORM. There is no relation graph, no code generation and no lazy loading, and the core derives no DDL: it renders the `CREATE` and `ALTER` statements you write and decides nothing. A project that wants an ORM should use one; this exists for libraries that cannot.
 
-Derived DDL lives in one place, the separate module [`contrib/migrate`](contrib/migrate/README.md#auto-mode) (ADR-0006). Its auto mode takes the tables every module already declares and, in one call an application makes before it serves, compares them with the live database and applies only the safe changes, recording each in one ledger; anything it cannot do safely it refuses and names. A module that made its tables with numbered migrations adopts their ledger rows and stops writing migrations ([the guide](docs/moving-from-numbered-migrations.md)). On Postgres it makes every kind of change it plans; on SQLite and MySQL it creates tables and adds columns, and refuses the rest until a later release.
+Derived DDL lives in one place, the separate module [`contrib/migrate`](contrib/migrate/README.md#auto-mode) (ADR-0006). Its auto mode takes the tables every module already declares and, in one call an application makes before it serves, compares them with the live database and applies only the safe changes, recording each in one ledger; anything it cannot do safely it refuses and names. A module that made its tables with numbered migrations adopts their ledger rows and stops writing migrations ([the guide](docs/moving-from-numbered-migrations.md)). It makes every kind of change it plans on Postgres, SQLite and MySQL.
 
 ## Documentation
 
@@ -345,7 +345,7 @@ No. There is no relation graph, no code generation and no lazy loading, and the 
 
 **Does it migrate my tables?**
 
-Not the core, which only renders the DDL you write. The separate module [`contrib/migrate`](contrib/migrate/README.md#auto-mode) does: each module hands over the tables it already declares, and one `migrate.Auto` call compares them with the live database and applies the safe changes (a new table, a new column, an index, a default, a widened type, a foreign key added without a long lock), refusing what could lose data: a type change that is not a widening, or a drop of what a module retired, runs only when the application allows it. Every change is recorded in one ledger, an older release never moves the schema back, and a module switching from numbered migrations adopts their rows. Every kind of change is made on Postgres; on SQLite and MySQL it creates tables and adds columns, and refuses the rest until a later release.
+Not the core, which only renders the DDL you write. The separate module [`contrib/migrate`](contrib/migrate/README.md#auto-mode) does: each module hands over the tables it already declares, and one `migrate.Auto` call compares them with the live database and applies the safe changes (a new table, a new column, an index, a default, a widened type, a foreign key added without a long lock), refusing what could lose data: a type change that is not a widening, or a drop of what a module retired, runs only when the application allows it. Every change is recorded in one ledger, an older release never moves the schema back, and a module switching from numbered migrations adopts their rows. Every kind of change is made on Postgres; on SQLite and MySQL it creates tables, adds columns and adds indexes, and refuses the rest until a later release.
 
 **Does it generate code?**
 

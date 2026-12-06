@@ -1,7 +1,6 @@
 package enginetest
 
 import (
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -21,9 +20,8 @@ import (
 // table from the core and the column from the plugin, each recorded under its
 // own owner; a second run is silent, for both owners; a plugin added to an
 // existing table adds only its own; and a plugin that retires its column has
-// it dropped under AllowDrop. SQLite and MySQL add the column; an index added
-// to an existing table there is ErrNotInPhase1, as it is for an owned table,
-// and so is a drop.
+// it dropped under AllowDrop. SQLite and MySQL add the column and the index,
+// as they do for an owned table; a drop there is ErrNotInPhase1.
 
 // reviewsOwner is the plugin's owner name.
 const reviewsOwner = "acme/reviews"
@@ -73,18 +71,15 @@ func extendFresh(t *testing.T, e autoEngine) {
 	ctx := t.Context()
 	db := freshAutoDB(t, e, "xf")
 	cfg := autoConfig(e, "xf")
-	onPostgres := e.name == render.DialectPostgres
-	core, plugin := widgetsAt(e, "xf", 1), reviewsAt(e, "xf", 1, onPostgres)
+	core, plugin := widgetsAt(e, "xf", 1), reviewsAt(e, "xf", 1, true)
 	// The plugin is listed first and sorts first; it still runs after the
 	// table exists.
 	res, err := migrate.Auto(ctx, db, cfg, plugin, core)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{`acme/widgets create table table "xf_widgets"`, `acme/reviews add column table "xf_widgets" column "rating"`}
-	if onPostgres {
-		want = append(want, `acme/reviews add index table "xf_widgets" index "xf_widgets_by_rating"`)
-	}
+	want := []string{`acme/widgets create table table "xf_widgets"`, `acme/reviews add column table "xf_widgets" column "rating"`,
+		`acme/reviews add index table "xf_widgets" index "xf_widgets_by_rating"`}
 	if got := appliedOwners(res); !slices.Equal(got, want) {
 		t.Fatalf("applied %q, want %q", got, want)
 	}
@@ -94,10 +89,8 @@ func extendFresh(t *testing.T, e autoEngine) {
 	if got := columnShape(t, e, db, "xf_widgets", "rating"); got != "not null 0" {
 		t.Errorf("the plugin's column is %q", got)
 	}
-	if onPostgres {
-		if got := indexDef(t, db, "xf_widgets_by_rating"); got != "valid CREATE INDEX xf_widgets_by_rating ON xf_widgets USING btree (rating, name)" {
-			t.Errorf("the plugin's index is %q", got)
-		}
+	if got := liveIndex(t, e, db, "xf_widgets", "xf_widgets_by_rating"); got != "rating, name" {
+		t.Errorf("the plugin's index is %q", got)
 	}
 	rows := ledgerRows(t, e, db, "xf")
 	var reviews []string
@@ -144,8 +137,7 @@ func TestExtend_LaterSQLite(t *testing.T)   { extendLater(t, autoEngines()[rende
 func TestExtend_LaterMySQL(t *testing.T)    { extendLater(t, autoEngines()[render.DialectMySQL]) }
 
 // extendLater is a plugin added to a table that holds rows: it adds only its
-// own column (and its index, on Postgres; refused on the others, with nothing
-// of the plugin applied), and the rows keep their values.
+// own column and its index, and the rows keep their values.
 func extendLater(t *testing.T, e autoEngine) {
 	ctx := t.Context()
 	db := freshAutoDB(t, e, "xl")
@@ -155,16 +147,7 @@ func extendLater(t *testing.T, e autoEngine) {
 		t.Fatal(err)
 	}
 	mustExec(t, db, "INSERT INTO xl_widgets (id, name) VALUES (1, 'bolt'), (2, 'nut')")
-	if e.name != render.DialectPostgres {
-		_, err := migrate.Auto(ctx, db, cfg, core, reviewsAt(e, "xl", 1, true))
-		if !errors.Is(err, migrate.ErrRefused) || !errors.Is(err, migrate.ErrNotInPhase1) || !strings.Contains(err.Error(), reviewsOwner) {
-			t.Fatalf("an index added to an existing table on %s: %v, want the plugin refused with ErrNotInPhase1", e.name, err)
-		}
-		if got := columnShape(t, e, db, "xl_widgets", "rating"); got != "" {
-			t.Fatalf("the refused plugin added its column: %q", got)
-		}
-	}
-	plugin := reviewsAt(e, "xl", 1, e.name == render.DialectPostgres)
+	plugin := reviewsAt(e, "xl", 1, true)
 	res, err := migrate.Auto(ctx, db, cfg, core, plugin)
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +157,7 @@ func extendLater(t *testing.T, e autoEngine) {
 			t.Errorf("adding the plugin applied a change of %s: %s %s", c.Owner, c.Kind, c.Object)
 		}
 	}
-	if got := appliedOwners(res); len(got) == 0 || got[0] != `acme/reviews add column table "xl_widgets" column "rating"` {
+	if got := appliedOwners(res); !slices.Equal(got, []string{`acme/reviews add column table "xl_widgets" column "rating"`, `acme/reviews add index table "xl_widgets" index "xl_widgets_by_rating"`}) {
 		t.Errorf("applied %q", got)
 	}
 	var sum int64

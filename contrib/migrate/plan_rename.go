@@ -11,6 +11,7 @@ import (
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/mysql"
 	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
@@ -117,8 +118,11 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 		}
 		liveKey := lt.PrimaryKeyName
 		p.renameChange(ChangeRenameTable, tp, old, from, detail, func() (ddl.Script, error) {
-			if p.engine == render.DialectSQLite {
+			switch p.engine {
+			case render.DialectSQLite:
 				return sqliteddl.AlterTable(old).Clause(sqliteddl.RenameTo(tr)).Build()
+			case render.DialectMySQL:
+				return mysql.RenameTable(old, tr).Build()
 			}
 			s, err := pg.AlterTable(old).Clause(pg.RenameTo(tr)).Build()
 			if err != nil || !withKey {
@@ -140,8 +144,11 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 		}); ok {
 			p.renameChange(ChangeRenameColumn, cp, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
 				rename := ddl.RenameColumn(sqlb.Col[any](tr, from), sqlb.Col[any](tr, c))
-				if p.engine == render.DialectSQLite {
+				switch p.engine {
+				case render.DialectSQLite:
 					return sqliteddl.AlterTable(tr).Action(rename).Build()
+				case render.DialectMySQL:
+					return mysql.AlterTable(tr).Action(rename).Build()
 				}
 				return pg.AlterTable(tr).Action(rename).Build()
 			})
@@ -160,8 +167,11 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 			ip := tp + " " + kind.word + " " + quote(ix)
 			if from, ok := p.oldName(ip, "index", ix, hasIndex); ok {
 				p.renameChange(ChangeRenameIndex, ip, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
-					if p.engine == render.DialectSQLite {
+					switch p.engine {
+					case render.DialectSQLite:
 						return renameSQLiteIndex(t.def, from, ix)
+					case render.DialectMySQL:
+						return renameMySQLIndex(tr, from, ix)
 					}
 					return pg.RenameIndex(pg.Index{Schema: t.desc.Schema, Name: from}, pg.Index{Name: ix}).Build()
 				})
@@ -175,7 +185,11 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 	}
 	for _, c := range p.constraintPaths(t) {
 		if from, ok := p.oldName(c.path, "constraint", c.name, hasConstraint); ok {
+			renaming := lt
 			p.renameChange(ChangeRenameConstraint, c.path, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
+				if p.engine == render.DialectMySQL {
+					return renameMySQLConstraint(t.def, renaming, from, c.name)
+				}
 				return pg.AlterTable(tr).Clause(pg.RenameConstraint(pg.TableConstraint{Table: tr, Name: from}, pg.TableConstraint{Table: tr, Name: c.name})).Build()
 			})
 			renameConstraintIn(&lt, from, c.name)

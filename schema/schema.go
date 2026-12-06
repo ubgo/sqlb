@@ -117,11 +117,15 @@ type IdentityKind string
 // The identity kinds. ByDefault takes an explicit value when an INSERT gives
 // one, as a Postgres BY DEFAULT identity and a MySQL AUTO_INCREMENT do;
 // Always refuses one unless the INSERT overrides it, which only Postgres
-// offers. The empty IdentityKind is IdentityNone.
+// offers. Serial is a Postgres serial or bigserial column: an integer whose
+// default draws from a sequence the column owns, which also takes an explicit
+// value, and which is not an identity to Postgres, so changing between the
+// two is a new column. The empty IdentityKind is IdentityNone.
 const (
 	IdentityNone      IdentityKind = ""
 	IdentityByDefault IdentityKind = "BY DEFAULT"
 	IdentityAlways    IdentityKind = "ALWAYS"
+	IdentitySerial    IdentityKind = "SERIAL"
 )
 
 // Generated is a generated column's expression and whether it is stored.
@@ -407,7 +411,7 @@ func (t Table) Validate() error {
 func (t Table) checkValueSource(c Column) []error {
 	var errs []error
 	switch c.Identity {
-	case IdentityNone, IdentityByDefault, IdentityAlways:
+	case IdentityNone, IdentityByDefault, IdentityAlways, IdentitySerial:
 	default:
 		errs = append(errs, fmt.Errorf("column %s.%s has an unknown identity kind %q", t.Name, c.Name, c.Identity))
 	}

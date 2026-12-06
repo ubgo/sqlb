@@ -12,10 +12,13 @@ import (
 	"github.com/ubgo/sqlb/schema"
 )
 
-// The index changes. On SQLite a replaced index is dropped and built again in
-// one transaction (planSQLiteIndex); MySQL refuses them with ErrNotInPhase1.
-// On Postgres each is rendered from the index's own declaration
-// (findPostgresIndex) and runs as one change:
+// The index changes. On SQLite every one is planned by planSQLiteIndex: the
+// carried CREATE INDEX, a replaced index dropped and built again in one
+// transaction, a UNIQUE constraint by the table's rebuild. MySQL adds a
+// carried index (planCarriedIndex) and replaces one through a temporary name
+// (planMySQLIndex); rebuilding never arises there. On Postgres each is
+// rendered from the index's own
+// declaration (findPostgresIndex) and runs as one change:
 //
 //   - add: the declared CREATE INDEX, or ALTER TABLE ... ADD CONSTRAINT for a
 //     UNIQUE constraint;
@@ -78,8 +81,15 @@ func (p *planner) planIndex(c indexChange) {
 		p.notPlanned(c.kind, c.path, c.why)
 		return
 	}
-	if p.engine == render.DialectSQLite {
+	switch {
+	case p.engine == render.DialectSQLite:
 		p.planSQLiteIndex(c)
+		return
+	case p.engine == render.DialectMySQL && c.kind == ChangeAddIndex:
+		p.planCarriedIndex(c)
+		return
+	case p.engine == render.DialectMySQL:
+		p.planMySQLIndex(c)
 		return
 	}
 	ix, err := findPostgresIndex(c.t.def, c.name)
@@ -192,7 +202,7 @@ func duplicatesQuery(d render.Dialect, table string, ix schema.Index) string {
 	conds := make([]string, 0, len(ix.Columns)+1)
 	for i, c := range ix.Columns {
 		cols[i] = d.QuoteIdent(c)
-		texts[i] = "CAST(" + cols[i] + " AS text)"
+		texts[i] = textOf(d, cols[i])
 		conds = append(conds, cols[i]+" IS NOT NULL")
 	}
 	if ix.Where != "" {
