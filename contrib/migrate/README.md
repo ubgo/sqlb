@@ -13,6 +13,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Example](#example)
 - [Auto mode](#auto-mode)
 - [Moving from numbered migrations](#moving-from-numbered-migrations)
+- [Start-up gate](#start-up-gate)
 - [The command line](#the-command-line)
 - [Installing from DDL](#installing-from-ddl)
 - [Running a script](#running-a-script)
@@ -130,6 +131,8 @@ acme/widgets generation 2
   - the pending changes and the findings;
   - the `Refusal` `Auto` would stop with.
 
+  `StatusOf` folds them into the one `Status` a start-up version gate reads ([Start-up gate](#start-up-gate)).
+
   Unlike `PlanDB`, `Inspect` goes on past a refused owner. When `Config.Extensions` declares any, the first status is the owner `app`: its extension rows, the extensions `Auto` would create and the refusal it would stop with before any owner.
 
 `Config.DryRun` makes `Auto` itself plan and report without changing anything, under the same rules.
@@ -189,6 +192,38 @@ A changed checksum or a `Translate` error refuses the owner in every call: `Insp
 Two helpers in `migratetest` let a module prove the switch before it ships. `migratetest.Postgres(t, open, dsn)` is a pool on a schema of its own, created for the test and dropped after it; it adds `options=-csearch_path=<schema>` to the DSN, so the schema holds on every connection the pool opens, checks that it does, and skips the test, saying so, when the DSN is empty. `migratetest.FromScript(t, db, ledger, migrations...)` builds the database an older release left by running its numbered migrations through the `Ledger` it ran them with. The test then runs `Auto` with the old ledger in `Config.Legacy`, which must adopt the rows and apply nothing. The guide is [Moving from numbered migrations](../../docs/moving-from-numbered-migrations.md).
 
 **Tests.** `TestAdoptLedger_TheConsumerCanSwitch` is phase 1's milestone, run on Postgres 17 and 18 in a `migratetest.Postgres` schema: five numbered migrations through `Ledger.Apply` build widgets and orders with a unique index, a partial index, a foreign key, a check and two defaults; `Auto` with the same tables declared through `pg.CreateTable` refuses before adoption; after adoption in place it applies nothing and writes one state row; a second `Auto` writes nothing, `Check` passes and a second adoption adopts nothing; and the older release's `Ledger` with `RefuseUnknown` still starts and reports its migrations current. `TestAdoptLedger_RenamedIndexesAreRefused` builds the same database with two indexes named otherwise and requires the refusal naming both live indexes. `TestAdoptLedger_FromAnotherTable`, on all three engines, copies a table holding two owners' rows in a foreign checksum and time layout through a translator, one owner at a time, leaves the source unchanged, adopts nothing the second time or from a missing table, and refuses a changed checksum with nothing recorded. `TestAdoptLedger_InPlaceOnEveryEngine` converts one owner's rows and leaves another's. `TestStatusBeforeAdoption_AGatedStartSwitches`, on Postgres 17 and 18, is an application that gates its start on `Inspect` before `Auto`, on the milestone's database: it refuses without `Config.Legacy`; with it `Inspect` lists the five rows in `Adopting` and nothing unknown or pending, `PlanDB` is empty, `Check` and a dry run pass and nothing is written; the gated start adopts and records one state row; the next writes nothing; the older release still starts. `TestStatusBeforeAdoption_FromAnotherTable`, on every engine, counts a library's own table as applied while the library still lists its migration (without the entry it reads as pending), adopts a row the table gains later alone, and refuses a changed checksum in `Inspect`, `PlanDB`, `Check` and `Auto` with nothing recorded. `TestStatusBeforeAdoption_AutoAdoptsOncePerOwner` gives `Auto` a `Translate` that names its row anew on every call and requires one adoption. The pure judgement, `adoption`, and the adopted view, `asAdopted`, have unit tests of their own. Judging a baseline row unknown, not counting it as applied, verifying its checksum, skipping a checksum mismatch, converting another owner's rows, reading a missing source table and keeping a row `Translate` gave another owner were each broken with the package still compiling, and each failed a named test; so were planning without the adopted view, `Auto` not adopting, adopting more than once per owner, an entry for an owner no contribution has, ignoring a changed checksum in the judgement, counting an in-place row twice, a refused adoption not refusing the owner, and the adopted view leaving out copied rows.
+
+## Start-up gate
+
+An application that gates its start on its version needs one answer from the migrator before it serves: is this database newer than this release, what is pending, and did anything that ran change. `Ledger.Status` gives it for numbered migrations ([Comparing without applying](#comparing-without-applying)). In auto mode `Inspect` answers per owner, and `StatusOf` folds its `[]OwnerStatus` into that same `Status`, so one gate reads every ledger the application has, numbered or auto, the same way.
+
+```go
+sts, err := migrate.Inspect(ctx, db, cfg, contributions...)
+if err != nil {
+	return err // the database cannot be read, or a contribution is invalid
+}
+st, err := migrate.StatusOf(sts)
+if err != nil {
+	return err // Auto would refuse for another reason than a newer database
+}
+switch {
+case st.Newer():
+	// a newer release migrated the database: st.UnknownNames() says what it recorded
+case len(st.Pending) > 0:
+	// this release has changes to apply: run Auto, or refuse to serve until the release job has
+}
+```
+
+What each field holds, owner by owner in `Inspect`'s order:
+
+- `Unknown` is what a newer release recorded: every hand-written migration the contribution does not list, and every row recorded under a higher generation than this release's, each row once, oldest first. A newer release that added a column is ahead the same way one that added a numbered migration is, so an additive change counts here; `Ledger.Status` judges only breaking rows, because a release without generations cannot tell. A state row of a higher generation is counted only when nothing else of the owner is, so a database whose newer release wrote only its state row is still newer, and one change is not named twice. `Newer()` is true exactly when an `OwnerStatus.Newer` is.
+- `Applied` is every other row of the owner as `owner/name`, and every row `Config.Legacy` would copy from another table, which `Inspect` already counts as a baseline row. A row converted in place is there once, as the ledger holds it.
+- `Pending` is what `Auto` would apply, as `owner: object` (`acme/widgets: table "widgets" column "color"`).
+- `Changed` is every hand-written migration and `Once` statement that ran with another script than it has now, as `owner/name` (`owner/statement/<name>` for a statement).
+
+Every slice is non-nil, as `Ledger.Status`'s are. A newer database is never an error: `ErrNewerDatabase` and `ErrUnknownMigration` in an `OwnerStatus.Refusal` are what `Unknown` reports, under every `Config.Newer` policy. Any other refusal (`ErrRefused`, an adoption's `ErrChecksumMismatch`) is `StatusOf`'s error, the first in owner order, as `Auto` would stop on it; it is returned as `Inspect` holds it, and it already names its owner.
+
+**Tests.** `TestStatusOf_Folds` holds each rule above to a case: fresh, current at every row kind, newer by an additive change, newer by a state row alone, an unknown migration of a later generation reported once, an unknown migration with no generation kept out of `Applied`, a refusal about a newer database, adoption in place and from a table, changed names, and the application's extension rows. `TestStatusOf_StopsOnAnotherRefusal` requires `ErrRefused` and `ErrChecksumMismatch` to be the error at an owner that is newer as well. `TestStatusOf_AGateThroughAModulesLife`, on Postgres 17, SQLite and MySQL 8.4, takes one database through a module's life with `Inspect` and `StatusOf` at each step: fresh, numbered migrations about to be adopted and adopted, a release adding a column, the release before it under `NewerRefuseBreaking` and `NewerRefuse`, a build with a hand-written migration the build before does not list, and the first release, which names the change and the migration once each. Counting a later state row always, never counting one, counting an unknown migration again as a later row, not comparing generations, judging a refusal by `Newer` instead of its error, ignoring refusals, naming a changed migration without its owner, leaving out copied adoption rows and dropping an unknown migration `Applied` does not hold were each broken with the package still compiling, and each failed a named test.
 
 ## The command line
 
@@ -437,6 +472,8 @@ default:
 	_, err = l.RefuseUnknown().ApplyDB(ctx, db, myMigrations...)
 }
 ```
+
+In auto mode the same `Status` comes from `Inspect` through `StatusOf` ([Start-up gate](#start-up-gate)).
 
 A decision taken on a `Status` can race a deploy running at the same moment; `Apply` from a `RefuseUnknown` ledger repeats the unknown check under the lock.
 
