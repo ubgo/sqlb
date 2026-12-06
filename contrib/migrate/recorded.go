@@ -114,6 +114,11 @@ func parseState(text string) (recordedState, error) {
 			}
 			r.defaults[prefixes[len(prefixes)-1]] = def
 		}
+		if field == "columns" && len(prefixes) > 1 && strings.HasPrefix(lastSegment(prefixes), "index #") {
+			// An unnamed index is also known by its columns (keyPath),
+			// because its number moves when another one is declared.
+			r.declared[prefixes[len(prefixes)-2]+" key "+value] = true
+		}
 		last := len(prefixes)
 		if field == "retired" {
 			last--
@@ -124,6 +129,23 @@ func parseState(text string) (recordedState, error) {
 	}
 	return r, nil
 }
+
+// lastSegment is the last segment of the innermost of prefixes, its kind
+// word and name.
+func lastSegment(prefixes []string) string {
+	inner, outer := prefixes[len(prefixes)-1], prefixes[len(prefixes)-2]
+	return strings.TrimPrefix(inner, outer+" ")
+}
+
+// keyPath is the path an unnamed key is known by outside the encoding: its
+// table's path, the word key, and its columns as the encoding lists them.
+// The encoding numbers unnamed indexes (index #1) in the order of their
+// lines, so a key's number moves when another is declared before it; its
+// columns do not, and on SQLite, the one engine where an unnamed key is
+// declared (checkNamed), they are its identity. parseState records the path
+// for every unnamed index of a state, so a key declared before is found by
+// its columns.
+func keyPath(table string, columns []string) string { return table + " key " + listText(columns) }
 
 // firstLine is a text's first line, for a message.
 func firstLine(s string) string {

@@ -409,13 +409,34 @@ func checkNameLength(v *validation) []refusal {
 // and constraints by name, and the encoding numbers unnamed ones in sorted
 // order, which shifts when one is added, so an unnamed object has no
 // identity to match against the database.
+//
+// The one exception is an unnamed key on SQLite: a UNIQUE constraint, which
+// SQLite backs with an index it names sqlite_autoindex_<table>_<n>, a name no
+// declaration can write, so the key's identity is its columns
+// (isUnnamedKey). Two such keys on the same columns would be one identity,
+// and are refused. Postgres and MySQL name the index behind an unnamed
+// UNIQUE with a name a declaration can write and every later change
+// addresses it by (Postgres <table>_<columns>_key, MySQL its first column's
+// name, measured on 17 and 8.4), so there the key is declared under that
+// name.
 func checkNamed(v *validation) []refusal {
 	var out []refusal
 	for _, o := range v.owners {
 		for _, t := range o.tables {
 			tp := tablePath(t.desc)
+			keys := map[string]bool{}
 			for _, ix := range t.desc.Indexes {
-				if ix.Name == "" {
+				switch {
+				case ix.Name != "":
+				case v.engine == render.DialectSQLite && isUnnamedKey(ix):
+					if k := listText(ix.Columns); keys[k] {
+						out = append(out, refusal{owner: o.label, object: keyPath(tp, ix.Columns), reason: "the table declares this unique key twice"})
+					} else {
+						keys[k] = true
+					}
+				case isUnnamedKey(ix):
+					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("a unique key on %v has no name; name it as %s names an unnamed UNIQUE (%s)", ix.Columns, v.engine, unnamedKeyName(v.engine, t.desc.Name, ix.Columns))})
+				default:
 					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("an index on %v has no name; name every index", ix.Columns)})
 				}
 			}
@@ -429,34 +450,62 @@ func checkNamed(v *validation) []refusal {
 	return out
 }
 
-// checkNamesUnique refuses a table or index name another table or index in
-// the same schema already has, in this contribution or another. Postgres and
-// SQLite keep tables and indexes in one namespace per schema, so an index
-// cannot share a table's name either; MySQL keeps index names per table, and
-// the rule holds there too, so a definition means the same on every engine.
+// isUnnamedKey reports whether ix is an unnamed UNIQUE constraint: unique,
+// no name and no predicate. Only CREATE UNIQUE INDEX writes a predicate, and
+// it always names its index.
+func isUnnamedKey(ix schema.Index) bool { return ix.Name == "" && ix.Unique && ix.Where == "" }
+
+// unnamedKeyName is the name the engine gives the index behind an unnamed
+// UNIQUE, for a refusal's advice: Postgres <table>_<columns>_key, MySQL its
+// first column's name. Both add a number when the name is taken, and
+// Postgres shortens a long one, so the advice is where to look, and the
+// catalogue has the name to declare.
+func unnamedKeyName(engine, table string, columns []string) string {
+	if engine == render.DialectMySQL {
+		return columns[0]
+	}
+	return table + "_" + strings.Join(columns, "_") + "_key"
+}
+
+// checkNamesUnique refuses a table or index name another table or index
+// already has where the engine keeps them in one namespace, in this
+// contribution or another. Postgres and SQLite keep tables and indexes in one
+// namespace per schema, so an index cannot share a table's name either.
+// MySQL keeps index names per table, apart from table names, so two tables
+// may each have an index of one name (an unnamed UNIQUE on a column of that
+// name gives each one), and an index may share a table's name; measured on
+// Postgres 17, SQLite and MySQL 8.4 (TestNamesUnique_AreTheEngines). The
+// refusal names both objects.
 func checkNamesUnique(v *validation) []refusal {
 	type holder struct{ owner, path string }
 	seen := map[string]holder{}
 	var out []refusal
-	claim := func(o owned, schemaName, name, path string) {
-		key := schemaName + "\x00" + name
+	claim := func(o owned, key, name, path string) {
 		if h, ok := seen[key]; ok {
 			out = append(out, refusal{owner: o.label, object: path, reason: fmt.Sprintf("the name %q is also %s of %s", name, h.path, h.owner)})
 			return
 		}
 		seen[key] = holder{owner: o.label, path: path}
 	}
+	// indexKey is where an index name must be unique: its schema, and on
+	// MySQL its table, in a namespace apart from the tables'.
+	indexKey := func(t schema.Table, name string) string {
+		if v.engine == render.DialectMySQL {
+			return "index\x00" + t.Schema + "\x00" + t.Name + "\x00" + name
+		}
+		return t.Schema + "\x00" + name
+	}
 	for _, o := range v.owners {
 		for _, t := range o.tables {
 			tp := tablePath(t.desc)
-			claim(o, t.desc.Schema, t.desc.Name, tp)
+			claim(o, t.desc.Schema+"\x00"+t.desc.Name, t.desc.Name, tp)
 			for _, ix := range t.desc.Indexes {
 				if ix.Name != "" {
-					claim(o, t.desc.Schema, ix.Name, tp+" index "+quote(ix.Name))
+					claim(o, indexKey(t.desc, ix.Name), ix.Name, tp+" index "+quote(ix.Name))
 				}
 			}
 			for _, ix := range t.desc.EngineIndexes {
-				claim(o, t.desc.Schema, ix.Name, tp+" engine_index "+quote(ix.Name))
+				claim(o, indexKey(t.desc, ix.Name), ix.Name, tp+" engine_index "+quote(ix.Name))
 			}
 		}
 	}

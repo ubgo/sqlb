@@ -526,7 +526,8 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		return tmp
 	}
 	// SQLite names no unique constraint; it reports the index behind one as
-	// sqlite_autoindex_<table>_<n>, matched by its columns.
+	// sqlite_autoindex_<table>_<n>, matched by its columns, whether the
+	// constraint was declared with a name or as an unnamed key.
 	autoIndexFor := func(ix schema.Index) (string, bool) {
 		if p.engine != render.DialectSQLite || !ix.Unique {
 			return "", false
@@ -540,7 +541,7 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	}
 	var missing []indexChange
 	for _, ix := range sortedIndexes(t.desc.Indexes) {
-		ip := tp + " index " + quote(ix.Name)
+		ip := indexPath(tp, ix)
 		name := ix.Name
 		if !exists(name) {
 			if auto, ok := autoIndexFor(ix); ok {
@@ -580,7 +581,12 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	}
 	undeclared := p.undeclaredIndexes(lt, matched)
 	for _, c := range missing {
-		if dup, ok := p.sameShape(t.desc, *c.desc, undeclared); ok {
+		dup, ok := p.sameShape(t.desc, *c.desc, undeclared)
+		switch {
+		case ok && c.name == "":
+			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; declaring this key would make a second copy. Declare that index by its name instead", dup), nil)
+			continue
+		case ok:
 			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; building %q would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, %q)", dup, c.name, dup), nil)
 			continue
 		}
@@ -597,6 +603,15 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.report(ip, "the database has this index and no definition declares it; left in place")
 	}
+}
+
+// indexPath is a declared index's path in a plan: under its name, or for an
+// unnamed key, which only SQLite declares, under its columns (keyPath).
+func indexPath(table string, ix schema.Index) string {
+	if ix.Name == "" {
+		return keyPath(table, ix.Columns)
+	}
+	return table + " index " + quote(ix.Name)
 }
 
 // isSQLiteAutoIndex reports whether a SQLite index is one the engine made for
