@@ -116,6 +116,8 @@ const (
 	myIndexes    = "information_schema.statistics"
 	myFKs        = "key_column_usage"
 	myChecks     = "check_constraints"
+	myViews      = "view_table_usage"
+	myReferences = "key_column_usage r"
 	ltTable      = "'sqlite_%' AND name = ?"
 	ltPKIndex    = "origin = 'pk'"
 	ltColumns    = "ORDER BY cid"
@@ -271,11 +273,15 @@ func TestRead_MySQL(t *testing.T) {
 			{"app", "orders", "orders_ab", false, "a", "A"},
 			{"app", "orders", "orders_ab", false, "b", "D"},
 		}},
+		// The references query also reads key_column_usage, so it is matched
+		// before the foreign keys.
+		{match: myReferences, cols: []string{"s", "t", "c", "fs", "ft", "n"}, rows: [][]driver.Value{{"app", "orders", "id", "app", "lines", "lines_order_fk"}}},
 		{match: myFKs, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}, rows: [][]driver.Value{
 			{"app", "orders", "fk", "a", "app", "p", "x", "CASCADE", "NO ACTION"},
 			{"app", "orders", "fk", "b", "app", "p", "y", "CASCADE", "NO ACTION"},
 		}},
 		{match: myChecks, cols: []string{"s", "t", "n", "e"}, rows: [][]driver.Value{{"app", "orders", "orders_id_positive", "(`id` > 0)"}}},
+		{match: myViews, cols: []string{"s", "t", "vs", "v"}, rows: [][]driver.Value{{"app", "orders", "app", "recent"}}},
 	}}
 	snap, err := catalog.Read(context.Background(), f.open(), mysql.Dialect{}, []string{"orders"})
 	if err != nil {
@@ -312,8 +318,23 @@ func TestRead_MySQL(t *testing.T) {
 	if fk := o.ForeignKeys[0]; strings.Join(fk.Columns, ",") != "a,b" || strings.Join(fk.RefColumns, ",") != "x,y" || fk.RefTable != "app.p" || fk.OnDelete != schema.Cascade {
 		t.Fatalf("mysql foreign key: %+v", fk)
 	}
+	if want := []catalog.Dependent{
+		{Kind: catalog.DependentIndex, Table: "app.orders", Name: "orders_expr"},
+		{Kind: catalog.DependentView, Table: "app.recent", Name: "recent"},
+		{Column: "a", Kind: catalog.DependentForeignKey, Table: "app.orders", Name: "fk"},
+		{Column: "a", Kind: catalog.DependentIndex, Table: "app.orders", Name: "orders_ab"},
+		{Column: "b", Kind: catalog.DependentForeignKey, Table: "app.orders", Name: "fk"},
+		{Column: "b", Kind: catalog.DependentIndex, Table: "app.orders", Name: "orders_ab"},
+		{Column: "code", Kind: catalog.DependentIndex, Table: "app.orders", Name: "orders_code"},
+		{Column: "id", Kind: catalog.DependentCheck, Table: "app.orders", Name: "orders_id_positive"},
+		{Column: "id", Kind: catalog.DependentForeignKey, Table: "app.lines", Name: "lines_order_fk"},
+		{Column: "id", Kind: catalog.DependentIndex, Table: "app.orders", Name: "PRIMARY"},
+	}; !reflect.DeepEqual(o.Dependents, want) {
+		t.Errorf("mysql dependents:\n%+v\nwant\n%+v", o.Dependents, want)
+	}
 	filters := []string{"AND (c.table_schema, c.table_name) IN ((?, ?))\n", "AND (table_schema, table_name) IN ((?, ?))\n",
-		"AND (k.table_schema, k.table_name) IN ((?, ?))\n", "AND (tc.table_schema, tc.table_name) IN ((?, ?))\n"}
+		"AND (k.table_schema, k.table_name) IN ((?, ?))\n", "AND (tc.table_schema, tc.table_name) IN ((?, ?))\n",
+		"WHERE (table_schema, table_name) IN ((?, ?))\n", "AND (r.referenced_table_schema, r.referenced_table_name) IN ((?, ?))\n"}
 	for _, s := range f.seen[1:] {
 		if !slices.ContainsFunc(filters, func(w string) bool { return strings.Contains(s.sql, w) }) || !slices.Equal(s.args, []any{"app", "orders"}) {
 			t.Errorf("a question not filtered on the named table: %s %v", s.sql, s.args)
@@ -462,6 +483,8 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 	myCol := fakeQuery{match: myColumns, cols: columnCols}
 	myChk := fakeQuery{match: myChecks, cols: []string{"s", "t", "n", "e"}, rows: [][]driver.Value{{"app", "t", "t_check", "(`c` > 0)"}}}
 	myIdx := fakeQuery{match: myIndexes, cols: []string{"s", "t", "i", "u", "c", "o"}, rows: [][]driver.Value{{"app", "t", "t_c", true, "c", "A"}}}
+	myView := fakeQuery{match: myViews, cols: []string{"s", "t", "vs", "v"}, rows: [][]driver.Value{{"app", "t", "app", "v"}}}
+	myRef := fakeQuery{match: myReferences, cols: []string{"s", "t", "c", "fs", "ft", "n"}, rows: [][]driver.Value{{"app", "t", "c", "app", "u", "u_fk"}}}
 	myFK := fakeQuery{match: myFKs, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}, rows: [][]driver.Value{{"app", "t", "fk", "c", "app", "p", "x", "CASCADE", "NO ACTION"}}}
 	ltT := fakeQuery{match: ltTable, cols: []string{"strict", "wr"}, rows: [][]driver.Value{{int64(0), int64(0)}}}
 	ltPKI := fakeQuery{match: ltPKIndex, cols: []string{"n"}, rows: [][]driver.Value{{int64(0)}}}
@@ -517,6 +540,10 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		{"mysql foreign keys close fails", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, failClose(myFK)}},
 		{"mysql checks refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, refuse(myChk)}},
 		{"mysql check does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, noScan(myChk)}},
+		{"mysql views refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk, refuse(myView)}},
+		{"mysql view does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk, noScan(myView)}},
+		{"mysql references refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, refuse(myRef), myFK, myChk, myView}},
+		{"mysql reference does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, noScan(myRef), myFK, myChk, myView}},
 		{"sqlite table refused", sqlite.Dialect{}, []fakeQuery{refuse(ltT)}},
 		{"sqlite table row fails", sqlite.Dialect{}, []fakeQuery{failRow(ltT)}},
 		{"sqlite table does not scan", sqlite.Dialect{}, []fakeQuery{noScan(ltT)}},
@@ -553,7 +580,7 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		qs []fakeQuery
 	}{
 		"postgres": {postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, pgDep}},
-		"mysql":    {mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk}},
+		"mysql":    {mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myRef, myFK, myChk, myView}},
 		"sqlite":   {sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, ltInfo, ltSQL, ltFK, ltRefPK}},
 	} {
 		if _, err := catalog.Read(ctx, (&faultDB{queries: c.qs}).open(), c.d, []string{"t"}); err != nil {

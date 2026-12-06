@@ -46,6 +46,8 @@ const (
 	pgTypes       = "TestCatalog_PostgresReadsTypesWithTheirModifiers"
 	myOwnSchema   = "TestCatalog_MySQLReadsATableInItsOwnSchema"
 	myFacts       = "TestCatalog_MySQLReadsColumnFactsChecksAndComments"
+	myUnmodelled  = "TestCatalog_MySQLReadsUnmodelledColumnAttributes"
+	myDepends     = "TestCatalog_MySQLReadsDependents"
 	ltNamed       = "TestCatalog_SQLiteReadsOnlyTheNamedTables"
 	ltNullability = "TestCatalog_SQLiteKeyNullabilityIsTheEngines"
 )
@@ -59,7 +61,7 @@ var (
 	noComments     = none("SQLite keeps no comments")
 	noKeyName      = none("only Postgres names a primary key per table; MySQL's is always PRIMARY and SQLite names none")
 	sqlitePhase2   = none("phase 2: SQLite keeps it only in the CREATE TABLE text in sqlite_master, which would have to be parsed")
-	mysqlDepPhase2 = none("phase 2: phase 1 refuses every drop on MySQL, the one change that needs a table's dependents")
+	onlyMySQLExtra = none("only MySQL restates a whole column (MODIFY COLUMN), the statement an attribute no schema.Column field holds would be lost by")
 )
 
 // fieldReads maps every field reachable from a Snapshot, as Type.Field, to
@@ -85,11 +87,11 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Table.ForeignKeys":       {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.Checks":            {"postgres": by(pgChecksCase), "mysql": by(myFacts), "sqlite": sqlitePhase2},
 	"Table.NotValid":          {"postgres": by(pgChecksCase), "mysql": noValidity, "sqlite": noValidity},
-	"Table.Dependents":        {"postgres": by(pgDependsCase), "mysql": mysqlDepPhase2, "sqlite": sqlitePhase2},
-	"Dependent.Column":        {"postgres": by(pgDependsCase), "mysql": mysqlDepPhase2, "sqlite": sqlitePhase2},
-	"Dependent.Kind":          {"postgres": by(pgDependsCase), "mysql": mysqlDepPhase2, "sqlite": sqlitePhase2},
-	"Dependent.Table":         {"postgres": by(pgDependsCase), "mysql": mysqlDepPhase2, "sqlite": sqlitePhase2},
-	"Dependent.Name":          {"postgres": by(pgDependsCase), "mysql": mysqlDepPhase2, "sqlite": sqlitePhase2},
+	"Table.Dependents":        {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Dependent.Column":        {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Dependent.Kind":          {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Dependent.Table":         {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Dependent.Name":          {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
 	"Column.Name":             {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Column.Type":             {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Column.ColumnType":       {"postgres": by(pgTypes), "mysql": by(myOwnSchema), "sqlite": noColumnType},
@@ -100,6 +102,7 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Column.Generated":        {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
 	"Column.Collation":        {"postgres": by(pgCollations), "mysql": by(myFacts), "sqlite": sqlitePhase2},
 	"Column.CollationVisible": {"postgres": by(pgCollations), "mysql": noVisibility, "sqlite": noVisibility},
+	"Column.Unmodelled":       {"postgres": onlyMySQLExtra, "mysql": by(myUnmodelled), "sqlite": onlyMySQLExtra},
 }
 
 // TestSnapshot_EveryFieldIsRead is the detector for a field nothing reads:
