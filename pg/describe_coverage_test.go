@@ -179,6 +179,7 @@ var engineClauses = map[string]clauseCase{
 
 	"mysql.PrimaryKey":              {sample: mysql.PrimaryKey(ecID)},
 	"mysql.Unique":                  {sample: mysql.Unique(ecMyCon, ecName)},
+	"mysql.UnnamedUnique":           {sample: mysql.UnnamedUnique(ecName)},
 	"mysql.TableIndex":              {sample: mysql.TableIndex(mysql.Index{Name: "t_i"}, ecName)},
 	"mysql.TableFulltext":           {sample: mysql.TableFulltext(mysql.Index{Name: "t_f"}, ecName)},
 	"mysql.TableSpatial":            {sample: mysql.TableSpatial(mysql.Index{Name: "t_s"}, ecName)},
