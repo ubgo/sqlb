@@ -240,8 +240,8 @@ func (s engineSupport) on(engine string) support {
 }
 
 // changeEngines is what every engine does with every kind. Phase 1 makes
-// every kind on Postgres, and only CREATE TABLE and ADD COLUMN on SQLite and
-// MySQL; phase 2 makes every SQLite kind but adding an index (plain
+// every kind on Postgres, and only CREATE TABLE, ADD COLUMN and an added
+// index on SQLite and MySQL; phase 2 makes every SQLite kind (plain
 // statements, or the table rebuild of plan_sqlite.go), and SQLite skips
 // rebuild index and validate constraint, which never arise there. Every
 // supportNotInPhase1 entry below is what phase 2 still has to do, for one of
@@ -253,7 +253,7 @@ func (s engineSupport) on(engine string) support {
 //     a type or a column's comment only by MODIFY COLUMN, which restates the
 //     whole column and so must be rendered from the catalogue's column, and
 //     renames a constraint only by dropping and adding it;
-//   - the engine has a plain statement for it (an index built, dropped or
+//   - the engine has a plain statement for it (an index replaced, dropped or
 //     renamed, on SQLite by dropping and building it again; a table or
 //     column renamed or dropped; on MySQL a default set or dropped, a
 //     foreign key or check added or dropped), but phase 1 neither renders
@@ -269,7 +269,7 @@ func (s engineSupport) on(engine string) support {
 var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateTable:        {supportRuns, supportRuns, supportRuns},
 	ChangeAddColumn:          {supportRuns, supportRuns, supportRuns},
-	ChangeAddIndex:           {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeAddIndex:           {supportRuns, supportRuns, supportRuns},
 	ChangeRebuildIndex:       {supportRuns, supportSkipped, supportNotInPhase1},
 	ChangeReplaceIndex:       {supportRuns, supportRuns, supportNotInPhase1},
 	ChangeSetDefault:         {supportRuns, supportRuns, supportNotInPhase1},

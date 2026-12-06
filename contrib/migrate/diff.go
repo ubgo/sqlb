@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ubgo/sqlb/catalog"
@@ -240,7 +241,7 @@ func notMade(k ChangeKind, engine, owner, object, why string) (Finding, bool) {
 	case supportSkipped, supportRuns:
 		return Finding{}, false
 	case supportNotInPhase1:
-		f.Message, f.Err = fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has", k, why, engine), ErrNotInPhase1
+		f.Message, f.Err = fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has", k, why, engine), ErrNotInPhase1
 	default:
 		f.Message = fmt.Sprintf("%s (%s) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has", k, why)
 	}
@@ -540,14 +541,24 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		matched[tmp] = true
 		return tmp
 	}
-	// SQLite names no unique constraint; it reports the index behind one as
-	// sqlite_autoindex_<table>_<n>, matched by its columns.
+	// The index an engine named for a unique key, matched by its columns:
+	// SQLite names no unique constraint and reports the index behind a named
+	// one as sqlite_autoindex_<table>_<n>; MySQL names an unnamed key after
+	// its first column, numbered _2, _3 when that is taken.
 	autoIndexFor := func(ix schema.Index) (string, bool) {
-		if p.engine != render.DialectSQLite || !ix.Unique {
+		var engineNamed func(string) bool
+		switch {
+		case !ix.Unique:
+			return "", false
+		case p.engine == render.DialectSQLite:
+			engineNamed = isSQLiteAutoIndex
+		case p.engine == render.DialectMySQL && ix.Name == "":
+			engineNamed = func(name string) bool { return isMySQLKeyName(name, ix.Columns[0]) }
+		default:
 			return "", false
 		}
 		for _, li := range lt.Indexes {
-			if isSQLiteAutoIndex(li.Name) && !matched[li.Name] && li.Unique && slices.Equal(li.Columns, ix.Columns) {
+			if engineNamed(li.Name) && !matched[li.Name] && li.Unique && slices.Equal(li.Columns, ix.Columns) {
 				return li.Name, true
 			}
 		}
@@ -555,7 +566,7 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	}
 	var missing []indexChange
 	for _, ix := range sortedIndexes(t.desc.Indexes) {
-		ip := tp + " index " + quote(ix.Name)
+		ip := indexPath(tp, ix)
 		name := ix.Name
 		if !exists(name) {
 			if auto, ok := autoIndexFor(ix); ok {
@@ -595,7 +606,12 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	}
 	undeclared := p.undeclaredIndexes(lt, matched)
 	for _, c := range missing {
-		if dup, ok := p.sameShape(t.desc, *c.desc, undeclared); ok {
+		dup, ok := p.sameShape(t.desc, *c.desc, undeclared)
+		switch {
+		case ok && c.name == "":
+			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; declaring this key would make a second copy. Declare that index by its name instead", dup), nil)
+			continue
+		case ok:
 			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; building %q would make a second copy. If it is the same index under its old name, say so with RenameIndex(<the index>, %q)", dup, c.name, dup), nil)
 			continue
 		}
@@ -612,6 +628,37 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.report(ip, "the database has this index and no definition declares it; left in place")
 	}
+}
+
+// keyPath is the path an unnamed key, which only MySQL declares, has in a
+// plan and a finding: its table's path, the word key, and its columns as the
+// encoding lists them. The encoding numbers unnamed indexes (index #1) in
+// the order of their lines, so a key's number moves when another is
+// declared before it; its columns do not, and they are its identity.
+func keyPath(table string, columns []string) string { return table + " key " + listText(columns) }
+
+// indexPath is a declared index's path in a plan: under its name, or for an
+// unnamed key under its columns (keyPath).
+func indexPath(table string, ix schema.Index) string {
+	if ix.Name == "" {
+		return keyPath(table, ix.Columns)
+	}
+	return table + " index " + quote(ix.Name)
+}
+
+// isMySQLKeyName reports whether name is one MySQL gives an unnamed key whose
+// first column is first: first itself, or first_<n> for a number n of 2 or
+// more, which it uses when the name is taken on the table (measured on 8.4).
+func isMySQLKeyName(name, first string) bool {
+	if name == first {
+		return true
+	}
+	n, ok := strings.CutPrefix(name, first+"_")
+	if !ok || n == "" || n[0] == '0' {
+		return false
+	}
+	v, err := strconv.Atoi(n)
+	return err == nil && v >= 2
 }
 
 // isSQLiteAutoIndex reports whether a SQLite index is one the engine made for

@@ -112,7 +112,11 @@ import (
 // one kind are sorted by their own lines and written as `index #1`, `index
 // #2`, so two of them never read as one object and their declaration order
 // does not matter. Two tables, columns, or named indexes or foreign keys of
-// one name are refused, because the encoding could not tell them apart.
+// one name are refused, because the encoding could not tell them apart. The
+// one unnamed index a run accepts is a key on MySQL (checkNamed): its lines
+// start with its columns, so its number follows them whatever the
+// declaration order, and a plan knows it by its columns rather than its
+// number (keyPath).
 
 // canonicalHeader is the format line every encoding starts with. A later
 // format raises the number, and its checksums get a new prefix, so a recorded
@@ -384,11 +388,17 @@ func (e *encoder) list(path, field string, v []string) {
 	if len(v) == 0 {
 		return
 	}
+	e.line(path, field, listText(v))
+}
+
+// listText is a list of names as the encoding writes it: each quoted, in
+// brackets, separated by spaces.
+func listText(v []string) string {
 	quoted := make([]string, len(v))
 	for i, s := range v {
 		quoted[i] = quote(s)
 	}
-	e.line(path, field, "["+strings.Join(quoted, " ")+"]")
+	return "[" + strings.Join(quoted, " ") + "]"
 }
 
 // flag writes a boolean field when it is true.

@@ -232,7 +232,7 @@ schema.Table{
 }
 ```
 
-- `Column.Identity` is an `IdentityKind`: `IdentityNone`, the zero value, for a column the application writes; `IdentityByDefault` for one the engine numbers unless an `INSERT` gives a value, a Postgres `BY DEFAULT` identity or a MySQL `AUTO_INCREMENT`; `IdentityAlways` for a Postgres identity that refuses one.
+- `Column.Identity` is an `IdentityKind`: `IdentityNone`, the zero value, for a column the application writes; `IdentityByDefault` for one the engine numbers unless an `INSERT` gives a value, a Postgres `BY DEFAULT` identity or a MySQL `AUTO_INCREMENT`; `IdentityAlways` for a Postgres identity that refuses one; `IdentitySerial` for a Postgres `serial` or `bigserial` column, whose default draws from a sequence the column owns, which takes an explicit value too and is not an identity to Postgres, so changing between the two is a new column.
 - `Column.Generated` is a `Generated`: `Expr`, the expression as the engine's SQL with bare columns, and `Stored`, false for a virtual column computed when read. An empty `Expr` is a column that is not generated.
 - `Column.Collation` is the collation the definition states, by the engine's name, `schema.name` when it was declared with a schema. Empty means the definition states none, and a comparison does not judge it, as a nil `Orders` is not judged.
 - `Table.Checks` is the named `CHECK` constraints, each a `Check` with a `Name` and the predicate as `Expr`. It says which rule is declared under which name; whether the engine enforces it (Postgres 18 and MySQL can declare one `NOT ENFORCED`) and whether a Postgres child table inherits it are not described.

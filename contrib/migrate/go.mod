@@ -2,7 +2,7 @@ module github.com/ubgo/sqlb/contrib/migrate
 
 go 1.24
 
-require github.com/ubgo/sqlb v0.1.6
+require github.com/ubgo/sqlb v0.1.7
 
 // On the migrate-phase2 integration branch this module needs root code no tag
 // holds yet (ddl.CreateTableReady.BuildUnder, sqlite.Rebuild's IntoDeclared,
