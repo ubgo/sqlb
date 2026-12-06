@@ -132,6 +132,19 @@ type UnrestrictedAddColumn interface {
 	SupportsUnrestrictedAddColumn() bool
 }
 
+// ExpressionDefaults is satisfied by a dialect that refuses a plain literal as
+// the default of some column types and takes the same value in parentheses,
+// as an expression default. MySQL is the case: a TEXT, BLOB, JSON or spatial
+// column refuses DEFAULT 'x' with error 1101 in CREATE TABLE, ADD COLUMN and
+// MODIFY COLUMN, and takes DEFAULT ('x') since 8.0.13, measured on 8.4. A DDL
+// builder asks it with the column's type as the dialect spells it, TEXT or
+// LONGBLOB or VARCHAR(40), and writes a literal default in parentheses when it
+// reports true. Postgres and SQLite decline it: both take a literal default on
+// every type.
+type ExpressionDefaults interface {
+	DefaultNeedsExpression(typeSpelling string) bool
+}
+
 // UntypedParameters is satisfied by a dialect that cannot infer a type for a
 // bound parameter passed to a function taking any type, and says how to give
 // it one. Postgres is the case: concat($1) fails with "could not determine

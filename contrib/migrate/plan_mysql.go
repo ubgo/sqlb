@@ -38,8 +38,11 @@ import (
 //     SRID), which it would drop.
 //   - A default alone is ALTER COLUMN SET DEFAULT with the declared text
 //     (mysql.SetDefaultFrom) or DROP DEFAULT, which touch nothing else; MySQL
-//     refuses SET DEFAULT on a JSON, TEXT, BLOB or GEOMETRY column (1101), so
-//     there the default goes by MODIFY.
+//     refuses SET DEFAULT on a JSON, TEXT, BLOB or GEOMETRY column in any
+//     form (1101), so there a default is set by MODIFY, whose restatement
+//     writes it in the expression form ('x') those types take
+//     (render.ExpressionDefaults), and dropped by DROP DEFAULT, which they
+//     take (both measured on 8.4).
 //   - A table's comment is ALTER TABLE ... COMMENT.
 //   - A foreign key or check is added by ADD CONSTRAINT after the check of the
 //     rows, a check replaced and a constraint renamed by DROP and ADD in one
@@ -71,7 +74,8 @@ func (p *planner) needModify(d columnDifference) { p.modify = append(p.modify, d
 
 // mysqlNoSetDefault is the data types MySQL refuses ALTER COLUMN SET DEFAULT
 // on, whatever the form of the default (1101): their default is an
-// expression, which only a column definition takes.
+// expression, which only a column definition takes. ALTER COLUMN DROP
+// DEFAULT it takes on them.
 var mysqlNoSetDefault = []string{
 	"json", "tinytext", "text", "mediumtext", "longtext", "tinyblob", "blob", "mediumblob", "longblob",
 	"geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection",
@@ -87,7 +91,7 @@ var mysqlCharacterTypes = []string{"char", "varchar", "tinytext", "text", "mediu
 func (p *planner) planMySQLColumn(t ownedTable, c schema.Column, lc catalog.Column, cp string) {
 	diffs, def := p.modify, p.defaultDiff
 	p.modify, p.defaultDiff = nil, nil
-	if def != nil && (len(diffs) > 0 || slices.Contains(mysqlNoSetDefault, lc.Type)) {
+	if def != nil && (len(diffs) > 0 || slices.Contains(mysqlNoSetDefault, lc.Type) && (def.kind == ChangeSetDefault || c.Nullable)) {
 		diffs, def = append(diffs, *def), nil
 	}
 	ct, ok := t.def.(*ddl.CreateTableReady[mysql.Dialect])
@@ -141,10 +145,21 @@ func (p *planner) planMySQLColumn(t ownedTable, c schema.Column, lc catalog.Colu
 	p.changes = append(p.changes, ch)
 }
 
-// mysqlDefaultChange plans SET DEFAULT to the declared default, or DROP
-// DEFAULT, of a MySQL column whose default alone differs.
+// mysqlDefaultChange plans SET DEFAULT to the declared default of a MySQL
+// column whose default alone differs, or removes it. Removing is DROP DEFAULT
+// on a NOT NULL column and SET DEFAULT NULL on a nullable one, because DROP
+// DEFAULT leaves a nullable column with no default at all, so an INSERT that
+// leaves it out fails under a strict sql_mode (1364), where the declaration,
+// a nullable column with no default, is DEFAULT NULL on a new install; the
+// catalogue reads the two alike (measured on 8.4). A nullable JSON, TEXT or
+// BLOB column refuses SET DEFAULT NULL too (1101), and planMySQLColumn sends
+// it to MODIFY COLUMN instead, which restates it with DEFAULT NULL.
 func (p *planner) mysqlDefaultChange(ct *ddl.CreateTableReady[mysql.Dialect], c schema.Column, cp string, d columnDifference) {
-	clause := mysql.DropDefault(sqlb.Col[any](ct.Table(), c.Name))
+	col := sqlb.Col[any](ct.Table(), c.Name)
+	clause := mysql.DropDefault(col)
+	if c.Nullable {
+		clause = mysql.SetDefault[any](col, nil)
+	}
 	if d.kind == ChangeSetDefault {
 		spec, _, err := declaredColumn(ct, c.Name)
 		if err != nil {

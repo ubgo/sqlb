@@ -74,6 +74,10 @@ type dropTarget struct {
 	// that rebuilds it; zero for a retired table, and for a table the owner
 	// does not declare.
 	on ownedTable
+	// shared is the table the object is on when several owners of a SQLite
+	// run declare or extend it, which a rebuild makes from every owner's
+	// declaration (plan_sqlite_shared.go); nil otherwise.
+	shared *sharedTable
 }
 
 // dropKinds is the change that drops each kind of retired object, and
@@ -436,6 +440,16 @@ func (s *session) dropPlan(ctx context.Context, q execQuerier, owners []owned) (
 	live, err := catalog.Read(ctx, q, s.cfg.Dialect, dropTables(targets))
 	if err != nil {
 		return dropPhase{}, fmt.Errorf("migrate: reading the catalogue for the drops: %w", err)
+	}
+	for i, t := range targets {
+		for _, o := range s.owners {
+			if o.c.Owner != t.owner {
+				continue
+			}
+			if st, ok := sharedTables(render.DialectName(s.cfg.Dialect), s.owners, o, live)[t.key()]; ok {
+				targets[i].shared = &st
+			}
+		}
 	}
 	changes, findings := planDrops(s.cfg.Dialect, targets, live)
 	findings = append(findings, s.withoutDirect(changes)...)

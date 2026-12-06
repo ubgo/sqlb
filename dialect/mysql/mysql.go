@@ -14,6 +14,8 @@ package mysql
 
 import (
 	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/ubgo/sqlb/render"
 )
@@ -48,6 +50,28 @@ func (Dialect) SupportsCombinedAlter() bool { return true }
 // column CREATE TABLE would, filling existing rows with the column's implicit
 // default when it is NOT NULL.
 func (Dialect) SupportsUnrestrictedAddColumn() bool { return true }
+
+// DefaultNeedsExpression reports whether a column of the type MySQL spells
+// typeSpelling takes a default only in its expression form: the TEXT and
+// BLOB types of every size, JSON and the spatial types, which refuse a plain
+// literal default with error 1101 and take ('x') since 8.0.13 (measured on
+// 8.4). The name is read without its case, its length and anything after a
+// space, so LONGTEXT, TEXT(200) and TEXT CHARACTER SET utf8mb4 all match. See
+// render.ExpressionDefaults.
+func (Dialect) DefaultNeedsExpression(typeSpelling string) bool {
+	name := strings.ToLower(strings.TrimSpace(typeSpelling))
+	if i := strings.IndexAny(name, "( "); i >= 0 {
+		name = name[:i]
+	}
+	return slices.Contains(expressionDefaultTypes, name)
+}
+
+// expressionDefaultTypes is every MySQL type DefaultNeedsExpression reports,
+// by its bare lower-case name.
+var expressionDefaultTypes = []string{
+	"tinytext", "text", "mediumtext", "longtext", "tinyblob", "blob", "mediumblob", "longblob", "json",
+	"geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection",
+}
 
 // NumericParam casts an integer parameter to SIGNED, or an unsigned one to
 // UNSIGNED, so a DECIMAL beside it in COALESCE or arithmetic does not widen the

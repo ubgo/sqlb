@@ -906,6 +906,7 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	renames := planRenames(o, live, h, s.refs, s.cfg)
 	// The owner compares only what is its own on a table another owner
 	// extends, or on one it extends (claims.view).
+	o.shared = sharedTables(render.DialectName(d), s.owners, o, renames.after)
 	renames.after = s.claims.view(o, renames.after)
 	canon, err := canonicalise(ctx, q, d, o, renames.after)
 	if err != nil {

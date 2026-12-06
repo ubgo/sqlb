@@ -218,10 +218,16 @@ func duplicatesQuery(d render.Dialect, table string, ix schema.Index) string {
 // the rows hold one, before any statement of the change runs.
 func duplicatesCheck(d render.Dialect, table string, ix schema.Index) func(ctx context.Context, q sqlb.DBTX) error {
 	query := duplicatesQuery(d, table, ix)
+	// what names the index, or an unnamed key by its columns, which is all
+	// it has until the engine names it.
+	what := fmt.Sprintf("index %q", ix.Name)
+	if ix.Name == "" {
+		what = fmt.Sprintf("the unique key on (%s)", strings.Join(ix.Columns, ", "))
+	}
 	return func(ctx context.Context, q sqlb.DBTX) error {
 		rows, err := q.QueryContext(ctx, query)
 		if err != nil {
-			return fmt.Errorf("checking %s for duplicate keys of index %q: %w", table, ix.Name, err)
+			return fmt.Errorf("checking %s for duplicate keys of %s: %w", table, what, err)
 		}
 		values := make([]string, len(ix.Columns))
 		var count int64
@@ -235,7 +241,7 @@ func duplicatesCheck(d render.Dialect, table string, ix schema.Index) func(ctx c
 			err = rows.Scan(dest...)
 		}
 		if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("checking %s for duplicate keys of index %q: %w", table, ix.Name, err)
+			return fmt.Errorf("checking %s for duplicate keys of %s: %w", table, what, err)
 		}
 		if !found {
 			return nil
@@ -244,7 +250,7 @@ func duplicatesCheck(d render.Dialect, table string, ix schema.Index) func(ctx c
 		for i, v := range values {
 			quoted[i] = fmt.Sprintf("%q", v)
 		}
-		return fmt.Errorf("%w: index %q on %s: %d rows hold (%s) = (%s); remove or change the duplicates, then run again",
-			ErrDuplicateKeys, ix.Name, table, count, strings.Join(ix.Columns, ", "), strings.Join(quoted, ", "))
+		return fmt.Errorf("%w: %s on %s: %d rows hold (%s) = (%s); remove or change the duplicates, then run again",
+			ErrDuplicateKeys, what, table, count, strings.Join(ix.Columns, ", "), strings.Join(quoted, ", "))
 	}
 }

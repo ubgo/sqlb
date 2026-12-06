@@ -126,6 +126,11 @@ type owned struct {
 	// statements are the contribution's statements, rendered for the run's
 	// engine, in the order written.
 	statements []ownedStatement
+	// shared is, while the owner is planned on SQLite, every table it
+	// declares or extends that another owner of the run extends or
+	// declares, which a rebuild makes from every owner's declaration
+	// (plan_sqlite_shared.go).
+	shared map[string]sharedTable
 }
 
 // ownedTable is one table with its description.

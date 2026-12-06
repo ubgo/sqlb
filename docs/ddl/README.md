@@ -224,6 +224,8 @@ Both are an `SQLType[T]`, typed to the column, so a `Portable[int64]` cannot be 
 
 A column that stores JSON, declared `As(ddl.Portable[json.RawMessage](schema.TypeJSON))` or `As(ddl.RawJSONType[T]("jsonb"))` for a Go type such as `pg.JSON[T]`, takes its default as JSON: a `json.RawMessage` or string as written, a `driver.Valuer` through `Value`, anything else through `json.Marshal`. It is checked with `json.Valid`, so invalid JSON fails `Build` with `ErrInvalidJSON` on every engine, and written as `('<json>')`, the one spelling all three accept: MySQL refuses a JSON column's plain literal default, measured. A type of another package that stores JSON implements `ddl.JSONStorer` to join the two. MySQL still refuses a backslash in any literal, so a JSON default with an escaped character cannot be written for MySQL; bind it at insert instead.
 
+MySQL refuses a plain literal default on a `TEXT`, `BLOB` or spatial column too (1101), and takes `DEFAULT ('x')`. A dialect that says so implements `render.ExpressionDefaults`, which `mysql.Dialect` does for those types, and `Default` then writes the literal in parentheses on such a column: `ddl.Column(body).As(ddl.RawType[string]("TEXT")).Default("x")` is `` `body` TEXT NOT NULL DEFAULT ('x') `` on MySQL and `"body" TEXT NOT NULL DEFAULT 'x'` on Postgres. A nil value stays a bare `NULL`, and the default still counts as a literal.
+
 ```go
 ddl.Column(profile).As(ddl.Portable[json.RawMessage](schema.TypeJSON)).Default(json.RawMessage(`{"theme":"dark"}`))
 ```

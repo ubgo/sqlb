@@ -274,9 +274,9 @@ var changeEngines = map[ChangeKind]engineSupport{
 
 // ErrNotInPhase1 is something a run on SQLite or MySQL does not make there:
 // an extension the application declares (Config.Extensions), which only
-// Postgres has, and on MySQL a UNIQUE constraint written inside CREATE TABLE
-// added to a table that exists, which is to be carried as a unique CREATE
-// INDEX instead. Phase 1 refused every change kind but a created table, an
+// Postgres has. Phase 1 refused every change kind but a created table, an
 // added column and an added index there with it (decision A21); phase 2
-// makes every kind on both engines. The database is left as it is.
+// makes every kind on both engines, a key written inside a MySQL CREATE
+// TABLE added to a table that exists included. The database is left as it
+// is.
 var ErrNotInPhase1 = errors.New("migrate: this change is not made on this engine in phase 1")

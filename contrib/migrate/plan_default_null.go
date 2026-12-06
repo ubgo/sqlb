@@ -18,8 +18,9 @@ import (
 )
 
 // A column's default and its nullability are changed on Postgres as below
-// (spec 7.4), and on SQLite by the table's rebuild (plan_sqlite.go), after
-// the same check for a NULL; MySQL refuses them with ErrNotInPhase1.
+// (spec 7.4), on SQLite by the table's rebuild (plan_sqlite.go) and on MySQL
+// by MODIFY COLUMN or ALTER COLUMN (plan_mysql.go), after the same check for
+// a NULL.
 //
 // A default is compared by meaning (catalog.CompareDefault). Two literals, or
 // a default on one side only, are judged, and a difference is SET DEFAULT or

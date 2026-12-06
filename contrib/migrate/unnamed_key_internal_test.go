@@ -151,9 +151,10 @@ func mysqlFixture(t *testing.T) fixture {
 // whose first column is one, so MySQL named them name and name_2 in the
 // order they were made: each is matched to the index with its columns, the
 // names crossed against the declaration order, and nothing is planned or
-// reported. With neither, each key is missing under its columns' path, and
-// adding a constraint to the table is phase 2's, refused with the advice to
-// carry it as a unique CREATE INDEX. With a unique index of a key's shape
+// reported. With neither, each key is missing under its columns' path and
+// added by ALTER TABLE ... ADD UNIQUE of its own declaration, unnamed, so
+// MySQL names it, breaking and checked for duplicate keys first. With a
+// unique index of a key's shape
 // under a name MySQL did not give, the key is refused as a second copy and
 // told to declare that index by its name.
 func TestDiff_AnUnnamedKeyIsMatchedByItsColumns(t *testing.T) {
@@ -174,12 +175,14 @@ func TestDiff_AnUnnamedKeyIsMatchedByItsColumns(t *testing.T) {
 	missing.Indexes = nil
 	changes, findings = diff(ownedOf(t, c), snapshot(f, missing), noCanon, recordedState{}, Config{Dialect: f.d})
 	paths := []string{`table "widgets" key ["name"]`, `table "widgets" key ["name" "color"]`}
-	if len(changes) != 0 || len(findings) != 2 {
-		t.Fatalf("missing keys: changes %v, findings %v; want two refusals", changes, findings)
+	if len(changes) != 2 || len(findings) != 0 {
+		t.Fatalf("missing keys: changes %v, findings %v; want two added", changes, findings)
 	}
-	for i, fi := range findings {
-		if fi.Object != paths[i] || !errors.Is(fi.Err, ErrNotInPhase1) || !strings.Contains(fi.Message, "carry it as a unique CREATE INDEX") {
-			t.Errorf("missing key %d: %v; want ErrNotInPhase1 at %s, advising a carried unique index", i, fi, paths[i])
+	adds := []string{"ALTER TABLE `widgets` ADD UNIQUE (`name`)", "ALTER TABLE `widgets` ADD UNIQUE (`name`, `color`)"}
+	for i, ch := range changes {
+		if ch.path != paths[i] || ch.changeKind != ChangeAddIndex || ch.effect != EffectBreaking || ch.check == nil ||
+			len(ch.script) != 1 || ch.script[0].SQL != adds[i] {
+			t.Errorf("missing key %d: %s %v %v %v; want %s adding it, breaking and checked", i, ch.path, ch.changeKind, ch.effect, ch.script, paths[i])
 		}
 	}
 

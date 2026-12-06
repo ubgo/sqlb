@@ -120,15 +120,46 @@ func (c ColumnDef[T]) As(t SQLType[T]) ColumnDef[T] { c.typ = t; return c }
 // and SQLite accept it too, measured on all three. Until 2026-09-22 a
 // json.RawMessage default was written as a byte-string literal, because it is
 // a []byte, which a jsonb column refuses.
+//
+// On a dialect implementing render.ExpressionDefaults, a literal default of a
+// type it names is written in parentheses too: MySQL refuses DEFAULT 'x' on a
+// TEXT, BLOB or spatial column (1101) and takes DEFAULT ('x'), measured on
+// 8.4. A nil value stays a bare NULL, which every type takes. The default is
+// still a literal (ColumnFacts), the same constant in another spelling.
 func (c ColumnDef[T]) Default(v T) ColumnDef[T] {
 	c.defIsExpr = false
 	c.def = func(a *render.Args, typ SQLType[T]) string {
 		if storesJSON(typ) {
 			return jsonLiteral(a, v)
 		}
-		return a.Literal(v)
+		lit := a.Literal(v)
+		if !isNil(v) && defaultNeedsExpression(a, typ) {
+			return "(" + lit + ")"
+		}
+		return lit
 	}
 	return c
+}
+
+// defaultNeedsExpression reports whether the dialect a renders for takes a
+// literal default of the column type typ only in parentheses
+// (render.ExpressionDefaults); typ is nil when the column was given no type,
+// and the type is then the one WriteColumn infers. A type that does not spell
+// reports false here and fails the build where WriteColumn spells it.
+func defaultNeedsExpression[T any](a *render.Args, typ SQLType[T]) bool {
+	ed, ok := a.Dialect().(render.ExpressionDefaults)
+	if !ok {
+		return false
+	}
+	if typ == nil {
+		t, err := inferType[T]()
+		if err != nil {
+			return false
+		}
+		typ = Portable[T](t)
+	}
+	spelling, err := typ.Spelling(a.Dialect())
+	return err == nil && ed.DefaultNeedsExpression(spelling)
 }
 
 // DefaultExpr gives the column a default computed by an expression of its own

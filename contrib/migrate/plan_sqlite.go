@@ -93,15 +93,26 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 	p.changes, p.constraintChanges = p.changes[:changesAt], p.constraintChanges[:constraintsAt]
 	tp := tablePath(t.desc)
 	ct, ok := t.def.(*ddl.CreateTableReady[sqliteddl.Dialect])
+	whole := t
+	if st, shared := p.o.shared[catalog.Key(t.desc.Schema, t.desc.Name)]; shared {
+		sct, desc, slive, carried, why := sharedRebuild(st, p.o.label, p.cfg.Dialect)
+		if why != "" {
+			p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt: %s", rebuildWhat(diffs), why), nil)
+			return
+		}
+		ct, ok, lt = sct, true, slive
+		diffs = append(diffs, carried...)
+		whole = ownedTable{def: ct, desc: desc}
+	}
 	if !ok {
 		p.refuse(tp, fmt.Sprintf("%s: the table can be created but not altered: SQLite changes it by rebuilding it from its declaration, which needs sqlite.CreateTable's builder, and this table is a %T", rebuildWhat(diffs), t.def), nil)
 		return
 	}
-	if lost := p.rebuildLoses(t, lt); len(lost) > 0 {
+	if lost := p.rebuildLoses(whole, lt); len(lost) > 0 {
 		p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt from its declaration, which would drop what no definition declares: %s; declare it, or drop it first", rebuildWhat(diffs), strings.Join(lost, ", ")), nil)
 		return
 	}
-	script, err := sqliteRebuildScript(ct, t.desc, lt)
+	script, err := sqliteRebuildScript(ct, whole.desc, lt)
 	if err != nil {
 		p.refuse(tp, fmt.Sprintf("%s: the rebuild does not build: %v", rebuildWhat(diffs), err), nil)
 		return
@@ -402,8 +413,24 @@ func (t dropTarget) sqliteChange(d render.Dialect, lt catalog.Table) (change, er
 
 // sqliteRebuild is a drop made by rebuilding the target's table from its
 // declaration, c being the change so far.
+//
+// On a table another owner extends, or that the target's owner extends, the
+// rebuild is made from every owner's declaration of it (sharedRebuild), so
+// it keeps the other owners' columns; it is refused when one of them differs
+// from its declaration, which a drop does not change.
 func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) (change, error) {
 	ct, ok := t.on.def.(*ddl.CreateTableReady[sqliteddl.Dialect])
+	desc := t.on.desc
+	if t.shared != nil {
+		sct, sdesc, slive, carried, why := sharedRebuild(*t.shared, t.owner, d)
+		if why == "" && len(carried) > 0 {
+			why = "the rebuild writes every owner's declaration of the table, and would change what another owner left as it is: " + rebuildWhat(carried)
+		}
+		if why != "" {
+			return change{}, fmt.Errorf("SQLite drops it only by rebuilding the table: %s", why)
+		}
+		ct, ok, desc, lt = sct, true, sdesc, slive
+	}
 	if !ok {
 		return change{}, fmt.Errorf("SQLite drops it only by rebuilding the table from its declaration, which needs the owner's sqlite.CreateTable builder of %s", t.table.Name)
 	}
@@ -412,7 +439,7 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 		checkText[c.Name] = c.Expr
 	}
 	var lost []string
-	for _, l := range undeclaredInRebuild(t.on.desc, lt, sqliteMainSchema) {
+	for _, l := range undeclaredInRebuild(desc, lt, sqliteMainSchema) {
 		switch {
 		case t.kind == ChangeDropColumn && l.kind == lostColumn && l.name == t.name:
 		case t.kind == ChangeDropColumn && l.kind != lostColumn && l.uses(t.name, checkText[l.name]):
@@ -427,7 +454,7 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 		slices.Sort(lost)
 		return change{}, fmt.Errorf("SQLite drops it only by rebuilding the table from its declaration, which would also drop what no definition declares: %s", strings.Join(lost, ", "))
 	}
-	script, err := sqliteRebuildScript(ct, t.on.desc, lt)
+	script, err := sqliteRebuildScript(ct, desc, lt)
 	if err != nil {
 		return change{}, err
 	}
