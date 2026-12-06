@@ -165,6 +165,8 @@ The generation rule, the fingerprint check, the unknown-migration rule, the stat
 
 ## Moving from numbered migrations
 
+A library used by applications it does not control has more to do than a module of one application: owners per instance, the `Legacy` entries and ledger it hands the application, the lock during the switch, plugins and its own start-up gate. [Moving a library onto auto mode](../../docs/migrate/moving-a-library.md) is that move, written from five libraries that made it; this section and [Moving from numbered migrations](../../docs/moving-from-numbered-migrations.md) are the mechanics both share.
+
 A module whose tables were made by numbered migrations has their rows in a ledger: in the central `sqlb_migrations`, written by `Ledger.Apply` under its owner, or in a ledger table of its own. Once it declares its tables and stops listing the migrations, `Auto` judges those rows migrations a newer release ran and refuses (`ErrUnknownMigration`). Adopting turns them into baseline rows, which record that the migration ran and are never judged unknown. The application names its old ledgers once, in `Config.Legacy`, and every call reads them there:
 
 ```go
