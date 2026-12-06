@@ -100,6 +100,8 @@ type KeyClause struct {
 	cols    []ddl.ColumnRef
 	method  IndexMethod
 	options []IndexOption
+	// unnamed is a unique key made by UnnamedUnique, which MySQL names.
+	unnamed bool
 }
 
 // ClauseTable is a unique key's declared table, empty for the other keys.
@@ -117,6 +119,18 @@ func PrimaryKey(first ddl.ColumnRef, more ...ddl.ColumnRef) KeyClause {
 // VARCHAR(255) for that reason.
 func Unique(c TableConstraint, first ddl.ColumnRef, more ...ddl.ColumnRef) KeyClause {
 	return KeyClause{kw: kwUnique, name: c.Name, con: c, cols: append([]ddl.ColumnRef{first}, more...)}
+}
+
+// UnnamedUnique makes a unique key with no name, which MySQL names itself:
+// after its first column, and when that name is taken on the table, the
+// first column with _2, _3 and so on (measured on 8.4). It is for a table an
+// older release made with inline UNIQUE columns: which number a key got
+// depends on the order its statements ran, which differs between installs
+// that added plugins in another order, so no declared name is right for all
+// of them, and contrib/migrate matches such a key by its columns instead.
+// A new table names its keys with Unique.
+func UnnamedUnique(first ddl.ColumnRef, more ...ddl.ColumnRef) KeyClause {
+	return KeyClause{kw: kwUnique, unnamed: true, cols: append([]ddl.ColumnRef{first}, more...)}
 }
 
 // TableIndex makes a named plain index inside CREATE TABLE, which MySQL
@@ -148,7 +162,11 @@ func (k KeyClause) WriteSQL(b *strings.Builder, a *sqlb.Args) {
 	case kwPrimaryKey:
 		b.WriteString(kwPrimaryKey + using + " " + quoteCols(a, k.cols))
 	case kwUnique:
-		b.WriteString(namedHead(a, k.con) + kwUnique + using + " " + quoteCols(a, k.cols))
+		head := ""
+		if !k.unnamed {
+			head = namedHead(a, k.con)
+		}
+		b.WriteString(head + kwUnique + using + " " + quoteCols(a, k.cols))
 	default:
 		if k.name == "" {
 			a.Fail(ErrEmptyName)

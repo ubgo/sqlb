@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ubgo/sqlb/catalog"
@@ -528,15 +529,24 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		matched[tmp] = true
 		return tmp
 	}
-	// SQLite names no unique constraint; it reports the index behind one as
-	// sqlite_autoindex_<table>_<n>, matched by its columns, whether the
-	// constraint was declared with a name or as an unnamed key.
+	// The index an engine named for a unique key, matched by its columns:
+	// SQLite names no unique constraint and reports the index behind a named
+	// one as sqlite_autoindex_<table>_<n>; MySQL names an unnamed key after
+	// its first column, numbered _2, _3 when that is taken.
 	autoIndexFor := func(ix schema.Index) (string, bool) {
-		if p.engine != render.DialectSQLite || !ix.Unique {
+		var engineNamed func(string) bool
+		switch {
+		case !ix.Unique:
+			return "", false
+		case p.engine == render.DialectSQLite:
+			engineNamed = isSQLiteAutoIndex
+		case p.engine == render.DialectMySQL && ix.Name == "":
+			engineNamed = func(name string) bool { return isMySQLKeyName(name, ix.Columns[0]) }
+		default:
 			return "", false
 		}
 		for _, li := range lt.Indexes {
-			if isSQLiteAutoIndex(li.Name) && !matched[li.Name] && li.Unique && slices.Equal(li.Columns, ix.Columns) {
+			if engineNamed(li.Name) && !matched[li.Name] && li.Unique && slices.Equal(li.Columns, ix.Columns) {
 				return li.Name, true
 			}
 		}
@@ -608,13 +618,35 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	}
 }
 
+// keyPath is the path an unnamed key, which only MySQL declares, has in a
+// plan and a finding: its table's path, the word key, and its columns as the
+// encoding lists them. The encoding numbers unnamed indexes (index #1) in
+// the order of their lines, so a key's number moves when another is
+// declared before it; its columns do not, and they are its identity.
+func keyPath(table string, columns []string) string { return table + " key " + listText(columns) }
+
 // indexPath is a declared index's path in a plan: under its name, or for an
-// unnamed key, which only SQLite declares, under its columns (keyPath).
+// unnamed key under its columns (keyPath).
 func indexPath(table string, ix schema.Index) string {
 	if ix.Name == "" {
 		return keyPath(table, ix.Columns)
 	}
 	return table + " index " + quote(ix.Name)
+}
+
+// isMySQLKeyName reports whether name is one MySQL gives an unnamed key whose
+// first column is first: first itself, or first_<n> for a number n of 2 or
+// more, which it uses when the name is taken on the table (measured on 8.4).
+func isMySQLKeyName(name, first string) bool {
+	if name == first {
+		return true
+	}
+	n, ok := strings.CutPrefix(name, first+"_")
+	if !ok || n == "" || n[0] == '0' {
+		return false
+	}
+	v, err := strconv.Atoi(n)
+	return err == nil && v >= 2
 }
 
 // isSQLiteAutoIndex reports whether a SQLite index is one the engine made for

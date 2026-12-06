@@ -113,10 +113,10 @@ import (
 // #2`, so two of them never read as one object and their declaration order
 // does not matter. Two tables, columns, or named indexes or foreign keys of
 // one name are refused, because the encoding could not tell them apart. The
-// one unnamed index a run accepts is a key on SQLite (checkNamed): its lines
+// one unnamed index a run accepts is a key on MySQL (checkNamed): its lines
 // start with its columns, so its number follows them whatever the
-// declaration order, and a plan and a recorded state know it by its columns
-// rather than its number (keyPath).
+// declaration order, and a plan knows it by its columns rather than its
+// number (keyPath).
 
 // canonicalHeader is the format line every encoding starts with. A later
 // format raises the number, and its checksums get a new prefix, so a recorded

@@ -423,15 +423,17 @@ func checkNameLength(v *validation) []refusal {
 // order, which shifts when one is added, so an unnamed object has no
 // identity to match against the database.
 //
-// The one exception is an unnamed key on SQLite: a UNIQUE constraint, which
-// SQLite backs with an index it names sqlite_autoindex_<table>_<n>, a name no
-// declaration can write, so the key's identity is its columns
-// (isUnnamedKey). Two such keys on the same columns would be one identity,
-// and are refused. Postgres and MySQL name the index behind an unnamed
-// UNIQUE with a name a declaration can write and every later change
-// addresses it by (Postgres <table>_<columns>_key, MySQL its first column's
-// name, measured on 17 and 8.4), so there the key is declared under that
-// name.
+// The one exception is an unnamed key on MySQL (mysql.UnnamedUnique, and
+// what an inline UNIQUE column made): MySQL names it after its first column,
+// and when that is taken, the first column with _2, _3 (measured on 8.4), so
+// which name a key has depends on the order an install's statements ran,
+// and the key's identity is its columns (isUnnamedKey). Two such keys on the
+// same columns would be one identity, and are refused. Elsewhere an unnamed
+// key is refused with what to declare: on SQLite a named one, which the plan
+// matches to the sqlite_autoindex_<table>_<n> SQLite builds for it by its
+// columns, whatever the name; on Postgres the name Postgres gives it,
+// <table>_<columns>_key (measured on 17), which every later change addresses
+// it by.
 func checkNamed(v *validation) []refusal {
 	var out []refusal
 	for _, o := range v.owners {
@@ -441,14 +443,16 @@ func checkNamed(v *validation) []refusal {
 			for _, ix := range t.desc.Indexes {
 				switch {
 				case ix.Name != "":
-				case v.engine == render.DialectSQLite && isUnnamedKey(ix):
+				case v.engine == render.DialectMySQL && isUnnamedKey(ix):
 					if k := listText(ix.Columns); keys[k] {
 						out = append(out, refusal{owner: o.label, object: keyPath(tp, ix.Columns), reason: "the table declares this unique key twice"})
 					} else {
 						keys[k] = true
 					}
+				case isUnnamedKey(ix) && v.engine == render.DialectSQLite:
+					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("a unique key on %v has no name; name it (sqlite.Unique(...).Named(...)): the plan matches a named unique key to the index sqlite_autoindex_%s_<n> SQLite builds for it by its columns, so any name adopts the table as it is", ix.Columns, t.desc.Name)})
 				case isUnnamedKey(ix):
-					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("a unique key on %v has no name; name it as %s names an unnamed UNIQUE (%s)", ix.Columns, v.engine, unnamedKeyName(v.engine, t.desc.Name, ix.Columns))})
+					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("a unique key on %v has no name; name it as %s names an unnamed UNIQUE (%s)", ix.Columns, v.engine, t.desc.Name+"_"+strings.Join(ix.Columns, "_")+"_key")})
 				default:
 					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("an index on %v has no name; name every index", ix.Columns)})
 				}
@@ -467,18 +471,6 @@ func checkNamed(v *validation) []refusal {
 // no name and no predicate. Only CREATE UNIQUE INDEX writes a predicate, and
 // it always names its index.
 func isUnnamedKey(ix schema.Index) bool { return ix.Name == "" && ix.Unique && ix.Where == "" }
-
-// unnamedKeyName is the name the engine gives the index behind an unnamed
-// UNIQUE, for a refusal's advice: Postgres <table>_<columns>_key, MySQL its
-// first column's name. Both add a number when the name is taken, and
-// Postgres shortens a long one, so the advice is where to look, and the
-// catalogue has the name to declare.
-func unnamedKeyName(engine, table string, columns []string) string {
-	if engine == render.DialectMySQL {
-		return columns[0]
-	}
-	return table + "_" + strings.Join(columns, "_") + "_key"
-}
 
 // checkNamesUnique refuses a table or index name another table or index
 // already has where the engine keeps them in one namespace, in this

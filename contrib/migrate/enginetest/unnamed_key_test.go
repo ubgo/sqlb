@@ -16,48 +16,72 @@ import (
 	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
-// A module whose older releases made their tables with an inline UNIQUE
-// column, "token_hash ... NOT NULL UNIQUE" on two tables, switches to Auto:
-// the tables are adopted as they are, with no change, and a second run is
-// silent. Each engine names the index behind such a key its own way,
-// measured here: SQLite sqlite_autoindex_<table>_<n>, which no declaration
-// can write, so the key is declared unnamed and matched by its columns;
-// Postgres <table>_<column>_key and MySQL the column's name, each declared
-// under that name. On MySQL both tables then have an index named token_hash,
-// which MySQL keeps per table.
+// A module whose older releases made their tables with inline UNIQUE keys,
+// "token_hash ... NOT NULL UNIQUE" on two tables and two keys sharing a
+// first column on one of them, switches to Auto: the tables are adopted as
+// they are, with no change, and a second run is silent. Each engine names
+// the index behind such a key its own way, measured here: SQLite
+// sqlite_autoindex_<table>_<n>, which a named key is matched to by its
+// columns; Postgres <table>_<columns>_key, declared under that name; MySQL
+// the first column's name, then _2, which depends on the order an install's
+// statements ran, so the keys are declared unnamed (mysql.UnnamedUnique) and
+// matched by their columns. On MySQL both tables then have an index named
+// token_hash, which MySQL keeps per table.
 
 // inlineKeyTables are the two tables under prefix as the older release made
-// them, one statement each, the key written inline on its column.
+// them, one statement each.
 func inlineKeyTables(e autoEngine, prefix string) []string {
 	text := "TEXT"
 	if e.name == render.DialectMySQL {
 		text = "VARCHAR(100)"
 	}
-	var out []string
-	for _, table := range []string{"_widgets", "_orders"} {
-		out = append(out, "CREATE TABLE "+e.d.QuoteIdent(prefix+table)+" (id "+text+" NOT NULL PRIMARY KEY, token_hash "+text+" NOT NULL UNIQUE, label "+text+")")
+	cols := "id " + text + " NOT NULL PRIMARY KEY, token_hash " + text + " NOT NULL UNIQUE, label " + text
+	return []string{
+		"CREATE TABLE " + e.d.QuoteIdent(prefix+"_widgets") + " (" + cols + ")",
+		"CREATE TABLE " + e.d.QuoteIdent(prefix+"_orders") + " (" + cols + ", a " + text + ", b " + text + ", UNIQUE (label, a), UNIQUE (label, b))",
 	}
-	return out
 }
 
-// inlineKeyOwner declares the two tables with the engine's builder: the key
-// unnamed on SQLite, and under the name the engine gave it elsewhere.
+// inlineKeyOwner declares the two tables with the engine's builder, the
+// orders keys on label in the other order than they were made: each key
+// named on SQLite (any name) and Postgres (the one Postgres gave it), and
+// unnamed on MySQL.
 func inlineKeyOwner(e autoEngine, prefix string) migrate.Contribution {
 	var tables []migrate.Table
 	for _, name := range []string{prefix + "_widgets", prefix + "_orders"} {
 		tb := sqlb.Table{Name: name}
 		id, token, label := sqlb.Col[string](tb, "id"), sqlb.Col[string](tb, "token_hash"), sqlb.Col[*string](tb, "label")
+		a, b := sqlb.Col[*string](tb, "a"), sqlb.Col[*string](tb, "b")
+		orders := strings.HasSuffix(name, "_orders")
+		named := func(cols ...string) ddl.TableConstraint {
+			return ddl.TableConstraint{Table: tb, Name: name + "_" + strings.Join(cols, "_") + "_key"}
+		}
 		switch e.name {
 		case render.DialectSQLite:
-			tables = append(tables, sqliteddl.CreateTable(tb).Column(ddl.Column(id), ddl.Column(token), ddl.Column(label)).
-				Clause(sqliteddl.PrimaryKey(id), sqliteddl.Unique(token)))
+			specs := []ddl.ColumnSpec{ddl.Column(id), ddl.Column(token), ddl.Column(label)}
+			keys := []ddl.TableClause[sqliteddl.Dialect]{sqliteddl.PrimaryKey(id), sqliteddl.Unique(token).Named(named("token_hash"))}
+			if orders {
+				specs = append(specs, ddl.Column(a), ddl.Column(b))
+				keys = append(keys, sqliteddl.Unique(label, b).Named(named("label", "b")), sqliteddl.Unique(label, a).Named(named("label", "a")))
+			}
+			tables = append(tables, sqliteddl.CreateTable(tb).Columns(specs).Clause(keys...))
 		case render.DialectPostgres:
-			tables = append(tables, pg.CreateTable(tb).Column(ddl.Column(id), ddl.Column(token), ddl.Column(label)).
-				Clause(pg.PrimaryKey(id), pg.Unique(ddl.TableConstraint{Table: tb, Name: name + "_token_hash_key"}, token)))
+			specs := []ddl.ColumnSpec{ddl.Column(id), ddl.Column(token), ddl.Column(label)}
+			keys := []ddl.TableClause[pg.Dialect]{pg.PrimaryKey(id), pg.Unique(named("token_hash"), token)}
+			if orders {
+				specs = append(specs, ddl.Column(a), ddl.Column(b))
+				keys = append(keys, pg.Unique(named("label", "b"), label, b), pg.Unique(named("label", "a"), label, a))
+			}
+			tables = append(tables, pg.CreateTable(tb).Columns(specs).Clause(keys...))
 		case render.DialectMySQL:
-			v := ddl.RawType[string]("VARCHAR(100)")
-			tables = append(tables, mysql.CreateTable(tb).Column(ddl.Column(id).As(v), ddl.Column(token).As(v), ddl.Column(label).As(ddl.RawType[*string]("VARCHAR(100)"))).
-				Clause(mysql.PrimaryKey(id), mysql.Unique(ddl.TableConstraint{Table: tb, Name: "token_hash"}, token)))
+			v, nv := ddl.RawType[string]("VARCHAR(100)"), ddl.RawType[*string]("VARCHAR(100)")
+			specs := []ddl.ColumnSpec{ddl.Column(id).As(v), ddl.Column(token).As(v), ddl.Column(label).As(nv)}
+			keys := []ddl.TableClause[mysql.Dialect]{mysql.PrimaryKey(id), mysql.UnnamedUnique(token)}
+			if orders {
+				specs = append(specs, ddl.Column(a).As(nv), ddl.Column(b).As(nv))
+				keys = append(keys, mysql.UnnamedUnique(label, b), mysql.UnnamedUnique(label, a))
+			}
+			tables = append(tables, mysql.CreateTable(tb).Columns(specs).Clause(keys...))
 		}
 	}
 	return migrate.Contribution{Owner: "acme/tokens", Generation: 1, Tables: tables}
@@ -106,9 +130,9 @@ func liveIndexNames(t *testing.T, e autoEngine, db *sql.DB, table string) []stri
 // were.
 func TestAuto_AdoptsInlineUniqueKeys(t *testing.T) {
 	wantNames := map[string][]string{
-		render.DialectSQLite:   {"sqlite_autoindex_uk_widgets_2"},
-		render.DialectPostgres: {"uk_widgets_token_hash_key"},
-		render.DialectMySQL:    {"token_hash"},
+		render.DialectSQLite:   {"sqlite_autoindex_uk_orders_2", "sqlite_autoindex_uk_orders_3", "sqlite_autoindex_uk_orders_4"},
+		render.DialectPostgres: {"uk_orders_label_a_key", "uk_orders_label_b_key", "uk_orders_token_hash_key"},
+		render.DialectMySQL:    {"label", "label_2", "token_hash"},
 	}
 	eachAutoEngine(t, "uk", func(t *testing.T, e autoEngine, db *sql.DB) {
 		ctx := context.Background()
@@ -117,7 +141,7 @@ func TestAuto_AdoptsInlineUniqueKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if got := liveIndexNames(t, e, db, "uk_widgets"); !slices.Equal(got, wantNames[e.name]) {
+		if got := liveIndexNames(t, e, db, "uk_orders"); !slices.Equal(got, wantNames[e.name]) {
 			t.Fatalf("%s named the inline key's index %v, want %v", e.name, got, wantNames[e.name])
 		}
 		cfg := autoConfig(e, "uk")
@@ -148,8 +172,8 @@ func TestAuto_AdoptsInlineUniqueKeys(t *testing.T) {
 		if _, err := migrate.Auto(ctx, fresh, cfg, c); err != nil {
 			t.Fatalf("the run on an empty database: %v", err)
 		}
-		if got := liveIndexNames(t, e, fresh, "uk_orders"); len(got) != 1 {
-			t.Errorf("uk_orders created with indexes %v, want its one key", got)
+		if got := liveIndexNames(t, e, fresh, "uk_orders"); len(got) != 3 {
+			t.Errorf("uk_orders created with indexes %v, want its three keys", got)
 		}
 		if res, err := migrate.Auto(ctx, fresh, cfg, c); err != nil || len(res.Applied) != 0 || len(res.Findings) != 0 {
 			t.Errorf("the second run on the created tables: applied\n%s\nfindings %v, %v", res.Applied.Text(), res.Findings, err)

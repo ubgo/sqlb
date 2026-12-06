@@ -11,6 +11,7 @@ import (
 	"github.com/ubgo/sqlb/dialect/mysql"
 	"github.com/ubgo/sqlb/dialect/postgres"
 	"github.com/ubgo/sqlb/dialect/sqlite"
+	mysqlddl "github.com/ubgo/sqlb/mysql"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
 	sqliteddl "github.com/ubgo/sqlb/sqlite"
@@ -18,9 +19,9 @@ import (
 
 // Two rules a module whose tables an older release made with inline UNIQUE
 // columns needs, judged without a database (the engine cases are in
-// enginetest's unnamed_key_test.go): an unnamed key is declared on SQLite,
-// where the engine gives its index no name a declaration can write, and is
-// known by its columns; and an index name is unique where the engine keeps
+// enginetest's unnamed_key_test.go): an unnamed key is declared on MySQL,
+// whose name for it depends on the order an install's statements ran, and is
+// matched by its columns; and an index name is unique where the engine keeps
 // it, per table on MySQL and per schema on Postgres and SQLite.
 
 // keyed is a table of one dialect with the given indexes.
@@ -52,17 +53,21 @@ func refusalsOf(t *testing.T, cfg Config, tables ...Table) []string {
 	return out
 }
 
-// TestValidate_AnUnnamedKeyIsDeclaredOnSQLiteOnly accepts an unnamed UNIQUE
-// key on SQLite, as sqlite.Unique describes it, and refuses there an unnamed
-// plain index, an unnamed index with a predicate and one key declared twice.
-// On Postgres and MySQL an unnamed key is refused with the name the engine
-// would give it, the one to declare.
-func TestValidate_AnUnnamedKeyIsDeclaredOnSQLiteOnly(t *testing.T) {
+// TestValidate_AnUnnamedKeyIsDeclaredOnMySQLOnly accepts an unnamed UNIQUE
+// key on MySQL, as mysql.UnnamedUnique describes it, and refuses there an
+// unnamed plain index and one key declared twice. On SQLite an unnamed key is
+// refused with the advice to name it, since a named one is matched to its
+// sqlite_autoindex; on Postgres with the name Postgres would give it.
+func TestValidate_AnUnnamedKeyIsDeclaredOnMySQLOnly(t *testing.T) {
 	widgets := sqlb.Table{Name: "widgets"}
 	id, token := sqlb.Col[int64](widgets, "id"), sqlb.Col[string](widgets, "token_hash")
-	real := sqliteddl.CreateTable(widgets).Column(ddl.Column(id), ddl.Column(token)).Clause(sqliteddl.PrimaryKey(id), sqliteddl.Unique(token))
-	if got := refusalsOf(t, Config{Dialect: sqlite.Dialect{}}, real); len(got) != 0 {
-		t.Errorf("an unnamed key on SQLite was refused: %v", got)
+	real := mysqlddl.CreateTable(widgets).Column(ddl.Column(id), ddl.Column(token)).Clause(mysqlddl.PrimaryKey(id), mysqlddl.UnnamedUnique(token))
+	if got := refusalsOf(t, Config{Dialect: mysql.Dialect{}}, real); len(got) != 0 {
+		t.Errorf("an unnamed key on MySQL was refused: %v", got)
+	}
+	onSQLite := sqliteddl.CreateTable(widgets).Column(ddl.Column(id), ddl.Column(token)).Clause(sqliteddl.PrimaryKey(id), sqliteddl.Unique(token))
+	if got := refusalsOf(t, Config{Dialect: sqlite.Dialect{}}, onSQLite); len(got) != 1 || !strings.Contains(got[0], "name it (sqlite.Unique(...).Named(...))") {
+		t.Errorf("an unnamed key on SQLite: %v; want it refused with the advice to name it", got)
 	}
 	key := schema.Index{Columns: []string{"token_hash"}, Unique: true}
 	for _, c := range []struct {
@@ -71,12 +76,12 @@ func TestValidate_AnUnnamedKeyIsDeclaredOnSQLiteOnly(t *testing.T) {
 		ixs  []schema.Index
 		want string
 	}{
-		{"a plain index", Config{Dialect: sqlite.Dialect{}}, []schema.Index{{Columns: []string{"label"}}}, `named: acme/a: table "widgets": an index on [label] has no name; name every index`},
-		{"a predicate", Config{Dialect: sqlite.Dialect{}}, []schema.Index{{Columns: []string{"label"}, Unique: true, Where: `"label" <> ''`}}, `named: acme/a: table "widgets": an index on [label] has no name; name every index`},
-		{"one key twice", Config{Dialect: sqlite.Dialect{}}, []schema.Index{key, key}, `named: acme/a: table "widgets" key ["token_hash"]: the table declares this unique key twice`},
+		{"a plain index", Config{Dialect: mysql.Dialect{}}, []schema.Index{{Columns: []string{"label"}}}, `named: acme/a: table "widgets": an index on [label] has no name; name every index`},
+		{"one key twice", Config{Dialect: mysql.Dialect{}}, []schema.Index{key, key}, `named: acme/a: table "widgets" key ["token_hash"]: the table declares this unique key twice`},
+		{"a key on SQLite", Config{Dialect: sqlite.Dialect{}}, []schema.Index{key}, `named: acme/a: table "widgets": a unique key on [token_hash] has no name; name it (sqlite.Unique(...).Named(...)): the plan matches a named unique key to the index sqlite_autoindex_widgets_<n> SQLite builds for it by its columns`},
+		{"a predicate on SQLite", Config{Dialect: sqlite.Dialect{}}, []schema.Index{{Columns: []string{"label"}, Unique: true, Where: `"label" <> ''`}}, `named: acme/a: table "widgets": an index on [label] has no name; name every index`},
 		{"a key on Postgres", Config{Dialect: postgres.Dialect{}}, []schema.Index{key}, `named: acme/a: table "widgets": a unique key on [token_hash] has no name; name it as postgres names an unnamed UNIQUE (widgets_token_hash_key)`},
 		{"a partial index on Postgres", Config{Dialect: postgres.Dialect{}}, []schema.Index{{Columns: []string{"label"}, Unique: true, Where: `"label" <> ''`}}, `named: acme/a: table "widgets": an index on [label] has no name; name every index`},
-		{"a key on MySQL", Config{Dialect: mysql.Dialect{}}, []schema.Index{{Columns: []string{"token_hash", "label"}, Unique: true}}, `named: acme/a: table "widgets": a unique key on [token_hash label] has no name; name it as mysql names an unnamed UNIQUE (token_hash)`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got := refusalsOf(t, c.cfg, keyed(c.cfg.Dialect, "widgets", c.ixs...))
@@ -85,8 +90,9 @@ func TestValidate_AnUnnamedKeyIsDeclaredOnSQLiteOnly(t *testing.T) {
 			}
 		})
 	}
-	// Two keys on different columns are two identities.
-	if got := refusalsOf(t, Config{Dialect: sqlite.Dialect{}}, keyed(sqlite.Dialect{}, "widgets", key, schema.Index{Columns: []string{"label"}, Unique: true})); len(got) != 0 {
+	// Keys on different columns are different identities, one first column
+	// or not.
+	if got := refusalsOf(t, Config{Dialect: mysql.Dialect{}}, keyed(mysql.Dialect{}, "widgets", key, schema.Index{Columns: []string{"token_hash", "label"}, Unique: true})); len(got) != 0 {
 		t.Errorf("two unnamed keys on different columns were refused: %v", got)
 	}
 }
@@ -131,107 +137,71 @@ func TestValidate_IndexNamesAreUniqueWhereTheEngineKeepsThem(t *testing.T) {
 	}
 }
 
-// sqliteKeyed is widgets on SQLite with an unnamed key on name.
-func sqliteKeyed() Table {
-	return sqliteddl.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wName)).Clause(sqliteddl.PrimaryKey(wID), sqliteddl.Unique(wName))
-}
-
-// sqliteFixture is the SQLite fixture of the diff tests.
-func sqliteFixture(t *testing.T) fixture {
+// mysqlFixture is the MySQL fixture of the diff tests.
+func mysqlFixture(t *testing.T) fixture {
 	t.Helper()
-	i := slices.IndexFunc(fixtures, func(f fixture) bool { return f.engine == render.DialectSQLite })
+	i := slices.IndexFunc(fixtures, func(f fixture) bool { return f.engine == render.DialectMySQL })
 	if i < 0 {
-		t.Fatal("no SQLite fixture")
+		t.Fatal("no MySQL fixture")
 	}
 	return fixtures[i]
 }
 
-// TestDiff_AnUnnamedKeyIsMatchedByItsColumns plans an unnamed key on SQLite
-// against the database: the engine's sqlite_autoindex on the same columns is
-// the key, so nothing is planned or reported; with none, the key is missing
-// under its columns' path, and adding a constraint to the table is phase 2's,
-// refused with the advice to carry it as a unique CREATE INDEX; with a
-// named unique index of the same shape instead, the key is refused as a
-// second copy and told to declare that index by its name.
+// TestDiff_AnUnnamedKeyIsMatchedByItsColumns plans two unnamed keys on MySQL
+// whose first column is one, so MySQL named them name and name_2 in the
+// order they were made: each is matched to the index with its columns, the
+// names crossed against the declaration order, and nothing is planned or
+// reported. With neither, each key is missing under its columns' path, and
+// adding a constraint to the table is phase 2's, refused with the advice to
+// carry it as a unique CREATE INDEX. With a unique index of a key's shape
+// under a name MySQL did not give, the key is refused as a second copy and
+// told to declare that index by its name.
 func TestDiff_AnUnnamedKeyIsMatchedByItsColumns(t *testing.T) {
-	f := sqliteFixture(t)
-	c := widgetsOwner(sqliteKeyed())
-	path := `table "widgets" key ["name"]`
+	f := mysqlFixture(t)
+	c := widgetsOwner(mysqlddl.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wName).As(ddl.RawType[string]("VARCHAR(100)")), ddl.Column(wColor).As(ddl.RawType[*string]("VARCHAR(100)"))).
+		Clause(mysqlddl.PrimaryKey(wID), mysqlddl.UnnamedUnique(wName), mysqlddl.UnnamedUnique(wName, wColor)))
 	lt := liveOf(t, f, c.Tables[0])
-	if len(lt.Indexes) != 1 || lt.Indexes[0].Name != "" {
+	if len(lt.Indexes) != 2 || lt.Indexes[0].Name != "" || lt.Indexes[1].Name != "" {
 		t.Fatalf("the live table's indexes: %+v", lt.Indexes)
 	}
-	lt.Indexes[0].Name = "sqlite_autoindex_widgets_1"
+	lt.Indexes[0].Name, lt.Indexes[1].Name = "name_2", "name"
 	changes, findings := diff(ownedOf(t, c), snapshot(f, lt), noCanon, recordedState{}, Config{Dialect: f.d})
 	if len(changes) != 0 || len(findings) != 0 {
-		t.Errorf("the autoindex on the key's columns: changes %v, findings %v; want none", changes, findings)
+		t.Errorf("the keys MySQL named: changes %v, findings %v; want none", changes, findings)
 	}
 
 	missing := lt
 	missing.Indexes = nil
 	changes, findings = diff(ownedOf(t, c), snapshot(f, missing), noCanon, recordedState{}, Config{Dialect: f.d})
-	if len(changes) != 0 || len(findings) != 1 || findings[0].Object != path || !errors.Is(findings[0].Err, ErrNotInPhase1) ||
-		!strings.Contains(findings[0].Message, "carry it as a unique CREATE INDEX") {
-		t.Errorf("a missing key: changes %v, findings %v; want one ErrNotInPhase1 at %s, advising a carried unique index", changes, findings, path)
+	paths := []string{`table "widgets" key ["name"]`, `table "widgets" key ["name" "color"]`}
+	if len(changes) != 0 || len(findings) != 2 {
+		t.Fatalf("missing keys: changes %v, findings %v; want two refusals", changes, findings)
+	}
+	for i, fi := range findings {
+		if fi.Object != paths[i] || !errors.Is(fi.Err, ErrNotInPhase1) || !strings.Contains(fi.Message, "carry it as a unique CREATE INDEX") {
+			t.Errorf("missing key %d: %v; want ErrNotInPhase1 at %s, advising a carried unique index", i, fi, paths[i])
+		}
 	}
 
 	named := lt
-	named.Indexes = []schema.Index{{Name: "widgets_name_unique", Columns: []string{"name"}, Unique: true, Orders: lt.Indexes[0].Orders}}
+	named.Indexes = []schema.Index{lt.Indexes[1], {Name: "widgets_name_unique", Columns: []string{"name"}, Unique: true}}
 	_, findings = diff(ownedOf(t, c), snapshot(f, named), noCanon, recordedState{}, Config{Dialect: f.d})
-	if len(findings) != 2 || findings[0].Object != path || !findings[0].Refused ||
+	if len(findings) != 2 || findings[0].Object != paths[0] || !findings[0].Refused ||
 		!strings.Contains(findings[0].Message, `"widgets_name_unique"`) || !strings.Contains(findings[0].Message, "Declare that index by its name") ||
 		findings[1].Refused || findings[1].Object != `table "widgets" index "widgets_name_unique"` {
-		t.Errorf("a named index of the key's shape: %v; want the key refused, and the index reported as undeclared", findings)
+		t.Errorf("a unique index of the key's shape under another name: %v; want the key refused, and the index reported as undeclared", findings)
 	}
 }
 
-// TestRecorded_AnUnnamedKeyIsKnownByItsColumns records a state declaring a
-// key on name, then declares a second key whose columns sort first, which
-// moves the first key's number in the encoding from #1 to #2. The recorded
-// state still declares the first key by its columns, so a plan judges a
-// difference in it as a change to the owner's key, not as the refusal to
-// adopt a key that differs the first time it is declared.
-func TestRecorded_AnUnnamedKeyIsKnownByItsColumns(t *testing.T) {
-	f := sqliteFixture(t)
-	before := widgetsOwner(sqliteKeyed())
-	text, err := ownerState(f.d, before)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(text, `table "widgets" index #1 columns ["name"]`) {
-		t.Fatalf("the encoding of one key:\n%s", text)
-	}
-	after := sqliteddl.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wName), ddl.Column(wColor)).
-		Clause(sqliteddl.PrimaryKey(wID), sqliteddl.Unique(wName), sqliteddl.Unique(wColor))
-	moved, err := ownerState(f.d, widgetsOwner(after))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(moved, `table "widgets" index #2 columns ["name"]`) {
-		t.Fatalf("the key on name did not move to #2, so this case proves nothing:\n%s", moved)
-	}
-	r := recordedOf(t, f.d, before)
-	if !r.declares(keyPath(`table "widgets"`, []string{"name"})) || r.declares(keyPath(`table "widgets"`, []string{"color"})) {
-		t.Errorf("the recorded state declares %v; want the key on name and not the one on color", r.declared)
-	}
-	// The key differs from the database's (its order), and was declared
-	// before: a change to plan, which SQLite makes in phase 2, not a refusal
-	// to adopt it.
-	c := widgetsOwner(after)
-	lt := liveOf(t, f, c.Tables[0])
-	for i := range lt.Indexes {
-		lt.Indexes[i].Name = "sqlite_autoindex_widgets_" + string(rune('1'+i))
-	}
-	at := slices.IndexFunc(lt.Indexes, func(ix schema.Index) bool { return slices.Equal(ix.Columns, []string{"name"}) })
-	lt.Indexes[at].Orders = []schema.KeyOrder{{Direction: schema.Descending}}
-	c.Tables[0] = sqliteddl.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wName), ddl.Column(wColor)).
-		Clause(sqliteddl.PrimaryKey(wID), sqliteddl.UniqueOn(sqliteddl.Key(wName).Asc()), sqliteddl.Unique(wColor))
-	_, findings := diff(ownedOf(t, c), snapshot(f, lt), noCanon, r, Config{Dialect: f.d})
-	if len(findings) != 1 || findings[0].Object != `table "widgets" key ["name"]` || !errors.Is(findings[0].Err, ErrNotInPhase1) {
-		t.Errorf("a recorded key that differs: %v; want one ErrNotInPhase1 at its columns' path", findings)
-	}
-	_, findings = diff(ownedOf(t, c), snapshot(f, lt), noCanon, recordedState{}, Config{Dialect: f.d})
-	if len(findings) != 1 || findings[0].Object != `table "widgets" key ["name"]` || findings[0].Err != nil || !strings.Contains(findings[0].Message, "adopting it, the database's differs: order") {
-		t.Errorf("the same key never recorded: %v; want the refusal to adopt it", findings)
+// TestMySQLKeyName_IsTheEnginesRule holds isMySQLKeyName to the names MySQL
+// gives an unnamed key on first: first, then first_2, first_3 and on.
+func TestMySQLKeyName_IsTheEnginesRule(t *testing.T) {
+	for name, want := range map[string]bool{
+		"name": true, "name_2": true, "name_3": true, "name_10": true,
+		"name_1": false, "name_02": false, "name_": false, "name_x": false, "named": false, "label": false, "name_2_2": false,
+	} {
+		if got := isMySQLKeyName(name, "name"); got != want {
+			t.Errorf("isMySQLKeyName(%q, name) = %t, want %t", name, got, want)
+		}
 	}
 }
