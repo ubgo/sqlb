@@ -68,7 +68,8 @@ func injected(qs []fakeQuery) bool {
 func str(s string) *string { return &s }
 
 var columnCols = []string{"table_schema", "table_name", "column_name", "data_type", "nullable", "column_default", "extra", "column_type",
-	"comment", "identity", "generated", "generation_expression", "collation_schema", "collation_name", "collation_visible", "table_comment", "estimate"}
+	"comment", "identity", "generated", "generation_expression", "collation_schema", "collation_name", "collation_visible", "table_comment",
+	"table_charset", "table_collation", "estimate"}
 
 // colRow is one row of the columns question, with every field a test does
 // not set at the value a plain column of a table with no estimate reads as.
@@ -82,6 +83,7 @@ type colRow struct {
 	collSchema, collName     string
 	collVisible              bool
 	tableComment             string
+	charset, collation       string
 	estimate                 int64
 	estimateSet              bool
 }
@@ -91,7 +93,7 @@ func (r colRow) values() []driver.Value {
 		r.estimate = -1
 	}
 	return []driver.Value{r.schema, r.table, r.name, r.typ, r.nullable, r.dflt, r.extra, r.colType,
-		r.comment, r.identity, r.generated, r.genExpr, r.collSchema, r.collName, r.collVisible, r.tableComment, r.estimate}
+		r.comment, r.identity, r.generated, r.genExpr, r.collSchema, r.collName, r.collVisible, r.tableComment, r.charset, r.collation, r.estimate}
 }
 
 func colRows(rs ...colRow) [][]driver.Value {
@@ -260,11 +262,11 @@ func TestRead_MySQL(t *testing.T) {
 		{match: myDefault, cols: []string{"d"}, rows: [][]driver.Value{{"app"}}},
 		{match: myColumns, cols: columnCols, rows: colRows(
 			colRow{schema: "app", table: "orders", name: "s", typ: "varchar", nullable: true, dflt: "it's", colType: "varchar(255)", comment: "a note",
-				collName: "utf8mb4_bin", tableComment: "the orders", estimateSet: true},
+				collName: "utf8mb4_bin", tableComment: "the orders", charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", estimateSet: true},
 			colRow{schema: "app", table: "orders", name: "at", typ: "datetime", nullable: true, dflt: "utc_timestamp()", extra: "DEFAULT_GENERATED", colType: "datetime(6)",
-				tableComment: "the orders", estimateSet: true},
-			colRow{schema: "app", table: "orders", name: "id", typ: "bigint", extra: "auto_increment", identity: "d", tableComment: "the orders", estimateSet: true},
-			colRow{schema: "app", table: "orders", name: "g", typ: "bigint", extra: "VIRTUAL GENERATED", generated: "v", genExpr: "(`id` * 2)", tableComment: "the orders", estimateSet: true},
+				tableComment: "the orders", charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", estimateSet: true},
+			colRow{schema: "app", table: "orders", name: "id", typ: "bigint", extra: "auto_increment", identity: "d", tableComment: "the orders", charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", estimateSet: true},
+			colRow{schema: "app", table: "orders", name: "g", typ: "bigint", extra: "VIRTUAL GENERATED", generated: "v", genExpr: "(`id` * 2)", tableComment: "the orders", charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", estimateSet: true},
 		)},
 		{match: myIndexes, cols: []string{"s", "t", "i", "u", "c", "o"}, rows: [][]driver.Value{
 			{"app", "orders", "PRIMARY", true, "id", "A"},
@@ -297,8 +299,9 @@ func TestRead_MySQL(t *testing.T) {
 	if want := []schema.EngineIndexRef{{Name: "orders_expr"}}; !reflect.DeepEqual(o.EngineIndexes, want) {
 		t.Errorf("mysql engine indexes: %+v", o.EngineIndexes)
 	}
-	if c := o.Columns[0]; c.Comment != "a note" || c.Collation != "utf8mb4_bin" || c.CollationVisible || o.Comment != "the orders" || o.EstimatedRows != 0 {
-		t.Errorf("mysql column and table facts: %+v, %q, %d", c, o.Comment, o.EstimatedRows)
+	if c := o.Columns[0]; c.Comment != "a note" || c.Collation != "utf8mb4_bin" || c.CollationVisible || o.Comment != "the orders" || o.EstimatedRows != 0 ||
+		o.Charset != "utf8mb4" || o.Collation != "utf8mb4_0900_ai_ci" {
+		t.Errorf("mysql column and table facts: %+v, %q, %d, %q, %q", c, o.Comment, o.EstimatedRows, o.Charset, o.Collation)
 	}
 	if c := o.Columns[2]; c.Identity != schema.IdentityByDefault {
 		t.Errorf("mysql AUTO_INCREMENT: %+v", c)

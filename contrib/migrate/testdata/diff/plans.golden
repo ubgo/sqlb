@@ -156,10 +156,27 @@ change: alter type table "widgets" column "qty" [breaking, rewrites] "alter type
 
 == a type change that would drop the column's collation: refused (postgres)
 finding: refused acme/widgets: table "widgets" column "sku": type: live character varying(20), declared varchar(40); the column has the collation pg_catalog.C and the definition declares none, and changing its type without one gives it the type's default: declare it with pg.ColumnCollate
+finding: acme/widgets: table "widgets" column "sku": collation: live pg_catalog.C, declared none (a column that states none has the database's default); state it with ColumnCollate to have it compared, or change the column
 
 == a type change keeps a declared collation (postgres)
 change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets"
     ALTER TABLE "widgets" ALTER COLUMN "sku" SET DATA TYPE varchar(40) COLLATE "C"
+
+== a table whose default charset and collation are the declared ones (mysql)
+(nothing to do)
+
+== a table whose default charset and collation drifted: refused (mysql)
+finding: refused acme/widgets: table "widgets": default charset: live latin1, declared utf8mb4; a table's default charset is not changed by a plan
+finding: refused acme/widgets: table "widgets": default collation: live latin1_swedish_ci, declared utf8mb4_bin; a table's default collation is not changed by a plan
+
+== a column collation the definition does not state: reported (mysql)
+finding: acme/widgets: table "widgets" column "name": collation: live utf8mb4_bin, declared none (a column that states none has the table's default, utf8mb4_0900_ai_ci); state it with ColumnCollate to have it compared, or change the column
+
+== a column with the table's default collation: nothing (mysql)
+(nothing to do)
+
+== a column with the database's default collation: nothing (postgres)
+(nothing to do)
 
 == a type change on a column a view uses: refused (postgres)
 finding: refused acme/widgets: table "widgets" column "qty": type: live integer, declared bigint; Postgres refuses to change the type of a column a view uses (public.widget_totals): change it by hand, dropping and creating the view around it

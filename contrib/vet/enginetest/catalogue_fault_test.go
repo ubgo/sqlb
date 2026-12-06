@@ -35,13 +35,14 @@ func injected(qs []fakeQuery) bool {
 
 // catalogueCols are the columns catalog's information_schema reader selects.
 var catalogueCols = []string{"table_schema", "table_name", "column_name", "data_type", "nullable", "column_default", "extra", "column_type",
-	"comment", "identity", "generated", "generation_expression", "collation_schema", "collation_name", "collation_visible", "table_comment", "estimate"}
+	"comment", "identity", "generated", "generation_expression", "collation_schema", "collation_name", "collation_visible", "table_comment",
+	"table_charset", "table_collation", "estimate"}
 
 // catRow is one canned column row: the eight values vet reads, followed by
 // what catalog also reads for a plain column of a table with no estimate,
 // which vet does not look at.
 func catRow(sch, table, name, typ string, nullable bool, dflt driver.Value, extra string) []driver.Value {
-	return []driver.Value{sch, table, name, typ, nullable, dflt, extra, "", "", "", "", nil, "", "", false, "", int64(-1)}
+	return []driver.Value{sch, table, name, typ, nullable, dflt, extra, "", "", "", "", nil, "", "", false, "", "", "", int64(-1)}
 }
 
 // The questions catalog asks besides columns, keys and foreign keys, each

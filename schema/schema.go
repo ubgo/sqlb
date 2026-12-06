@@ -246,6 +246,15 @@ type Table struct {
 	Indexes     []Index
 	ForeignKeys []ForeignKey
 	Comment     string
+	// Charset and Collation are the table's default character set and
+	// collation as its definition states them, MySQL's DEFAULT CHARSET and
+	// COLLATE table options: what a column that states no collation of its
+	// own takes. Empty states none, and a comparison does not judge it, so a
+	// table described before these fields existed keeps its meaning. No
+	// other engine has a table-level default, so only MySQL's builders
+	// describe them.
+	Charset   string
+	Collation string
 	// Checks is the table's named CHECK constraints. Nil is a table that
 	// declares none.
 	Checks []Check

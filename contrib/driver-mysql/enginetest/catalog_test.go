@@ -166,6 +166,49 @@ func TestCatalog_MySQLReadsColumnFactsChecksAndComments(t *testing.T) {
 	}
 }
 
+// TestCatalog_MySQLReadsTableCharsetAndCollation reads a table's default
+// character set and collation, which a column that states no collation
+// takes: utf8mb4 and utf8mb4_bin as written; the old utf8 as MySQL 8.4
+// reports it, utf8mb3 and utf8mb3_bin, which catalog.SameCharset and
+// SameTableCollation take as the declared utf8 and utf8_bin; and a column's
+// collation as stated only when it is not the table's
+// (catalog.HasStatedCollation).
+func TestCatalog_MySQLReadsTableCharsetAndCollation(t *testing.T) {
+	ctx := context.Background()
+	db := openOrSkip(t)
+	drops := []string{`DROP TABLE IF EXISTS cat_bins`, `DROP TABLE IF EXISTS cat_old`}
+	cleanup(t, db, drops...)
+	for _, q := range append(drops,
+		`CREATE TABLE cat_bins (id bigint PRIMARY KEY, plain varchar(20), folded varchar(20) COLLATE utf8mb4_0900_ai_ci, n int) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+		`CREATE TABLE cat_old (id bigint PRIMARY KEY, s varchar(20)) DEFAULT CHARSET=utf8 COLLATE=utf8_bin`,
+	) {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	snap, err := catalog.Read(ctx, db, mysql.Dialect{}, []string{"cat_bins", "cat_old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bins, old := snap.Tables["cat_bins"], snap.Tables["cat_old"]
+	if bins.Charset != "utf8mb4" || bins.Collation != "utf8mb4_bin" {
+		t.Errorf("cat_bins: charset %q, collation %q", bins.Charset, bins.Collation)
+	}
+	if !catalog.SameCharset("UTF8MB4", bins) || catalog.SameCharset("latin1", bins) || !catalog.SameTableCollation("utf8mb4_bin", bins) || catalog.SameTableCollation("utf8mb4_0900_ai_ci", bins) {
+		t.Errorf("cat_bins compared: %+v", bins)
+	}
+	if old.Charset != "utf8mb3" || old.Collation != "utf8mb3_bin" || !catalog.SameCharset("utf8", old) || !catalog.SameTableCollation("utf8_bin", old) {
+		t.Errorf("cat_old, declared utf8 and utf8_bin: charset %q, collation %q", old.Charset, old.Collation)
+	}
+	stated := map[string]bool{}
+	for _, c := range bins.Columns {
+		stated[c.Name] = catalog.HasStatedCollation(c, bins)
+	}
+	if want := map[string]bool{"id": false, "plain": false, "folded": true, "n": false}; !reflect.DeepEqual(stated, want) {
+		t.Errorf("stated collations %v, want %v", stated, want)
+	}
+}
+
 // TestCatalog_MySQLReadsUnmodelledColumnAttributes reads what EXTRA says of
 // a column beyond what a schema.Column holds, which a MODIFY COLUMN restating
 // the column from its declaration would drop: ON UPDATE CURRENT_TIMESTAMP,

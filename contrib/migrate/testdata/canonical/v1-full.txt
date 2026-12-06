@@ -1,6 +1,8 @@
 sqlb-def 1
 engine "postgres"
 table "widgets" comment "Things for sale."
+table "widgets" charset "utf8mb4"
+table "widgets" collation "utf8mb4_bin"
 table "widgets" primary_key ["id"]
 table "widgets" column "flags" type "json"
 table "widgets" column "flags" default "('{}')"

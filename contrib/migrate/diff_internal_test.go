@@ -229,6 +229,17 @@ var noCanon = canonical{}
 // Postgres makes in phase 1.
 var postgresOnly = []string{render.DialectPostgres}
 
+// mysqlOnly names the MySQL fixture alone, for MySQL's table options.
+var mysqlOnly = []string{render.DialectMySQL}
+
+// mysqlWidgetsWithOptions is the MySQL fixture's widgets with its default
+// charset and collation stated.
+func mysqlWidgetsWithOptions(charset, collation string) Table {
+	return mysql.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wName).As(ddl.RawType[string]("VARCHAR(100)"))).
+		Clause(mysql.PrimaryKey(wID), mysql.DefaultCharset(charset), mysql.TableCollate(collation)).
+		Index(mysql.CreateIndex(mysql.Index{Name: byName}, widgetsT).OnColumns(wName))
+}
+
 // narrowedQty is widgets with qty declared integer, which the owner recorded,
 // over a live bigint: a narrowing.
 func narrowedQty(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
@@ -341,6 +352,40 @@ var diffCases = []diffCase{
 		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wSku).As(ddl.RawType[string]("varchar(40)"))}, pg.ColumnCollate(wSku, "C")))
 		lt := liveOf(t, f, c.Tables[0])
 		lt.Columns[2].Type, lt.Columns[2].ColumnType, lt.Columns[2].Collation, lt.Columns[2].CollationVisible = "character varying", "character varying(20)", "pg_catalog.C", true
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a table whose default charset and collation are the declared ones", engines: mysqlOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(mysqlWidgetsWithOptions("utf8", "UTF8_BIN"))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Charset, lt.Collation = "utf8mb3", "utf8mb3_bin"
+		lt.Columns[1].Collation = "utf8mb3_bin"
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a table whose default charset and collation drifted: refused", engines: mysqlOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(mysqlWidgetsWithOptions("utf8mb4", "utf8mb4_bin"))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Charset, lt.Collation = "latin1", "latin1_swedish_ci"
+		lt.Columns[1].Collation = "latin1_swedish_ci"
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a column collation the definition does not state: reported", engines: mysqlOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Charset, lt.Collation = "utf8mb4", "utf8mb4_0900_ai_ci"
+		lt.Columns[1].Collation = "utf8mb4_bin"
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a column with the table's default collation: nothing", engines: mysqlOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Charset, lt.Collation = "utf8mb4", "utf8mb4_0900_ai_ci"
+		lt.Columns[1].Collation = "UTF8MB4_0900_AI_CI"
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a column with the database's default collation: nothing", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(f.widgets(nil))
+		lt := liveOf(t, f, c.Tables[0])
+		lt.Columns[1].Collation = "pg_catalog.default"
 		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
 	}},
 	{name: "a type change on a column a view uses: refused", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {

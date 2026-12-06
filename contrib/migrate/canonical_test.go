@@ -36,7 +36,7 @@ import (
 // The pinned checksums. checksumFrozen may never change.
 const (
 	checksumFrozen  = "d1:d5cf583559b290991f3b46f09c7519567e5d55b1799eb46a97f80bdf4a813e4c"
-	checksumFull    = "d1:4ba0236f27f56da5fd7f0cb290c0c20da61515cbf8ba3bd425653a21ae9d4bd1"
+	checksumFull    = "d1:6fa360cd1b8103d50f8e017998eeb02562af8ee4c840a8572b5fc228048fd38f"
 	checksumMinimal = "d1:a21c07a4ede6042b99395977c501cf7cbc2e43d0dd0569bc258ec0e821edf4a0"
 )
 
@@ -103,7 +103,8 @@ func frozenDefinition() []schema.Table {
 //
 // Added with the fields for checks, identities, generated columns, collations
 // and engine indexes: an identity of each kind, a stored and a virtual
-// generated column, a collation, a check on two tables and an engine index.
+// generated column, a collation, a check on two tables and an engine index;
+// then a table's default charset and collation (MySQL's table options).
 func fullDefinition() []schema.Table {
 	tables := frozenDefinition()
 	for i := range tables {
@@ -112,6 +113,7 @@ func fullDefinition() []schema.Table {
 		case "widgets":
 			setColumn(t, "id", func(c *schema.Column) { c.Identity = schema.IdentityAlways })
 			setColumn(t, "name", func(c *schema.Column) { c.Collation = "C" })
+			t.Charset, t.Collation = "utf8mb4", "utf8mb4_bin"
 			t.Checks = []schema.Check{{Name: "widgets_name_ok", Expr: `"name" <> ''`}}
 			t.EngineIndexes = []schema.EngineIndexRef{{Name: "widgets_name_trgm"}}
 		case "audit":
@@ -230,6 +232,8 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 		"Indexes":       {how: "line", wire: "index"},
 		"ForeignKeys":   {how: "line", wire: "foreign_key"},
 		"Comment":       {how: "line", wire: "comment"},
+		"Charset":       {how: "line", wire: "charset"},
+		"Collation":     {how: "line", wire: "collation"},
 		"Checks":        {how: "line", wire: "check"},
 		"EngineIndexes": {how: "line", wire: "engine_index"},
 	},

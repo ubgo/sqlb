@@ -102,7 +102,12 @@ type Extension struct {
 
 // Table is one table as the catalogue describes it. Schema is the schema it
 // was found in, so a name given bare reads back qualified. Comment is the
-// table's comment, empty for none. EstimatedRows is the engine's estimate of
+// table's comment, empty for none. Charset and Collation are the table's
+// default character set and collation on MySQL, information_schema's
+// table_collation and the character set it belongs to, which a column that
+// states no collation takes; empty on the other engines, which have no
+// table-level default, so compare a declared one with [SameCharset] and
+// [SameTableCollation]. EstimatedRows is the engine's estimate of
 // its row count, for a message about how long a change may take and never
 // for a decision: Postgres's reltuples, MySQL's table_rows, and -1 where
 // there is no estimate, on SQLite and for a Postgres table never vacuumed or
@@ -137,6 +142,8 @@ type Table struct {
 	Schema         string
 	Name           string
 	Comment        string
+	Charset        string
+	Collation      string
 	EstimatedRows  int64
 	Columns        []Column
 	PrimaryKey     []string

@@ -127,7 +127,6 @@ const (
 	whyStorage   = "how the engine stores the table's rows, not its columns, keys or checks; schema.Table has no place for it"
 	whyTemporary = "a temporary table belongs to one connection and is never compared with a database or migrated"
 	whyPartition = "schema.Table has no place for partitioning; phase 1 neither plans nor compares it"
-	whyMyDefault = "the default for columns that state none; each column's own collation is described when it states one, and schema.Table has no table default"
 )
 
 // engineClauses classifies every clause constructor a CREATE TABLE takes in
@@ -195,8 +194,8 @@ var engineClauses = map[string]clauseCase{
 	"mysql.TableComment":            {sample: mysql.TableComment("c")},
 	"mysql.ColumnInvisible":         {sample: mysql.ColumnInvisible(ecName), nothing: "whether SELECT * returns the column, not what it holds; schema.Column has no place for it"},
 	"mysql.ColumnVisible":           {sample: mysql.ColumnVisible(ecName), nothing: "the default visibility, stated so a MODIFY COLUMN keeps it; nothing to describe"},
-	"mysql.DefaultCharset":          {sample: mysql.DefaultCharset("utf8mb4"), nothing: whyMyDefault},
-	"mysql.TableCollate":            {sample: mysql.TableCollate("utf8mb4_bin"), nothing: whyMyDefault},
+	"mysql.DefaultCharset":          {sample: mysql.DefaultCharset("utf8mb4")},
+	"mysql.TableCollate":            {sample: mysql.TableCollate("utf8mb4_bin")},
 	"mysql.InnoDB":                  {sample: mysql.InnoDB(), nothing: whyStorage},
 	"mysql.TableEngine":             {sample: mysql.TableEngine(mysql.EngineInnoDB), nothing: whyStorage},
 	"mysql.RowFormat":               {sample: mysql.RowFormat(mysql.RowFormatDynamic), nothing: whyStorage},

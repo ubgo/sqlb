@@ -67,7 +67,7 @@ var postgresQueries = engineQueries{
 			COALESCE(col_description(t.oid, a.attnum), ''), CASE WHEN sr.serial THEN 'S' ELSE a.attidentity::text END, a.attgenerated::text,
 			CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) END,
 			COALESCE(cn.nspname::text, ''), COALESCE(co.collname::text, ''), COALESCE(pg_collation_is_visible(co.oid), false),
-			COALESCE(obj_description(t.oid, 'pg_class'), ''), t.reltuples::bigint
+			COALESCE(obj_description(t.oid, 'pg_class'), ''), '', '', t.reltuples::bigint
 		FROM information_schema.columns c
 		JOIN pg_namespace n ON n.nspname = c.table_schema::name
 		JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name::name
@@ -107,8 +107,11 @@ const postgresSerial = `SELECT true AS serial FROM pg_depend own
 // explicit value as a BY DEFAULT identity does, and 's' or 'v' for a STORED
 // or VIRTUAL GENERATED column. extra also carries a spatial column's SRID,
 // which mysqlUnmodelled keeps with whatever else it says that no
-// schema.Column field holds. MySQL's collations have no schema. table_rows
-// is NULL for a view, which has no estimate.
+// schema.Column field holds. MySQL's collations have no schema. A table's
+// default collation is table_collation, and its character set the one
+// information_schema.collations gives that collation; Postgres has no
+// table-level default and reads both empty. table_rows is NULL for a view,
+// which has no estimate.
 var mysqlQueries = engineQueries{
 	defaultSchema: `SELECT DATABASE()`,
 	tables: `SELECT DISTINCT table_schema, table_name
@@ -122,9 +125,10 @@ var mysqlQueries = engineQueries{
 			CASE WHEN LOCATE('STORED GENERATED', c.extra) > 0 THEN 's' WHEN LOCATE('VIRTUAL GENERATED', c.extra) > 0 THEN 'v' ELSE '' END,
 			NULLIF(c.generation_expression, ''),
 			'', COALESCE(c.collation_name, ''), false,
-			t.table_comment, COALESCE(t.table_rows, -1)
+			t.table_comment, COALESCE(tc.character_set_name, ''), COALESCE(t.table_collation, ''), COALESCE(t.table_rows, -1)
 		FROM information_schema.columns c
 		JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+		LEFT JOIN information_schema.collations tc ON tc.collation_name = t.table_collation
 		WHERE c.table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') AND %s
 		ORDER BY c.table_schema, c.table_name, c.ordinal_position`,
 	columnsFilter:  [2]string{"c.table_schema", "c.table_name"},
@@ -217,12 +221,12 @@ func readExtensions(ctx context.Context, q Querier, query string) (map[string]Ex
 func readColumns(ctx context.Context, q Querier, d render.Dialect, ts []target, e engineQueries, b *snapshotBuilder) error {
 	filter, args := pairsIn(d, e.columnsFilter, ts)
 	return eachRow(ctx, q, fmt.Sprintf(e.columns, filter), args, func(rows *sql.Rows) error {
-		var sch, table, name, typ, extra, colType, comment, identity, generated, collSchema, collName, tableComment string
+		var sch, table, name, typ, extra, colType, comment, identity, generated, collSchema, collName, tableComment, tableCharset, tableCollation string
 		var nullable, collVisible bool
 		var dflt, genExpr sql.NullString
 		var estimate int64
 		if err := rows.Scan(&sch, &table, &name, &typ, &nullable, &dflt, &extra, &colType,
-			&comment, &identity, &generated, &genExpr, &collSchema, &collName, &collVisible, &tableComment, &estimate); err != nil {
+			&comment, &identity, &generated, &genExpr, &collSchema, &collName, &collVisible, &tableComment, &tableCharset, &tableCollation, &estimate); err != nil {
 			return err
 		}
 		col := Column{Name: name, Type: typ, Nullable: nullable, ColumnType: colType, Comment: comment,
@@ -250,7 +254,7 @@ func readColumns(ctx context.Context, q Querier, d render.Dialect, ts []target, 
 			}
 		}
 		t := b.table(sch, table)
-		t.Comment, t.EstimatedRows = tableComment, estimate
+		t.Comment, t.Charset, t.Collation, t.EstimatedRows = tableComment, tableCharset, tableCollation, estimate
 		t.Columns = append(t.Columns, col)
 		return nil
 	})
