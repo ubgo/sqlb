@@ -128,7 +128,11 @@ func (l Ledger) addColumn(c ddl.ColumnSpec) (ddl.Script, error) {
 		guard = "SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass(" + a.Literal(l.table.Qualified(l.dialect)) + ") AND attname = " + a.Literal(c.ColumnName()) + " AND NOT attisdropped"
 	case render.DialectMySQL:
 		script, err = mysql.AlterTable(l.table).Action(ddl.AddColumn(c)).Build()
-		guard = "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = " + a.Literal(l.table.Name) + " AND column_name = " + a.Literal(c.ColumnName())
+		db := "DATABASE()"
+		if l.table.Schema != "" {
+			db = a.Literal(l.table.Schema)
+		}
+		guard = "SELECT 1 FROM information_schema.columns WHERE table_schema = " + db + " AND table_name = " + a.Literal(l.table.Name) + " AND column_name = " + a.Literal(c.ColumnName())
 	default:
 		script, err = sqlite.AlterTable(l.table).Action(ddl.AddColumn(c)).Build()
 		guard = "SELECT 1 FROM pragma_table_info(" + a.Literal(l.table.Name) + ") WHERE name = " + a.Literal(c.ColumnName())
@@ -150,32 +154,32 @@ func (l Ledger) addColumn(c ddl.ColumnSpec) (ddl.Script, error) {
 // some. A table that is not there has no columns.
 func (l Ledger) presentColumns(ctx context.Context, q execQuerier) (map[string]bool, error) {
 	var query string
-	var arg any
+	var args []any
 	switch render.DialectName(l.dialect) {
 	case render.DialectPostgres:
 		query = "SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped"
-		arg = l.table.Qualified(l.dialect)
+		args = []any{l.table.Qualified(l.dialect)}
 	case render.DialectMySQL:
-		query = "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?"
-		arg = l.table.Name
+		query = "SELECT column_name FROM information_schema.columns WHERE table_schema = " + mysqlLedgerSchema + " AND table_name = ?"
+		args = []any{l.table.Schema, l.table.Name}
 	default:
 		query = "SELECT name FROM pragma_table_info(?)"
-		arg = l.table.Name
+		args = []any{l.table.Name}
 	}
-	rows, err := q.QueryContext(ctx, query, arg)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("migrate: the ledger %s's columns: %w", l.table.Name, err)
+		return nil, fmt.Errorf("migrate: the ledger %s's columns: %w", l.label(), err)
 	}
 	present := map[string]bool{}
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			return nil, errors.Join(fmt.Errorf("migrate: the ledger %s's columns: %w", l.table.Name, err), rows.Close())
+			return nil, errors.Join(fmt.Errorf("migrate: the ledger %s's columns: %w", l.label(), err), rows.Close())
 		}
 		present[name] = true
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, fmt.Errorf("migrate: the ledger %s's columns: %w", l.table.Name, err)
+		return nil, fmt.Errorf("migrate: the ledger %s's columns: %w", l.label(), err)
 	}
 	return present, nil
 }
@@ -203,7 +207,7 @@ func (l Ledger) upgrade(ctx context.Context, conn *sql.Conn) error {
 		err = execute(ctx, conn, create, l.beginner())
 	}
 	if err != nil {
-		return fmt.Errorf("migrate: bringing the ledger %s to its current shape: %w", l.table.Name, err)
+		return fmt.Errorf("migrate: bringing the ledger %s to its current shape: %w", l.label(), err)
 	}
 	return nil
 }

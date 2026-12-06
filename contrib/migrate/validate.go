@@ -373,23 +373,65 @@ func declaredNames(t schema.Table) []declaredName {
 	return out
 }
 
-// checkLowerCase refuses a declared name with an upper-case letter. Engines
-// fold unquoted names differently (Postgres to lower case, MySQL by
-// lower_case_table_names, per platform), so two names differing only in case
-// are one object on one database and two on another; lower case everywhere
-// is the one spelling every engine keeps.
+// checkLowerCase refuses a declared name with an upper-case letter, unless
+// every engine the owner lists keeps a quoted name's case (quotedCaseKept),
+// which is Postgres alone; and refuses, for such an owner, two of its names
+// that differ only in case. Engines fold names differently: Postgres folds
+// an unquoted name to lower case and keeps a quoted one as written, while
+// SQLite matches every name regardless of case (a table "Leases" is the table
+// leases, and sqlite_master holds it as Leases, so a catalogue read by name
+// misses it) and MySQL does so for every column and index and, by
+// lower_case_table_names, for tables on some platforms (all measured: SQLite
+// 3.50, MySQL 8.4). This module quotes every name it writes, so on Postgres a
+// mixed-case name is one object, spelled one way; elsewhere two names
+// differing only in case are one object on one database and two on another,
+// and lower case is the one spelling every engine keeps. Two names of one
+// owner differing only in case are refused even on Postgres, where they are
+// two objects: the owner can never also run on another engine, and a reader
+// cannot tell them apart.
 func checkLowerCase(v *validation) []refusal {
 	var out []refusal
 	for _, o := range v.owners {
+		kept := quotedCaseKept(o.c.Engines)
+		// spelled is the first spelling of each name the owner declares, by
+		// its lower case.
+		spelled := map[string]declaredName{}
 		for _, t := range slices.Concat(o.tables, o.extends) {
 			for _, n := range declaredNames(t.desc) {
-				if n.name != strings.ToLower(n.name) {
-					out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("the name %q must be lower case", n.name)})
+				lower := strings.ToLower(n.name)
+				if !kept {
+					if n.name != lower {
+						out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("the name %q must be lower case: SQLite and MySQL match names regardless of case, so only an owner whose Engines lists postgres alone may use upper case", n.name)})
+					}
+					continue
+				}
+				first, seen := spelled[lower]
+				switch {
+				case !seen:
+					spelled[lower] = n
+				case first.name != n.name:
+					out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("the name %q differs only in case from %q (%s)", n.name, first.name, first.path)})
 				}
 			}
 		}
 	}
 	return out
+}
+
+// quotedCaseKept reports whether every engine in es keeps a quoted name's
+// case and tells two names apart by it, so an owner listing them may declare
+// upper case: Postgres only, and never an empty list, which means every
+// engine.
+func quotedCaseKept(es []Engine) bool {
+	if len(es) == 0 {
+		return false
+	}
+	for _, e := range es {
+		if e != EnginePostgres {
+			return false
+		}
+	}
+	return true
 }
 
 // checkNameLength refuses a declared name, or an index's temporary name,

@@ -117,6 +117,41 @@ func withExtension(f func(x *TableExtension)) func([]Contribution) []Contributio
 // pgRun is a Postgres run.
 var pgRun = Config{Dialect: postgres.Dialect{}}
 
+// TestValidateContributions_UpperCaseWhereEveryEngineKeepsIt is the case
+// rule's other half: an owner whose Engines lists postgres alone may declare
+// upper-case names, in its schema, table, columns, indexes, keys and checks,
+// because Postgres keeps a quoted name's case and this module quotes every
+// name; the same names in an owner that may also run on SQLite or MySQL, or
+// on any engine (no Engines), are refused, since those engines match names
+// regardless of case.
+func TestValidateContributions_UpperCaseWhereEveryEngineKeepsIt(t *testing.T) {
+	upper := func(engines ...Engine) []Contribution {
+		cs := validSet()
+		cs[1].Engines = engines
+		d := cs[1].Tables[0].(definedTable)
+		d.t.Schema = "Shop"
+		d.t.Columns = append(d.t.Columns, schema.Column{Name: "Note", Type: schema.TypeText})
+		d.t.Indexes[0].Name = "Orders_Widget_Key"
+		d.t.ForeignKeys[0].Name = "Orders_Widget_FK"
+		d.t.Checks[0].Name = "Orders_ID_OK"
+		cs[1].Tables[0] = d
+		cs[1].Renames, cs[1].Retired, cs[1].Extend = nil, nil, nil
+		return cs
+	}
+	if _, err := validateContributions(pgRun, upper(EnginePostgres)); err != nil {
+		t.Fatalf("upper case in a Postgres-only owner was refused: %v", err)
+	}
+	if _, err := validateContributions(pgRun, upper(EnginePostgres, EnginePostgres)); err != nil {
+		t.Fatalf("upper case in an owner listing postgres twice was refused: %v", err)
+	}
+	for _, engines := range [][]Engine{nil, {EnginePostgres, EngineSQLite}, {EnginePostgres, EngineMySQL}} {
+		_, err := validateContributions(pgRun, upper(engines...))
+		if err == nil || !strings.Contains(err.Error(), `must be lower case`) || !strings.Contains(err.Error(), `"Shop"`) || !strings.Contains(err.Error(), `"Orders_ID_OK"`) {
+			t.Errorf("upper case with Engines %v: %v, want every upper-case name refused", engines, err)
+		}
+	}
+}
+
 func TestValidateContributions_AcceptsAValidSet(t *testing.T) {
 	if _, err := validateContributions(pgRun, validSet()); err != nil {
 		t.Fatalf("a valid set was refused: %v", err)
@@ -181,6 +216,27 @@ func refusalCases() []refusalCase {
 			return d
 		}), owner: "acme/widgets", object: `table "widgets" column "Note"`},
 		{name: "upper-case index", rule: "lower case", change: withTable(1, func(d definedTable) Table { d.t.Indexes[0].Name = "Orders_Widget_Key"; return d }), owner: "acme/orders", object: `table "orders" index "Orders_Widget_Key"`},
+		{name: "upper case on postgres and mysql", rule: "lower case", change: func(cs []Contribution) []Contribution {
+			cs[1].Engines = []Engine{EnginePostgres, EngineMySQL}
+			d := cs[1].Tables[0].(definedTable)
+			d.t.Columns = append(d.t.Columns, schema.Column{Name: "Note", Type: schema.TypeText})
+			cs[1].Tables[0] = d
+			return cs
+		}, owner: "acme/orders", object: `table "orders" column "Note": the name "Note" must be lower case: SQLite and MySQL match names regardless of case, so only an owner whose Engines lists postgres alone`},
+		{name: "two names differing only in case, postgres alone", rule: "lower case", change: func(cs []Contribution) []Contribution {
+			cs[1].Engines = []Engine{EnginePostgres}
+			d := cs[1].Tables[0].(definedTable)
+			d.t.Columns = append(d.t.Columns, schema.Column{Name: "Widget_ID", Type: schema.TypeText})
+			cs[1].Tables[0] = d
+			return cs
+		}, owner: "acme/orders", object: `table "orders" column "Widget_ID": the name "Widget_ID" differs only in case from "widget_id" (table "orders" column "widget_id")`},
+		{name: "a table and an index differing only in case, postgres alone", rule: "lower case", change: func(cs []Contribution) []Contribution {
+			cs[1].Engines = []Engine{EnginePostgres}
+			d := cs[1].Tables[0].(definedTable)
+			d.t.Indexes[0].Name = "Orders"
+			cs[1].Tables[0] = d
+			return cs
+		}, owner: "acme/orders", object: `table "orders" index "Orders": the name "Orders" differs only in case from "orders" (table "orders")`},
 		{name: "name too long", rule: "name length", change: withTable(0, func(d definedTable) Table {
 			d.t.Checks = []schema.Check{{Name: longName(64), Expr: "true"}}
 			return d

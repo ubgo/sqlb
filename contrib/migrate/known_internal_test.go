@@ -62,7 +62,7 @@ func TestLegacyLedger_KnownIsValidatedBeforeAnyRead(t *testing.T) {
 	// The same Known on two entries of one owner, and a Migration naming its
 	// owner, are accepted.
 	same := []LegacyLedger{{Owner: "acme/shop", Known: one}, {Owner: "acme/shop", Table: "shop_migrations", Known: []Migration{{Owner: "acme/shop", Name: "0001_widgets", Script: knownScript("A")}}}}
-	if err := validLegacyLedgers(same, DefaultLedgerTable); err != nil {
+	if err := validLegacyLedgers(same, Ledger{dialect: pg.Dialect{}, table: sqlb.Table{Name: DefaultLedgerTable}}); err != nil {
 		t.Errorf("one Known on two entries: %v", err)
 	}
 }

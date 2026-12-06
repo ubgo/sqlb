@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/ddl"
 )
 
 // Moving onto the central ledger. An application whose tables were made by
@@ -41,6 +42,17 @@ type LegacyLedger struct {
 	// which is a fresh install. Empty means the central ledger itself: the
 	// owner's migration rows there are converted to baseline rows in place.
 	Table string
+	// Schema is the schema Table is in: on Postgres a schema, on MySQL a
+	// database. Empty is where an unqualified name resolves, the search path
+	// on Postgres and the connection's database on MySQL. It is how an old
+	// ledger kept beside a library's tables in a schema of their own is
+	// adopted by a central ledger anywhere, LedgerConfig.Schema's included.
+	// Only with a Table, since in place the rows are the central ledger's,
+	// and refused on SQLite, which has no schemas. The same schema and table
+	// as the central ledger is refused as the ledger itself; an unqualified
+	// Table beside a ledger in a schema is taken as another table, which it
+	// is unless the search path leads to that schema.
+	Schema string
 	// Owner is the owner the adopted rows are recorded under, the owner of
 	// the contribution that now declares the tables; in place, the owner
 	// whose rows are converted. Required.
@@ -101,14 +113,14 @@ type AdoptedRow struct {
 	Owner, Name, Checksum string
 	// AppliedAt is when the migration ran, as its ledger recorded it.
 	AppliedAt time.Time
-	// From is the table the row was copied from, empty for a row converted
-	// in place.
+	// From is the table the row was copied from, schema-qualified when its
+	// LegacyLedger names a schema, empty for a row converted in place.
 	From string
 }
 
 // errBadLegacyLedger is a LegacyLedger AdoptLedger cannot act on: no owner, a
-// Translate with nothing to translate, or the central ledger named as a
-// table to copy from.
+// schema with no table or on SQLite, a Translate with nothing to translate,
+// or the central ledger named as a table to copy from.
 var errBadLegacyLedger error = invalid("migrate: a LegacyLedger that cannot be adopted")
 
 // The detail a baseline row records: where it came from.
@@ -150,7 +162,7 @@ func AdoptLedger(ctx context.Context, db *sql.DB, cfg Config) ([]AdoptedRow, err
 	if err != nil {
 		return nil, err
 	}
-	if err := validLegacyLedgers(cfg.Legacy, l.table.Name); err != nil {
+	if err := validLegacyLedgers(cfg.Legacy, l); err != nil {
 		return nil, err
 	}
 	conn, err := l.pinConn(ctx, db)
@@ -199,18 +211,27 @@ func (l Ledger) adoptInTx(ctx context.Context, conn *sql.Conn, from []LegacyLedg
 	return adopted, nil
 }
 
-// valid refuses a LegacyLedger with no owner, one that translates rows in
-// place, where there are none to translate, and one that names the central
-// ledger as its table, which is almost always meant as in place and would
-// skip every row without converting any.
-func (f LegacyLedger) valid(ledger string) error {
+// source is the table f copies from in a message or an AdoptedRow,
+// schema-qualified when f names a schema; empty in place.
+func (f LegacyLedger) source() string { return ddl.RefTableName(f.Schema, f.Table) }
+
+// valid refuses a LegacyLedger with no owner, one that names a schema but no
+// table (in place has no schema of its own) or a schema on SQLite, one that
+// translates rows in place, where there are none to translate, and one that
+// names the central ledger as its table, in the same schema, which is almost
+// always meant as in place and would skip every row without converting any.
+func (f LegacyLedger) valid(ledger Ledger) error {
 	switch {
 	case f.Owner == "":
-		return fmt.Errorf("%w: table %q names no Owner", errBadLegacyLedger, f.Table)
+		return fmt.Errorf("%w: table %q names no Owner", errBadLegacyLedger, f.source())
+	case f.Table == "" && f.Schema != "":
+		return fmt.Errorf("%w: %s: Schema %q names no Table; in place the rows are the central ledger's own, wherever it is", errBadLegacyLedger, f.Owner, f.Schema)
+	case f.Schema != "" && ledger.isSQLite():
+		return fmt.Errorf("%w: %s: Schema %q: SQLite has no schemas, so leave it empty there", errBadLegacyLedger, f.Owner, f.Schema)
 	case f.Table == "" && f.Translate != nil:
 		return fmt.Errorf("%w: %s: Translate is for rows copied from another table; in place the rows are already the ledger's own", errBadLegacyLedger, f.Owner)
-	case f.Table == ledger:
-		return fmt.Errorf("%w: %s: %q is the ledger itself; leave Table empty to adopt the owner's rows in place", errBadLegacyLedger, f.Owner, f.Table)
+	case f.Schema == ledger.table.Schema && f.Table == ledger.table.Name:
+		return fmt.Errorf("%w: %s: %q is the ledger itself; leave Table empty to adopt the owner's rows in place", errBadLegacyLedger, f.Owner, f.source())
 	}
 	seen := map[string]bool{}
 	for _, m := range f.Known {
@@ -232,7 +253,7 @@ func (f LegacyLedger) valid(ledger string) error {
 // not, which would leave the owner's history half known, or two give one
 // name different scripts. Every caller that reads Config.Legacy runs it
 // before a connection is used.
-func validLegacyLedgers(legacy []LegacyLedger, ledger string) error {
+func validLegacyLedgers(legacy []LegacyLedger, ledger Ledger) error {
 	for _, f := range legacy {
 		if err := f.valid(ledger); err != nil {
 			return err
@@ -312,7 +333,7 @@ func (l Ledger) readLegacy(ctx context.Context, q execQuerier, from []LegacyLedg
 	for _, f := range from {
 		s := legacySource{f: f}
 		if f.Table != "" {
-			source := Ledger{dialect: l.dialect, table: sqlb.Table{Name: f.Table}}
+			source := Ledger{dialect: l.dialect, table: sqlb.Table{Schema: f.Schema, Name: f.Table}}
 			there, err := source.exists(ctx, q)
 			if err != nil {
 				return nil, err
@@ -399,7 +420,7 @@ func adoption(rows []AppliedMigration, sources []legacySource) (adopted []Adopte
 			if prev, there := held[k]; there {
 				if prev.Checksum != a.Checksum {
 					return nil, nil, fmt.Errorf("%w: %s/%s: the central ledger records checksum %s and %s holds %s; nothing was adopted",
-						ErrChecksumMismatch, a.Owner, a.Name, prev.Checksum, s.f.Table, a.Checksum)
+						ErrChecksumMismatch, a.Owner, a.Name, prev.Checksum, s.f.source(), a.Checksum)
 				}
 				continue
 			}
@@ -409,12 +430,12 @@ func adoption(rows []AppliedMigration, sources []legacySource) (adopted []Adopte
 					if !reported[k] {
 						reported[k] = true
 						newer = append(newer, AppliedMigration{Owner: a.Owner, Name: a.Name, Checksum: a.Checksum, AppliedAt: a.AppliedAt, Kind: RowMigration,
-							Detail: "in " + s.f.Table + ", not adopted: LegacyLedger.Known does not list it"})
+							Detail: "in " + s.f.source() + ", not adopted: LegacyLedger.Known does not list it"})
 					}
 					continue
 				}
 				if sum != a.Checksum {
-					return nil, nil, mismatch(a.Owner, a.Name, s.f.Table, a.Checksum)
+					return nil, nil, mismatch(a.Owner, a.Name, s.f.source(), a.Checksum)
 				}
 			}
 			held[k] = AppliedMigration{Owner: a.Owner, Name: a.Name, Checksum: a.Checksum, AppliedAt: a.AppliedAt, Kind: RowBaseline}
@@ -471,7 +492,7 @@ func (l Ledger) recordAdoption(ctx context.Context, tx txn, rows []AppliedMigrat
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, update, string(RowBaseline), adoptedInPlace, a.Owner, a.Name); err != nil {
-			return fmt.Errorf("migrate: adopting %s/%s in place in the ledger %s: %w", a.Owner, a.Name, l.table.Name, err)
+			return fmt.Errorf("migrate: adopting %s/%s in place in the ledger %s: %w", a.Owner, a.Name, l.label(), err)
 		}
 	}
 	return nil
@@ -484,7 +505,7 @@ func (f LegacyLedger) adoptable(row LegacyRow) (AdoptedRow, bool, error) {
 	if f.Translate != nil {
 		t, err := f.Translate(row)
 		if err != nil {
-			return AdoptedRow{}, false, fmt.Errorf("migrate: adopting %s: translating %s/%s: %w", f.Table, row.Owner, row.Name, err)
+			return AdoptedRow{}, false, fmt.Errorf("migrate: adopting %s: translating %s/%s: %w", f.source(), row.Owner, row.Name, err)
 		}
 		row = t
 	}
@@ -492,13 +513,13 @@ func (f LegacyLedger) adoptable(row LegacyRow) (AdoptedRow, bool, error) {
 		return AdoptedRow{}, false, nil
 	}
 	if row.Name == "" || row.Checksum == "" {
-		return AdoptedRow{}, false, fmt.Errorf("%w: adopting %s: a row of %s with name %q and checksum %q", ErrBadMigration, f.Table, row.Owner, row.Name, row.Checksum)
+		return AdoptedRow{}, false, fmt.Errorf("%w: adopting %s: a row of %s with name %q and checksum %q", ErrBadMigration, f.source(), row.Owner, row.Name, row.Checksum)
 	}
 	at, err := time.Parse(time.RFC3339Nano, row.AppliedAt)
 	if err != nil {
-		return AdoptedRow{}, false, fmt.Errorf("migrate: adopting %s: %s/%s: applied_at %q is not RFC 3339; a ledger that writes another layout needs a Translate: %w", f.Table, row.Owner, row.Name, row.AppliedAt, err)
+		return AdoptedRow{}, false, fmt.Errorf("migrate: adopting %s: %s/%s: applied_at %q is not RFC 3339; a ledger that writes another layout needs a Translate: %w", f.source(), row.Owner, row.Name, row.AppliedAt, err)
 	}
-	return AdoptedRow{Owner: row.Owner, Name: row.Name, Checksum: row.Checksum, AppliedAt: at.UTC(), From: f.Table}, true, nil
+	return AdoptedRow{Owner: row.Owner, Name: row.Name, Checksum: row.Checksum, AppliedAt: at.UTC(), From: f.source()}, true, nil
 }
 
 // legacyRows reads every row of the ledger table l names through its four
@@ -508,7 +529,7 @@ func (l Ledger) legacyRows(ctx context.Context, q execQuerier) ([]LegacyRow, err
 	rows, err := q.QueryContext(ctx, "SELECT "+strings.Join([]string{d.QuoteIdent(colOwner), d.QuoteIdent(colName), d.QuoteIdent(colChecksum), d.QuoteIdent(colAppliedAt)}, ", ")+
 		" FROM "+l.table.Qualified(d))
 	if err != nil {
-		return nil, fmt.Errorf("migrate: reading the ledger %s: %w", l.table.Name, err)
+		return nil, fmt.Errorf("migrate: reading the ledger %s: %w", l.label(), err)
 	}
 	var out []LegacyRow
 	for rows.Next() {
@@ -519,7 +540,7 @@ func (l Ledger) legacyRows(ctx context.Context, q execQuerier) ([]LegacyRow, err
 		out = append(out, r)
 	}
 	if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
-		return nil, fmt.Errorf("migrate: reading the ledger %s: %w", l.table.Name, err)
+		return nil, fmt.Errorf("migrate: reading the ledger %s: %w", l.label(), err)
 	}
 	return out, nil
 }
@@ -538,7 +559,7 @@ func (l Ledger) recordBaseline(ctx context.Context, tx txn, a AdoptedRow, seq in
 	_, err := tx.ExecContext(ctx, "INSERT INTO "+l.table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
 		a.Owner, a.Name, a.Checksum, a.AppliedAt.Format(appliedAtLayout), seq, string(RowBaseline), adoptedFromTable+a.From, nullable(appliedBy))
 	if err != nil {
-		return fmt.Errorf("migrate: adopting %s/%s from %s into the ledger %s: %w", a.Owner, a.Name, a.From, l.table.Name, err)
+		return fmt.Errorf("migrate: adopting %s/%s from %s into the ledger %s: %w", a.Owner, a.Name, a.From, l.label(), err)
 	}
 	return nil
 }

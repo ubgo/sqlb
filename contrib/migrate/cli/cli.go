@@ -60,7 +60,8 @@ type Config struct {
 	// migrate.Auto: its Dialect, Ledger, Legacy, Extensions and the rest. The
 	// flags change a copy for one command: --allow-drop and
 	// --allow-type-change turn AllowDrop and AllowTypeChange on,
-	// --ledger-table sets Ledger.Table, --lock-wait Ledger.Lock.Wait,
+	// --ledger-table sets Ledger.Table, --ledger-schema Ledger.Schema,
+	// --lock-wait Ledger.Lock.Wait,
 	// --lock-timeout LockTimeout and --direct-url Direct; a flag not given
 	// leaves the field as the application set it.
 	Migrate migrate.Config
@@ -173,6 +174,7 @@ flags:
   --owner OWNER          only this owner's output, repeatable (plan, sql, status, drift; never apply)
   --format text|json     the output's form (default text; not sql)
   --ledger-table NAME    the ledger table (default the application's)
+  --ledger-schema NAME   the ledger table's schema, Postgres and MySQL (default the application's)
   --lock-wait DURATION   how long apply waits for the migration lock; negative tries once (apply)
   --lock-timeout DURATION  how long each change waits for a table's lock (apply)
   --strict               exit 1 when an owner is behind or ahead of this release (status)
@@ -186,8 +188,8 @@ exit codes:
 `
 
 // command is one command: its name, the flags it reads beyond --url,
-// --direct-url and --ledger-table, which every command reads, and what it
-// does with the database.
+// --direct-url, --ledger-table and --ledger-schema, which every command
+// reads, and what it does with the database.
 type command struct {
 	name string
 	// format, owner, allow, lock and strict say which optional flags the
@@ -252,6 +254,7 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 	fs.StringVar(&inv.url, "url", "", "")
 	fs.StringVar(&inv.directURL, "direct-url", "", "")
 	ledgerTable := fs.String("ledger-table", "", "")
+	ledgerSchema := fs.String("ledger-schema", "", "")
 	format := "text"
 	if cmd.format {
 		fs.StringVar(&format, "format", "text", "")
@@ -308,6 +311,9 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 	inv.runConfig.AllowTypeChange = inv.runConfig.AllowTypeChange || allowTypeChange
 	if given["ledger-table"] {
 		inv.runConfig.Ledger.Table = *ledgerTable
+	}
+	if given["ledger-schema"] {
+		inv.runConfig.Ledger.Schema = *ledgerSchema
 	}
 	if given["lock-wait"] {
 		// A negative wait is migrate.LockNoWait's meaning: try once.

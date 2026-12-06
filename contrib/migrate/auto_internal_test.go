@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/mysql"
 	"github.com/ubgo/sqlb/pg"
 	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
@@ -88,7 +90,10 @@ func TestRefusedPlan_NamesEveryRefusalAndItsSentinels(t *testing.T) {
 // The database here would fail any statement, so a refusal that reached it
 // would show as another error.
 func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
-	ctx := context.Background()
+	// A deadline, so a refusal that is not made fails here rather than
+	// leaving a run retrying the database until the test binary's timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	db := (&faultDB{}).open()
 	cfg := Config{Dialect: pg.Dialect{}}
 	widgets := func() Contribution { return validSet()[0] }
@@ -118,6 +123,7 @@ func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
 		{"a legacy ledger of an owner no contribution has", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Owner: "acme/widget"}}}, []Contribution{widgets()}, errBadLegacyLedger, true},
 		{"an extension declared twice", db, Config{Dialect: pg.Dialect{}, Extensions: []Extension{{Name: "citext"}, {Name: "citext"}}}, []Contribution{widgets()}, errBadExtension, true},
 		{"an extension declared on sqlite", db, Config{Dialect: sqliteddl.Dialect{}, Extensions: []Extension{{Name: "citext"}}}, nil, ErrNotInPhase1, false},
+		{"a ledger schema on sqlite", db, Config{Dialect: sqliteddl.Dialect{}, Ledger: LedgerConfig{Schema: "aux"}}, nil, errLedgerSchemaSQLite, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if _, err := Auto(ctx, c.db, c.cfg, c.cs...); !errors.Is(err, c.want) {
@@ -142,28 +148,41 @@ func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
 
 // TestConfigLedger_LockIsNamedAfterTheTable pins A11: the default ledger is
 // DefaultLedgerTable under the engine's default lock named after it; a table
-// of its own brings a lock of the same name; a lock name set for an
+// of its own brings a lock of the same name; a ledger in a schema is that
+// schema's table under a lock named "<schema>.<table>", so it never waits on
+// a ledger of the same name in another schema; a lock name set for an
 // application's old key is kept; and the clock reaches the rows.
 func TestConfigLedger_LockIsNamedAfterTheTable(t *testing.T) {
 	for _, c := range []struct {
 		ledger    LedgerConfig
+		schema    string
 		table     string
 		lockNamed string
 	}{
-		{LedgerConfig{}, DefaultLedgerTable, DefaultLedgerTable},
-		{LedgerConfig{Table: "widgets_ledger"}, "widgets_ledger", "widgets_ledger"},
-		{LedgerConfig{Table: "widgets_ledger", Lock: LockConfig{Name: "widgets_migrations"}}, "widgets_ledger", "widgets_migrations"},
+		{LedgerConfig{}, "", DefaultLedgerTable, DefaultLedgerTable},
+		{LedgerConfig{Table: "widgets_ledger"}, "", "widgets_ledger", "widgets_ledger"},
+		{LedgerConfig{Table: "widgets_ledger", Lock: LockConfig{Name: "widgets_migrations"}}, "", "widgets_ledger", "widgets_migrations"},
+		{LedgerConfig{Schema: "shop"}, "shop", DefaultLedgerTable, "shop." + DefaultLedgerTable},
+		{LedgerConfig{Schema: "shop", Table: "widgets_ledger"}, "shop", "widgets_ledger", "shop.widgets_ledger"},
+		{LedgerConfig{Schema: "shop", Lock: LockConfig{Name: "widgets_migrations"}}, "shop", DefaultLedgerTable, "widgets_migrations"},
 	} {
 		l, err := Config{Dialect: pg.Dialect{}, Ledger: c.ledger, Clock: fixedTime}.ledger()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if l.table.Name != c.table || l.lock != (PostgresXactLock{Key: AdvisoryKey(c.lockNamed)}) || !l.now().Equal(fixedTime()) {
-			t.Errorf("%+v: table %s, lock %#v, clock %v; want %s under PostgresXactLock named %s", c.ledger, l.table.Name, l.lock, l.now(), c.table, c.lockNamed)
+		if l.table != (sqlb.Table{Schema: c.schema, Name: c.table}) || l.lock != (PostgresXactLock{Key: AdvisoryKey(c.lockNamed)}) || !l.now().Equal(fixedTime()) {
+			t.Errorf("%+v: table %+v, lock %#v, clock %v; want %s.%s under PostgresXactLock named %s", c.ledger, l.table, l.lock, l.now(), c.schema, c.table, c.lockNamed)
 		}
+	}
+	l, err := Config{Dialect: mysql.Dialect{}, Ledger: LedgerConfig{Schema: "shop"}}.ledger()
+	if err != nil || l.table != (sqlb.Table{Schema: "shop", Name: DefaultLedgerTable}) || l.lock != (MySQLNamedLock{Name: "shop." + DefaultLedgerTable}) {
+		t.Errorf("a MySQL ledger in database shop: %+v under %#v (%v)", l.table, l.lock, err)
 	}
 	if _, err := (Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Lock: LockConfig{Kind: LockKind(9)}}}).ledger(); !errors.Is(err, ErrBadLock) {
 		t.Errorf("a lock kind outside the three: %v", err)
+	}
+	if _, err := (Config{Dialect: sqliteddl.Dialect{}, Ledger: LedgerConfig{Schema: "main"}}).ledger(); !errors.Is(err, errLedgerSchemaSQLite) || !errors.Is(err, ErrInvalid) {
+		t.Errorf("a ledger schema on SQLite: %v, want errLedgerSchemaSQLite and ErrInvalid", err)
 	}
 }
 
