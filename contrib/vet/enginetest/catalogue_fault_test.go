@@ -46,12 +46,15 @@ func catRow(sch, table, name, typ string, nullable bool, dflt driver.Value, extr
 
 // The questions catalog asks besides columns, keys and foreign keys, each
 // answered with no rows: Postgres's extensions, checks and dependents, and
-// MySQL's checks.
+// MySQL's checks, views and the foreign keys referencing a table; the last
+// also reads key_column_usage, so it is listed before the foreign keys.
 var (
 	pgExtensions = fakeQuery{match: "FROM pg_extension", cols: []string{"n", "s", "v"}}
 	pgChecks     = fakeQuery{match: "pg_get_expr(con.conbin", cols: []string{"s", "t", "n", "e", "v"}}
 	pgDependents = fakeQuery{match: "FROM pg_depend", cols: []string{"s", "t", "a", "c", "k", "ds", "dt", "n"}}
 	myChecks     = fakeQuery{match: "check_constraints", cols: []string{"s", "t", "n", "e"}}
+	myViews      = fakeQuery{match: "view_table_usage", cols: []string{"s", "t", "vs", "v"}}
+	myReferences = fakeQuery{match: "key_column_usage r", cols: []string{"s", "t", "c", "fs", "ft", "n"}}
 )
 
 // pgIndexCols and pgForeignKeyCols are the columns of catalog's Postgres
@@ -122,8 +125,9 @@ func TestReadCatalogue_ParsesEachEngine(t *testing.T) {
 			catRow("app", "t", "at", "datetime", true, "utc_timestamp()", "DEFAULT_GENERATED"),
 		}},
 		{match: myIndexes, cols: []string{"s", "t", "i", "u", "c", "o"}},
+		myReferences,
 		{match: myForeignKeys, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}},
-		myChecks,
+		myChecks, myViews,
 	}}).open()
 	cat, err = vet.ReadCatalogue(ctx, my, render.DialectMySQL)
 	if err != nil {
@@ -238,7 +242,7 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 		{"app", "orders", "fk", "a", "app", "p", "x", "CASCADE", "NO ACTION"},
 		{"app", "orders", "fk", "b", "app", "p", "y", "CASCADE", "NO ACTION"},
 	}}
-	keys, err = vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{myList, myDef, myCols, myIdx, myFK, myChecks}}).open(), render.DialectMySQL)
+	keys, err = vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{myList, myDef, myCols, myIdx, myReferences, myFK, myChecks, myViews}}).open(), render.DialectMySQL)
 	if err != nil {
 		t.Fatal(err)
 	}
