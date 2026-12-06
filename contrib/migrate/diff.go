@@ -415,7 +415,7 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 		// here. It is reported on every run, not only on adoption, so a
 		// later change of the spelling is never passed in silence.
 		if c.Raw != "" {
-			p.report(cp, fmt.Sprintf("its type is not compared (%s compares a raw type only as the catalogue prints it): live %s, declared %s; declare it as the database prints it to have it compared", p.engine, liveType(lc), c.Raw))
+			p.report(cp, fmt.Sprintf("its type is not compared (%s compares this raw type only as the catalogue prints it): live %s, declared %s; declare it as the database prints it to have it compared", p.engine, liveType(lc), c.Raw))
 		}
 	case catalog.TypeSame:
 	}
@@ -936,8 +936,17 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 			p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp, why: what, check: &c})
 			continue
 		case catalog.PredicateNotCompared:
-			if !p.prev.declares(cp) {
+			switch recorded := p.prev.checkOf(cp); {
+			case !p.prev.declares(cp):
 				p.report(cp, fmt.Sprintf("adopted without comparing its predicate (%s): live %s, declared %s; check it by eye", why, lc.Expr, c.Expr))
+			case p.engine == render.DialectMySQL && recorded != "" && recorded != c.Expr:
+				// MySQL reprints a predicate (parentheses, backticks,
+				// character sets), so the text cannot judge it; a
+				// definition changed since the recorded state is the
+				// change, as for an expression default (decision A5).
+				p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp,
+					why: fmt.Sprintf("predicate: live %s, declared %s; the definition changed since the recorded state", lc.Expr, c.Expr), check: &c})
+				continue
 			}
 		case catalog.PredicateSame:
 		}

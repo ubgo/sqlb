@@ -135,7 +135,7 @@ finding: refused acme/widgets: table "widgets" column "id": type: live text, dec
 finding: refused acme/widgets: table "widgets" column "qty": adopting it, the database's differs: type: live bigint, declared integer; declare it as the database has it, or change the database first
 
 == a raw type MySQL prints in another spelling: not compared, reported (mysql)
-finding: acme/widgets: table "widgets" column "qty": its type is not compared (mysql compares a raw type only as the catalogue prints it): live int, declared INTEGER; declare it as the database prints it to have it compared
+(nothing to do)
 
 == recorded columns widened: a wider integer rewrites, a longer varchar, varchar to text and a wider numeric in place (postgres)
 change: alter type table "widgets" column "name" [additive] "alter type, widens in place; type: live character varying(20), declared text" locks "widgets"

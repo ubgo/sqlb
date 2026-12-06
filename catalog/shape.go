@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/ubgo/sqlb/render"
@@ -53,7 +54,11 @@ const (
 // SQLite keeps the declaration's own text, so a raw spelling is compared
 // with it, and a portable type with schema.EngineType's spelling. MySQL
 // compares a portable type with column_type, where BOOLEAN is tinyint(1), and
-// a raw spelling is the same when it is column_type's text and not compared
+// a raw spelling of one of its built-in types (mysqlBuiltin) by meaning, both
+// parsed: INTEGER is int, NUMERIC is decimal, an integer's display width is
+// ignored but for tinyint(1), and a spelling that leaves out what column_type
+// fills in, DECIMAL for decimal(10,0), is not compared; any other raw
+// spelling is the same when it is column_type's text and not compared
 // otherwise.
 func CompareType(engine string, declared schema.Column, live Column) TypeVerdict {
 	if _, ok := schema.EngineType(engine, schema.TypeText); !ok {
@@ -73,12 +78,51 @@ func CompareType(engine string, declared schema.Column, live Column) TypeVerdict
 		}
 		same = normaliseType(live.ColumnType) == normaliseType(spelling)
 		if !same && declared.Raw != "" {
-			return TypeNotCompared
+			return compareMySQLRaw(parseMySQLType(spelling), parseMySQLType(live.ColumnType))
 		}
 	default:
 		same = normaliseType(live.Type) == normaliseType(spelling)
 	}
 	if same {
+		return TypeSame
+	}
+	return TypeDiffers
+}
+
+// mysqlBuiltin is the MySQL built-in types a raw spelling is compared by
+// meaning for, by parseMySQLType's name.
+var mysqlBuiltin = map[string]bool{
+	"tinyint": true, "smallint": true, "mediumint": true, "int": true, "bigint": true,
+	"decimal": true, "float": true, "double": true, "bit": true,
+	"char": true, "varchar": true, "binary": true, "varbinary": true,
+	"tinytext": true, "text": true, "mediumtext": true, "longtext": true,
+	"tinyblob": true, "blob": true, "mediumblob": true, "longblob": true,
+	"date": true, "datetime": true, "timestamp": true, "time": true, "year": true, "json": true,
+}
+
+// compareMySQLRaw compares a declared raw MySQL type with column_type's, both
+// parsed, as CompareType says: not compared unless both are built-in types,
+// or when the declaration leaves out modifiers column_type has; an integer's
+// display width counts only for tinyint(1), MySQL's boolean.
+func compareMySQLRaw(declared, live mysqlType) TypeVerdict {
+	if !mysqlBuiltin[declared.name] || !mysqlBuiltin[live.name] {
+		return TypeNotCompared
+	}
+	if declared.name != live.name || declared.unsigned != live.unsigned {
+		return TypeDiffers
+	}
+	dm, lm := declared.mods, live.mods
+	if mysqlIntRank[declared.name] > 0 {
+		boolean := func(m []int) bool { return declared.name == "tinyint" && slices.Equal(m, []int{1}) }
+		if boolean(dm) == boolean(lm) {
+			return TypeSame
+		}
+		return TypeDiffers
+	}
+	if len(dm) == 0 && len(lm) > 0 {
+		return TypeNotCompared
+	}
+	if slices.Equal(dm, lm) {
 		return TypeSame
 	}
 	return TypeDiffers
