@@ -49,6 +49,21 @@ type FactsReporter interface {
 	ColumnFacts() ColumnFacts
 }
 
+// DefaultWriter is a column definition that writes its default on its own,
+// exactly as WriteColumn writes it after DEFAULT: a literal as the dialect
+// writes it, an expression in parentheses, a JSON column's default as
+// ('<json>'). It lets an engine set a column's default to the one its
+// definition declares without restating the column, which MySQL's
+// ALTER COLUMN ... SET DEFAULT needs: MySQL reads a parenthesised literal
+// such as (-5) as an expression default, so the text must be the
+// definition's own (measured on 8.4). ColumnDef implements it.
+type DefaultWriter interface {
+	// WriteDefault writes the default to b, failing a with what WriteColumn
+	// would fail on, and reports whether the definition has one; with none
+	// it writes nothing.
+	WriteDefault(b *strings.Builder, a *render.Args) bool
+}
+
 // ErrNotAColumn is returned for a ColumnDef built from an expression that is
 // not a column made by Col, which has no name to define.
 var ErrNotAColumn = errors.New("sqlb/ddl: a column definition needs a column made by Col")
@@ -209,6 +224,16 @@ func (c ColumnDef[T]) WriteColumn(b *strings.Builder, a *render.Args, x ColumnEx
 		b.WriteString(sepSpace)
 		b.WriteString(s)
 	}
+}
+
+// WriteDefault writes the definition's default as WriteColumn writes it
+// after DEFAULT, and reports whether it has one (DefaultWriter).
+func (c ColumnDef[T]) WriteDefault(b *strings.Builder, a *render.Args) bool {
+	if c.def == nil {
+		return false
+	}
+	b.WriteString(a.Bare(func() string { return c.def(a, c.typ) }))
+	return true
 }
 
 // nullable resolves the definition's nullability against its Go type.

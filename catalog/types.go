@@ -59,8 +59,15 @@ const (
 // spellings of one affinity (integer to bigint, varchar(20) to text) keeps
 // every value as it is, and anything else converts; SQLite changes a type
 // only by rebuilding the table, so a widening there is WidensWithRewrite.
-// MySQL has no table here and is NotWidening.
+// On MySQL the live type is column_type and the table is mysqlWidening's.
 func Widening(engine string, declared schema.Column, live Column) TypeWidening {
+	if engine == render.DialectMySQL {
+		spelling, ok := declaredSpelling(engine, declared)
+		if !ok {
+			return NotWidening
+		}
+		return mysqlWidening(parseMySQLType(liveSpelling(live)), parseMySQLType(spelling))
+	}
 	if engine == render.DialectSQLite {
 		spelling, ok := declaredSpelling(engine, declared)
 		if !ok || normaliseType(spelling) == normaliseType(live.Type) || SQLiteAffinity(spelling) != SQLiteAffinity(live.Type) {
@@ -92,6 +99,115 @@ func Widening(engine string, declared schema.Column, live Column) TypeWidening {
 		if from.mods != nil && (to.mods == nil || to.mods[1] == from.mods[1] && to.mods[0] > from.mods[0]) {
 			return WidensInPlace
 		}
+	}
+	return NotWidening
+}
+
+// mysqlType is a MySQL type spelling taken apart: its name, lower-cased,
+// with NUMERIC and INTEGER read as DECIMAL and INT, the numbers in its
+// parentheses, and whether it is UNSIGNED.
+type mysqlType struct {
+	name     string
+	mods     []int
+	unsigned bool
+}
+
+// parseMySQLType takes a MySQL type spelling apart, as column_type prints
+// one ("int unsigned", "varchar(100)", "decimal(10,2)") or a declaration
+// writes it; a modifier that is not a number leaves mods empty.
+func parseMySQLType(spelling string) mysqlType {
+	s := strings.ToLower(strings.TrimSpace(spelling))
+	var t mysqlType
+	if rest, ok := strings.CutSuffix(s, " unsigned"); ok {
+		s, t.unsigned = strings.TrimSpace(rest), true
+	}
+	name, mods, _ := strings.Cut(s, "(")
+	t.name = strings.TrimSpace(name)
+	switch t.name {
+	case "numeric":
+		t.name = "decimal"
+	case "integer":
+		t.name = "int"
+	}
+	if mods, ok := strings.CutSuffix(mods, ")"); ok {
+		for _, m := range strings.Split(mods, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(m))
+			if err != nil {
+				return mysqlType{name: t.name, unsigned: t.unsigned}
+			}
+			t.mods = append(t.mods, n)
+		}
+	}
+	return t
+}
+
+// MySQL's integer types by width, and its text and blob types by how many
+// bytes they hold.
+var (
+	mysqlIntRank = map[string]int{"tinyint": 1, "smallint": 2, "mediumint": 3, "int": 4, "bigint": 5}
+	mysqlTextCap = map[string]int{"tinytext": 255, "text": 65535, "mediumtext": 16777215, "longtext": 4294967295}
+	mysqlBlobCap = map[string]int{"tinyblob": 255, "blob": 65535, "mediumblob": 16777215, "longblob": 4294967295}
+)
+
+// mysqlMaxCharBytes is the most bytes one character takes in any character
+// set MySQL has, utf8mb4's four: a VARCHAR(n) is judged to need n times that,
+// since column_type does not say the column's character set.
+const mysqlMaxCharBytes = 4
+
+// mysqlWidening is MySQL's closed table of widenings, live type from to the
+// declared type to, every one a MODIFY COLUMN that keeps every value:
+//
+//   - an integer made wider of the same signedness, or an unsigned integer
+//     made a wider signed one (an INT UNSIGNED fits a BIGINT), the table
+//     copied;
+//   - a longer VARCHAR or VARBINARY: in place while both lengths need the
+//     same number of length bytes, which MySQL's in-place rule asks, judged
+//     without the character set (both at most 255 bytes at four bytes a
+//     character, or both at least 256 characters), and the table copied
+//     otherwise;
+//   - a VARCHAR to a TEXT type, or a VARBINARY to a BLOB type, that holds its
+//     length at four bytes a character, and a TEXT or BLOB type to a larger
+//     one, the table copied;
+//   - a DECIMAL of greater precision and the same scale, and FLOAT to
+//     DOUBLE, the table copied.
+//
+// Anything else, two equal types included, is NotWidening.
+func mysqlWidening(from, to mysqlType) TypeWidening {
+	length := func(t mysqlType) int {
+		if len(t.mods) != 1 {
+			return -1
+		}
+		return t.mods[0]
+	}
+	switch {
+	case mysqlIntRank[from.name] > 0 && mysqlIntRank[to.name] > mysqlIntRank[from.name] && (from.unsigned == to.unsigned || from.unsigned && !to.unsigned):
+		return WidensWithRewrite
+	case (from.name == "varchar" && to.name == "varchar") || (from.name == "varbinary" && to.name == "varbinary"):
+		n, m := length(from), length(to)
+		if n < 0 || m <= n {
+			return NotWidening
+		}
+		if m*mysqlMaxCharBytes <= 255 || n >= 256 {
+			return WidensInPlace
+		}
+		return WidensWithRewrite
+	case from.name == "varchar" && mysqlTextCap[to.name] > 0:
+		if n := length(from); n >= 0 && n*mysqlMaxCharBytes <= mysqlTextCap[to.name] {
+			return WidensWithRewrite
+		}
+	case from.name == "varbinary" && mysqlBlobCap[to.name] > 0:
+		if n := length(from); n >= 0 && n <= mysqlBlobCap[to.name] {
+			return WidensWithRewrite
+		}
+	case mysqlTextCap[from.name] > 0 && mysqlTextCap[to.name] > mysqlTextCap[from.name],
+		mysqlBlobCap[from.name] > 0 && mysqlBlobCap[to.name] > mysqlBlobCap[from.name]:
+		return WidensWithRewrite
+	case from.name == "decimal" && to.name == "decimal" && from.unsigned == to.unsigned:
+		if len(from.mods) == 2 && len(to.mods) == 2 && to.mods[1] == from.mods[1] && to.mods[0] > from.mods[0] {
+			return WidensWithRewrite
+		}
+	case from.name == "float" && to.name == "double" && len(from.mods) == 0 && len(to.mods) == 0 && from.unsigned == to.unsigned:
+		return WidensWithRewrite
 	}
 	return NotWidening
 }
