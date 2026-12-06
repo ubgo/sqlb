@@ -148,6 +148,24 @@ func basicName(rt reflect.Type) string {
 // JSON, or a value that cannot be turned into JSON.
 var ErrInvalidJSON = errors.New("sqlb/ddl: a JSON column's default is not valid JSON")
 
+// ValueSourceType is an SQLType whose spelling also makes the engine supply
+// the column's value, a Postgres serial: the type is an integer plus a
+// sequence the column owns and a default drawn from it, all made by the one
+// word. Such a column cannot also have a default, which Build refuses with
+// ErrDefaultOnGenerated as it does for a PartValueSource clause, and
+// DescribeValueSource describes it as the engine makes it (its portable type,
+// its identity kind, NOT NULL), so a description is the column the
+// catalogue reads rather than the word that made it.
+type ValueSourceType interface {
+	DescribeValueSource(c *schema.Column)
+}
+
+// valueSource reports whether t is a ValueSourceType.
+func valueSource[T any](t SQLType[T]) bool {
+	_, ok := t.(ValueSourceType)
+	return ok
+}
+
 // JSONStorer is an SQLType that stores JSON, which changes how a default is
 // written; see ColumnDef.Default. Portable(schema.TypeJSON) and RawJSONType
 // are the two; a type of an engine package implements it to join them.

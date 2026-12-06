@@ -302,7 +302,7 @@ func TestExtend_InstallAddsTheExtensionAfterTheTables(t *testing.T) {
 	}
 }
 
-func TestExtend_SQLiteAddsTheColumnAndRefusesTheIndex(t *testing.T) {
+func TestExtend_SQLiteAddsTheColumnAndTheIndex(t *testing.T) {
 	f := fixtures[1]
 	if f.engine != render.DialectSQLite {
 		t.Fatalf("fixture 1 is %s", f.engine)
@@ -322,11 +322,14 @@ func TestExtend_SQLiteAddsTheColumnAndRefusesTheIndex(t *testing.T) {
 	lt := liveOf(t, f, f.widgets(nil))
 	live := catalog.Snapshot{DefaultSchema: "main", Tables: map[string]catalog.Table{"widgets": lt}}
 	changes, findings := diff(owners[1], cl.view(owners[1], live), canonical{}, recordedState{}, cfg)
-	if got := kinds(changes); !slices.Equal(got, []ChangeKind{ChangeAddColumn}) {
-		t.Errorf("sqlite plans %v, want the column added", got)
+	if got := kinds(changes); !slices.Equal(got, []ChangeKind{ChangeAddColumn, ChangeAddIndex}) {
+		t.Errorf("sqlite plans %v, want the column added, then the plugin's index", got)
 	}
-	if len(findings) != 1 || !errors.Is(findings[0].Err, ErrNotInPhase1) || findings[0].Owner != reviewsOwner {
-		t.Errorf("sqlite's index of an extension: %v, want ErrNotInPhase1 for the plugin", findings)
+	if len(changes) == 2 && (changes[1].owner != reviewsOwner || len(changes[1].script) != 1 || !strings.HasPrefix(changes[1].script[0].SQL, `CREATE INDEX "`+byRating+`" ON "widgets"`)) {
+		t.Errorf("the plugin's index: owner %s, script %v", changes[1].owner, changes[1].script)
+	}
+	if len(findings) != 0 {
+		t.Errorf("sqlite's extension: findings %v, want none", findings)
 	}
 }
 

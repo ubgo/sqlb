@@ -71,6 +71,13 @@ func (c ColumnDef[T]) DescribeColumn(d render.Dialect) (schema.Column, error) {
 		}
 		col.Raw = s
 	}
+	if vs, ok := c.typ.(ValueSourceType); ok {
+		if c.def != nil {
+			return schema.Column{}, fmt.Errorf("%w: %s", ErrDefaultOnGenerated, col.Name)
+		}
+		col.Raw = ""
+		vs.DescribeValueSource(&col)
+	}
 	if c.def != nil {
 		a, err := inlineArgs(d)
 		if err != nil {

@@ -196,7 +196,7 @@ func (c ColumnDef[T]) WriteColumn(b *strings.Builder, a *render.Args, x ColumnEx
 		return
 	}
 	if c.def != nil {
-		if x.Computed || x.ValueSource {
+		if x.Computed || x.ValueSource || valueSource(typ) {
 			a.Fail(fmt.Errorf("%w: %s", ErrDefaultOnGenerated, name))
 			return
 		}

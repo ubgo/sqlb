@@ -91,7 +91,7 @@ mysql.CreateTable(Users).IfNotExists().
 		mysql.Unique(mysql.TableConstraint{Table: Users, Name: "users_email"}, UserEmail), mysql.InnoDB(), mysql.DefaultCharset("utf8mb4"))
 ```
 
-- **Keys:** `PrimaryKey`, `Unique(c, cols...)` with a declared `TableConstraint`, and the inline `TableIndex(ix, cols...)` and `TableFulltext(ix, cols...)` over an `Index` value, which MySQL allows inside `CREATE TABLE`. Each is a `KeyClause`. Text is `VARCHAR(255)` in the type table, because a `TEXT` column cannot be a key without a prefix length.
+- **Keys:** `PrimaryKey`, `Unique(c, cols...)` with a declared `TableConstraint`, `UnnamedUnique(cols...)` for a key MySQL names itself (after its first column, then `_2`, `_3` when taken), which is how a table an older release made with inline `UNIQUE` columns is declared, since its names depend on the order its statements ran, and the inline `TableIndex(ix, cols...)` and `TableFulltext(ix, cols...)` over an `Index` value, which MySQL allows inside `CREATE TABLE`. Each is a `KeyClause`. Text is `VARCHAR(255)` in the type table, because a `TEXT` column cannot be a key without a prefix length.
 - **Foreign keys:** `References(local, ref)`, `ForeignKey(c, pairs...)` and `RefPair`, with `OnDelete` and `OnUpdate` taking `RefCascade`, `RefRestrict`, `RefSetNull` or `RefNoAction`. There is no `SET DEFAULT`, which InnoDB rejects, and no deferrable form, which MySQL lacks. A nullable column references a `NOT NULL` key through `sqlb.Nullable(key)`, as on the other engines. `ForeignKeyClause` is the type.
 - **Column clauses:** `AutoIncrement` on an integer column, `ColumnCollate(col, name)` (the default `utf8mb4_0900_ai_ci` is case-insensitive, so a UNIQUE on it refuses "Ada" beside "ada"), `ColumnComment`, `GeneratedVirtual` and `GeneratedStored`. Each changes the column's description: `AutoIncrement` is `schema.IdentityByDefault`, the identity kind that takes an explicit value; `ColumnCollate` sets `Collation`, `ColumnComment` sets `Comment`, and the generated columns set `Generated` with the expression as `Build` writes it, described nullable since no `NOT NULL` is written on one. `TableComment` sets the table's `Comment`, `Check` adds a `schema.Check` (whether it is `NotEnforced` is not described), and a `TableFulltext` or `TableSpatial` key is named in `EngineIndexes`. `ColumnInvisible`, `ColumnVisible`, the storage and charset options, `RawTableOption` and partitioning describe nothing; see [Describing a table](../ddl/README.md#describing-a-table). The two comments are written inline, so a `mysql.AddColumn` carries the column's too, and `contrib/migrate` creates them with the table or the column; it does not change one yet, since a column's comment changes only by `MODIFY COLUMN`, which restates the whole column (see [A table's comments](../ddl/README.md#a-tables-comments)).
 - **Checks:** `ddl.Check` and `ddl.OneOf` in `CREATE TABLE`, and `mysql.Check`, a `CheckClause`, for `ALTER TABLE ... ADD`; MySQL enforces them since 8.0.16.
@@ -550,6 +550,7 @@ Generated from the source by `task docs:reference`. Every exported name in `mysq
 | `mysql.KeyClause` | a key in CREATE TABLE: PRIMARY KEY, UNIQUE, INDEX or FULLTEXT |
 | `mysql.PrimaryKey` | PrimaryKey makes the table's primary key |
 | `mysql.Unique` | Unique makes a named unique key |
+| `mysql.UnnamedUnique` | UnnamedUnique makes a unique key with no name, which MySQL names itself: after its first column, and when that name is taken on the table, the first column with _2, _3 and so on (measured on 8.4) |
 | `mysql.TableIndex` | TableIndex makes a named plain index inside CREATE TABLE, which MySQL allows and the other engines do not; CreateIndex is the statement form |
 | `mysql.TableFulltext` | TableFulltext makes a named FULLTEXT index inside CREATE TABLE, which Match needs over exactly these columns |
 | `mysql.RefAction` | what a foreign key does when the referenced row goes |
@@ -610,6 +611,6 @@ Generated from the source by `task docs:reference`. Every exported name in `mysq
 | `mysql.UpdateLimit` | UpdateLimit caps an UPDATE at n rows, in the order given, which is how a large backfill is done in batches without a key range |
 | `mysql.DeleteLimit` | DeleteLimit caps a DELETE at n rows, in the order given: the batched purge of an old-rows table |
 
-331 exported names.
+332 exported names.
 
 <!-- END GENERATED REFERENCE -->
