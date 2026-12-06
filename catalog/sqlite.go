@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/ubgo/sqlb/schema"
 )
@@ -49,6 +50,9 @@ const (
 	// which is the only place SQLite keeps its predicate.
 	sqliteIndexSQLQuery   = `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`
 	sqliteForeignKeyQuery = `SELECT id, "table", "from", "to", on_delete, on_update FROM pragma_foreign_key_list(?) ORDER BY id, seq`
+	// sqliteTableSQLQuery reads a table's CREATE TABLE as written, the only
+	// place SQLite keeps its CHECK constraints.
+	sqliteTableSQLQuery = `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`
 )
 
 // readSQLite is Read on SQLite: each named table in main, one at a time.
@@ -150,7 +154,135 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 	if err := readSQLiteIndexes(ctx, q, t); err != nil {
 		return err
 	}
+	if err := readSQLiteChecks(ctx, q, t); err != nil {
+		return err
+	}
 	return readSQLiteForeignKeys(ctx, q, t)
+}
+
+// readSQLiteChecks reads the table's CHECK constraints from its CREATE TABLE
+// text, the one place SQLite keeps them.
+func readSQLiteChecks(ctx context.Context, q Querier, t *Table) error {
+	var create sql.NullString
+	if err := queryOne(ctx, q, sqliteTableSQLQuery, []any{t.Name}, &create); err != nil {
+		return err
+	}
+	t.Checks = sqliteChecks(create.String)
+	return nil
+}
+
+// sqliteChecks is every CHECK constraint of a CREATE TABLE as SQLite stores
+// its text, table constraints and column constraints alike, in the order
+// written: the name a CONSTRAINT before it gives, unquoted, or empty for an
+// unnamed one, and the predicate between its parentheses, exactly as written,
+// which for a table sqlb created is the text Describe gives. Only the
+// statement's own element list is read, so a quoted name or a string holding
+// the word CHECK, or a parenthesis inside a default or a predicate, is never
+// taken for one.
+func sqliteChecks(create string) []schema.Check {
+	open := -1
+	for i := 0; i < len(create) && open < 0; i++ {
+		switch create[i] {
+		case '\'', '"', '`':
+			i = closingQuote(create, i)
+		case '[':
+			if j := strings.IndexByte(create[i:], ']'); j >= 0 {
+				i += j
+			}
+		case '(':
+			open = i
+		}
+	}
+	if open < 0 {
+		return nil
+	}
+	end := closingParen(create, open)
+	if end < 0 {
+		return nil
+	}
+	toks := sqliteTokens(create[open+1 : end])
+	var out []schema.Check
+	for i, tk := range toks {
+		if !strings.EqualFold(tk, "CHECK") || i+1 >= len(toks) || !strings.HasPrefix(toks[i+1], "(") {
+			continue
+		}
+		name := ""
+		if i >= 2 && strings.EqualFold(toks[i-2], "CONSTRAINT") {
+			name = sqliteUnquote(toks[i-1])
+		}
+		p := toks[i+1]
+		out = append(out, schema.Check{Name: name, Expr: strings.TrimSpace(p[1 : len(p)-1])})
+	}
+	return out
+}
+
+// sqliteTokens splits the text between a CREATE TABLE's parentheses into the
+// tokens CHECK is found among: a word, a quoted name or string, a
+// parenthesised group with everything inside it, or one other character,
+// spaces and comments dropped.
+func sqliteTokens(s string) []string {
+	var out []string
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+		case c == '-' && i+1 < len(s) && s[i+1] == '-':
+			if j := strings.IndexByte(s[i:], '\n'); j >= 0 {
+				i += j
+			} else {
+				i = len(s)
+			}
+		case c == '/' && i+1 < len(s) && s[i+1] == '*':
+			if j := strings.Index(s[i+2:], "*/"); j >= 0 {
+				i += j + 3
+			} else {
+				i = len(s)
+			}
+		case c == '\'' || c == '"' || c == '`':
+			j := closingQuote(s, i)
+			out = append(out, s[i:j+1])
+			i = j
+		case c == '[':
+			j := strings.IndexByte(s[i:], ']')
+			if j < 0 {
+				j = len(s) - 1 - i
+			}
+			out = append(out, s[i:i+j+1])
+			i += j
+		case c == '(':
+			j := closingParen(s, i)
+			if j < 0 {
+				j = len(s) - 1
+			}
+			out = append(out, s[i:j+1])
+			i = j
+		case c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9':
+			j := i
+			for j < len(s) && (s[j] == '_' || s[j] >= 'a' && s[j] <= 'z' || s[j] >= 'A' && s[j] <= 'Z' || s[j] >= '0' && s[j] <= '9') {
+				j++
+			}
+			out = append(out, s[i:j])
+			i = j - 1
+		default:
+			out = append(out, s[i:i+1])
+		}
+	}
+	return out
+}
+
+// sqliteUnquote is a name as SQLite reads it: the text inside its quotes,
+// with a doubled quote read as one, or the bare word.
+func sqliteUnquote(tok string) string {
+	if len(tok) < 2 {
+		return tok
+	}
+	switch q := tok[0]; q {
+	case '"', '`', '\'':
+		return strings.ReplaceAll(tok[1:len(tok)-1], string(q)+string(q), string(q))
+	case '[':
+		return tok[1 : len(tok)-1]
+	}
+	return tok
 }
 
 func readSQLiteIndexes(ctx context.Context, q Querier, t *Table) error {

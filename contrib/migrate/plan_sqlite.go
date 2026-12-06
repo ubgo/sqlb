@@ -1,15 +1,283 @@
 package migrate
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
 	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
+// SQLite's ALTER TABLE adds a column (within limits), renames a table or a
+// column, and drops a column no key, index or check uses. Every other change
+// to a table is the rebuild SQLite's documentation gives (spec 7.5), which
+// sqlite.Rebuild writes: the declared table is created under a temporary
+// name, the rows are copied, the old table is dropped and the new one renamed
+// into its place, then the indexes the declaration carries are built. A
+// rebuild makes the table exactly what its CREATE TABLE declares, so one
+// rebuild brings every difference of the table at once, and the planner
+// makes at most one per table and plan: every difference that needs it, a
+// default, a nullability, a type, a foreign key, a check, a check renamed, a
+// column SQLite's ADD COLUMN cannot add, is folded into it, and so is every
+// other change the table would have had in the plan, an index added or
+// replaced, a column added, which the rebuild makes too. Its kind is the
+// first difference's, its detail lists every one, its checks are every
+// difference's data check, and it runs after the owner's other changes when
+// it adds a foreign key or a check, as a Postgres constraint change does.
+//
+// A rebuild drops what the declaration does not hold, so it is refused when
+// the table has a column, a check, a foreign key or a UNIQUE constraint no
+// definition declares, naming it: declare it, or drop it first. Indexes no
+// definition declares, and every view and trigger, are kept by the runner,
+// which saves their text from sqlite_master, drops the views and triggers
+// before the rebuild (a view naming the table makes the final RENAME fail,
+// measured on SQLite 3.50.3) and creates every one of them again after it
+// (runner_sqlite.go).
+
+// sqliteRebuildSuffix ends the temporary name a rebuild creates the declared
+// table under beside the old one.
+const sqliteRebuildSuffix = "_sqlb_new"
+
+// rebuildDifference is one difference of a SQLite table a rebuild makes.
+type rebuildDifference struct {
+	kind ChangeKind
+	// path is the object's path; what says what differs.
+	path, what string
+	// effect is what the difference does to a release that does not know
+	// it.
+	effect Effect
+	// check is the difference's data check, nil for none.
+	check func(context.Context, sqlb.DBTX) error
+}
+
+// rebuildSpec is what the runner needs to know of a rebuild beyond its
+// statements (runner_sqlite.go).
+type rebuildSpec struct {
+	// table is the rebuilt table's name.
+	table string
+	// declaredIndexes are the indexes the rebuild builds from the
+	// declaration; every other index of the table is saved and created
+	// again.
+	declaredIndexes []string
+	// loses are the columns the rebuild drops on purpose, a retired column
+	// under Config.AllowDrop; losing any other is a failure.
+	loses []string
+}
+
+// needRebuild records a difference of the table being compared that only a
+// rebuild makes on SQLite.
+func (p *planner) needRebuild(k ChangeKind, path, what string, effect Effect, check func(context.Context, sqlb.DBTX) error) {
+	p.rebuild = append(p.rebuild, rebuildDifference{kind: k, path: path, what: what, effect: effect, check: check})
+}
+
+// planSQLiteRebuild ends the comparison of an existing SQLite table: when a
+// difference needs a rebuild, the changes planned for the table since
+// changesAt and constraintsAt are folded into one rebuild change with it, as
+// the top of this file says; with none, the plain changes stay as planned.
+func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, constraintsAt int) {
+	diffs := p.rebuild
+	p.rebuild = nil
+	if len(diffs) == 0 {
+		return
+	}
+	for _, c := range slices.Concat(p.changes[changesAt:], p.constraintChanges[constraintsAt:]) {
+		diffs = append(diffs, rebuildDifference{kind: c.changeKind, path: c.path, what: c.detail, effect: c.effect, check: c.check})
+	}
+	p.changes, p.constraintChanges = p.changes[:changesAt], p.constraintChanges[:constraintsAt]
+	tp := tablePath(t.desc)
+	ct, ok := t.def.(*ddl.CreateTableReady[sqliteddl.Dialect])
+	if !ok {
+		p.refuse(tp, fmt.Sprintf("%s: the table can be created but not altered: SQLite changes it by rebuilding it from its declaration, which needs sqlite.CreateTable's builder, and this table is a %T", rebuildWhat(diffs), t.def), nil)
+		return
+	}
+	if lost := p.rebuildLoses(t, lt); len(lost) > 0 {
+		p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt from its declaration, which would drop what no definition declares: %s; declare it, or drop it first", rebuildWhat(diffs), strings.Join(lost, ", ")), nil)
+		return
+	}
+	script, err := sqliteRebuildScript(ct, t.desc, lt)
+	if err != nil {
+		p.refuse(tp, fmt.Sprintf("%s: the rebuild does not build: %v", rebuildWhat(diffs), err), nil)
+		return
+	}
+	p.addRebuild(t, ct, diffs, script, nil)
+}
+
+// addRebuild appends the rebuild change of t making diffs, with script its
+// statements and loses the columns it drops on purpose: one difference names
+// its own object, several the table.
+func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Dialect], diffs []rebuildDifference, script ddl.Script, loses []string) {
+	path := tablePath(t.desc)
+	if len(diffs) == 1 {
+		path = diffs[0].path
+	}
+	ch := change{
+		owner: p.o.c.Owner, kind: RowChange, changeKind: diffs[0].kind, path: path, table: ct.Table().Qualified(p.cfg.Dialect),
+		effect: EffectAdditive, generation: int64(p.o.c.Generation), script: script, rewrites: true,
+		detail:  "rebuilds the table from its declaration: " + rebuildWhat(diffs),
+		rebuild: &rebuildSpec{table: ct.Table().Name, loses: loses},
+	}
+	for _, ix := range ct.CarriedIndexes() {
+		ch.rebuild.declaredIndexes = append(ch.rebuild.declaredIndexes, ix.IndexName())
+	}
+	var checks []func(context.Context, sqlb.DBTX) error
+	constraint := false
+	for _, d := range diffs {
+		if d.effect == EffectBreaking {
+			ch.effect = EffectBreaking
+		}
+		if d.check != nil {
+			checks = append(checks, d.check)
+		}
+		switch d.kind {
+		case ChangeAddForeignKey, ChangeAddCheck, ChangeReplaceCheck:
+			constraint = true
+		}
+	}
+	if len(checks) > 0 {
+		ch.check = func(ctx context.Context, q sqlb.DBTX) error {
+			for _, c := range checks {
+				if err := c(ctx, q); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	if constraint {
+		p.constraintChanges = append(p.constraintChanges, ch)
+		return
+	}
+	p.changes = append(p.changes, ch)
+}
+
+// rebuildWhat is the differences a rebuild makes, for its detail and a
+// refusal: each kind with its object's path and what differs.
+func rebuildWhat(diffs []rebuildDifference) string {
+	parts := make([]string, len(diffs))
+	for i, d := range diffs {
+		parts[i] = fmt.Sprintf("%s %s (%s)", d.kind, d.path, d.what)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// rebuildLoses is what a rebuild of t from its declaration would drop from
+// the live table lt that no definition declares, for a message, sorted (a
+// check a rename hint gives the declared one's old name is renamed, not
+// lost).
+func (p *planner) rebuildLoses(t ownedTable, lt catalog.Table) []string {
+	renamed := map[string]bool{}
+	for _, c := range t.desc.Checks {
+		for _, old := range p.h.renamedFrom[tablePath(t.desc)+" check "+quote(c.Name)] {
+			renamed[old] = true
+		}
+	}
+	var out []string
+	for _, l := range undeclaredInRebuild(t.desc, lt, p.live.DefaultSchema) {
+		if !(l.kind == lostCheck && renamed[l.name]) {
+			out = append(out, l.text)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// lostKind is what kind of object a rebuild would lose.
+type lostKind uint8
+
+const (
+	lostColumn lostKind = iota + 1
+	lostCheck
+	lostForeignKey
+	lostUnique
+)
+
+// lostObject is one object of a live table its declaration lacks, which a
+// rebuild from the declaration drops: its kind, its name where the
+// catalogue has one, and how a message names it.
+type lostObject struct {
+	kind       lostKind
+	name, text string
+	// columns are the columns a foreign key or UNIQUE constraint is on.
+	columns []string
+}
+
+// uses reports whether the lost object is on the column named column, or,
+// for a check, whether its text names it.
+func (l lostObject) uses(column, expr string) bool {
+	return slices.Contains(l.columns, column) || l.kind == lostCheck && strings.Contains(expr, column)
+}
+
+// undeclaredInRebuild is every column, check, foreign key and UNIQUE
+// constraint of the live table lt that the declaration desc does not hold,
+// in the catalogue's order: what rebuilding lt into desc would drop.
+func undeclaredInRebuild(desc schema.Table, lt catalog.Table, defaultSchema string) []lostObject {
+	var out []lostObject
+	for _, c := range lt.Columns {
+		if !slices.ContainsFunc(desc.Columns, func(d schema.Column) bool { return d.Name == c.Name }) {
+			out = append(out, lostObject{kind: lostColumn, name: c.Name, text: "column " + quote(c.Name)})
+		}
+	}
+	for _, c := range lt.Checks {
+		switch {
+		case c.Name == "":
+			out = append(out, lostObject{kind: lostCheck, text: "an unnamed check (" + c.Expr + ")"})
+		case !slices.ContainsFunc(desc.Checks, func(d schema.Check) bool { return d.Name == c.Name }):
+			out = append(out, lostObject{kind: lostCheck, name: c.Name, text: "check " + quote(c.Name)})
+		}
+	}
+	for _, g := range lt.ForeignKeys {
+		if !slices.ContainsFunc(desc.ForeignKeys, func(fk schema.ForeignKey) bool {
+			return slices.Equal(fk.Columns, g.Columns) && catalog.SameReference(fk.RefTable, g.RefTable, defaultSchema)
+		}) {
+			out = append(out, lostObject{kind: lostForeignKey, text: fmt.Sprintf("a foreign key %s to %s", cols(g.Columns), g.RefTable), columns: g.Columns})
+		}
+	}
+	for _, li := range lt.Indexes {
+		if isSQLiteAutoIndex(li.Name) && !slices.ContainsFunc(desc.Indexes, func(ix schema.Index) bool {
+			return ix.Unique && slices.Equal(ix.Columns, li.Columns)
+		}) {
+			out = append(out, lostObject{kind: lostUnique, text: "a UNIQUE constraint on " + cols(li.Columns), columns: li.Columns})
+		}
+	}
+	return out
+}
+
+// sqliteRebuildScript is the rebuild of the live table lt into its
+// declaration ct, whose description is desc: every declared column the live
+// table has is copied by name, the declared type's affinity converting the
+// value as SQLite stores it; a column the table lacks takes its default, and
+// a generated column is computed.
+func sqliteRebuildScript(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, lt catalog.Table) (ddl.Script, error) {
+	table := ct.Table()
+	live := map[string]bool{}
+	for _, c := range lt.Columns {
+		live[c.Name] = true
+	}
+	var copies []sqliteddl.CopyPair
+	for _, c := range desc.Columns {
+		if c.Generated.Expr != "" || !live[c.Name] {
+			continue
+		}
+		col := sqlb.Col[any](table, c.Name)
+		copies = append(copies, sqliteddl.CopyAs(col, col))
+	}
+	if len(copies) == 0 {
+		return nil, errors.New("migrate: no declared column is in the live table, so there is nothing to copy")
+	}
+	tmp := sqlb.Table{Schema: table.Schema, Name: table.Name + sqliteRebuildSuffix}
+	return sqliteddl.Rebuild(table).IntoDeclared(ct, tmp).Copy(copies[0], copies[1:]...).Build()
+}
+
 // addSQLiteColumn is the SQLite columnAdder: ALTER TABLE ... ADD COLUMN
 // through sqlite.AddColumn, under SQLite's limits on it, which sqlite and ddl
-// refuse at Build.
+// refuse at Build; a column past them is added by a rebuild.
 func addSQLiteColumn(def Table, c schema.Column, d render.Dialect) (ddl.Script, string, error) {
 	ct, ok := def.(*ddl.CreateTableReady[sqliteddl.Dialect])
 	if !ok {
@@ -21,4 +289,251 @@ func addSQLiteColumn(def Table, c schema.Column, d render.Dialect) (ddl.Script, 
 	}
 	script, err := sqliteddl.AlterTable(ct.Table()).Clause(sqliteddl.AddColumn(spec, with...)).Build()
 	return script, ct.Table().Qualified(d), err
+}
+
+// planSQLiteIndex plans an index change on SQLite, where every statement
+// runs in the change's one transaction: an index the CREATE TABLE carries is
+// built by its own CREATE INDEX, and replaced by DROP INDEX and that build,
+// so no temporary name is needed; a UNIQUE constraint is part of the table's
+// definition, so adding or changing one is a difference for the rebuild. A
+// unique index's rows are checked for duplicates first.
+func (p *planner) planSQLiteIndex(c indexChange) {
+	ct, ok := c.t.def.(*ddl.CreateTableReady[sqliteddl.Dialect])
+	if !ok {
+		p.refuse(c.path, fmt.Sprintf("%s (%s): the table can be created but not altered: changing an index needs the engine's own CREATE TABLE builder (%s), which carries the index's statement, and this table is a %T", c.kind, c.why, builderName(p.engine), c.t.def), nil)
+		return
+	}
+	table := ct.Table().Qualified(p.cfg.Dialect)
+	effect, detail := EffectAdditive, indexDetail(c, false)
+	var check func(context.Context, sqlb.DBTX) error
+	if c.desc != nil && c.desc.Unique {
+		// A unique index refuses the writes of a release that does not
+		// know it, so it is breaking (Effect's own definition).
+		effect, check = EffectBreaking, duplicatesCheck(p.cfg.Dialect, table, *c.desc)
+	}
+	var carried ddl.CarriedIndex[sqliteddl.Dialect]
+	for _, ix := range ct.CarriedIndexes() {
+		if ix != nil && ix.IndexName() == c.name {
+			carried = ix
+		}
+	}
+	if carried == nil {
+		p.needRebuild(c.kind, c.path, c.why, effect, check)
+		return
+	}
+	script, err := carried.BuildIndex(false)
+	if err == nil && c.kind == ChangeReplaceIndex {
+		var drop ddl.Script
+		drop, err = sqliteddl.DropIndex(sqliteddl.Index{Schema: ct.Table().Schema, Name: c.name}).Build()
+		script = append(drop, script...)
+	}
+	if err != nil {
+		p.refuse(c.path, fmt.Sprintf("%s (%s): the index does not build: %v", c.kind, c.why, err), nil)
+		return
+	}
+	p.changes = append(p.changes, change{
+		owner: p.o.c.Owner, kind: RowChange, changeKind: c.kind, path: c.path, table: table,
+		effect: effect, generation: int64(p.o.c.Generation), detail: detail, script: script, check: check,
+	})
+}
+
+// errNoCarriedIndex is a declared SQLite index its CREATE TABLE does not
+// carry, a UNIQUE constraint's: SQLite names that index itself, so it has no
+// name to rename.
+var errNoCarriedIndex = errors.New("migrate: the CREATE TABLE carries no CREATE INDEX of this name; SQLite names a UNIQUE constraint's index itself, so it is not renamed")
+
+// renameSQLiteIndex renames the index from to the declared index named to on
+// SQLite, which has no ALTER INDEX: DROP INDEX of the old name and the
+// declared CREATE INDEX, in the change's one transaction, so the table is
+// never without it once the change commits.
+func renameSQLiteIndex(def Table, from, to string) (ddl.Script, error) {
+	ct, ok := def.(*ddl.CreateTableReady[sqliteddl.Dialect])
+	if !ok {
+		return nil, errNotAlterable
+	}
+	for _, ix := range ct.CarriedIndexes() {
+		if ix == nil || ix.IndexName() != to {
+			continue
+		}
+		drop, err := sqliteddl.DropIndex(sqliteddl.Index{Schema: ct.Table().Schema, Name: from}).Build()
+		if err != nil {
+			return nil, err
+		}
+		build, err := ix.BuildIndex(false)
+		return append(drop, build...), err
+	}
+	return nil, errNoCarriedIndex
+}
+
+// sqliteChange is the change that drops the target from lt on SQLite. A
+// table, an index, and a column nothing else of the table uses are dropped
+// by their own statements, each checked after it ran: every view must still
+// prepare, since SQLite drops a table a view names, or a column one uses,
+// and leaves the view broken; and a table is not dropped while another
+// table's foreign key references it, which SQLite would answer by deleting
+// its rows or cascading into the other table's. A column a key, an index,
+// a foreign key or a check uses, which SQLite's DROP COLUMN refuses, and a
+// retired check, which only a CREATE TABLE holds, are dropped by rebuilding
+// the table from its declaration, with the keys, foreign keys and checks on
+// the retired column; it is refused when the owner does not declare the
+// table with sqlite.CreateTable or the rebuild would drop anything else the
+// declaration lacks.
+func (t dropTarget) sqliteChange(d render.Dialect, lt catalog.Table) (change, error) {
+	c := change{
+		owner: t.owner, kind: RowChange, changeKind: t.kind, path: t.path, table: t.table.Qualified(d),
+		effect: EffectBreaking, generation: t.generation, detail: t.kind.String() + ", retired",
+	}
+	var err error
+	switch {
+	case t.kind == ChangeDropTable:
+		c.script, err = sqliteddl.DropTable(t.table).Build()
+		c.check = notReferenced(t.table.Name)
+		c.step = viewsPrepare
+	case t.kind == ChangeDropIndex:
+		c.script, err = sqliteddl.DropIndex(sqliteddl.Index{Schema: t.table.Schema, Name: t.name}).Build()
+	case t.kind == ChangeDropColumn && !columnInUse(lt, t.name):
+		c.script, err = sqliteddl.AlterTable(t.table).Action(ddl.DropColumn(sqlb.Col[any](t.table, t.name))).Build()
+		c.step = viewsPrepare
+	default:
+		return t.sqliteRebuild(d, lt, c)
+	}
+	return c, err
+}
+
+// sqliteRebuild is a drop made by rebuilding the target's table from its
+// declaration, c being the change so far.
+func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) (change, error) {
+	ct, ok := t.on.def.(*ddl.CreateTableReady[sqliteddl.Dialect])
+	if !ok {
+		return change{}, fmt.Errorf("SQLite drops it only by rebuilding the table from its declaration, which needs the owner's sqlite.CreateTable builder of %s", t.table.Name)
+	}
+	checkText := map[string]string{}
+	for _, c := range lt.Checks {
+		checkText[c.Name] = c.Expr
+	}
+	var lost []string
+	for _, l := range undeclaredInRebuild(t.on.desc, lt, sqliteMainSchema) {
+		switch {
+		case t.kind == ChangeDropColumn && l.kind == lostColumn && l.name == t.name:
+		case t.kind == ChangeDropColumn && l.kind != lostColumn && l.uses(t.name, checkText[l.name]):
+			// A key, foreign key or check on the retired column goes with
+			// it, as SQLite's own DROP COLUMN would have it go.
+		case t.kind == ChangeDropConstraint && l.kind == lostCheck && l.name == t.name:
+		default:
+			lost = append(lost, l.text)
+		}
+	}
+	if len(lost) > 0 {
+		slices.Sort(lost)
+		return change{}, fmt.Errorf("SQLite drops it only by rebuilding the table from its declaration, which would also drop what no definition declares: %s", strings.Join(lost, ", "))
+	}
+	script, err := sqliteRebuildScript(ct, t.on.desc, lt)
+	if err != nil {
+		return change{}, err
+	}
+	c.script, c.rewrites = script, true
+	c.detail += ", by rebuilding the table from its declaration"
+	c.rebuild = &rebuildSpec{table: ct.Table().Name}
+	if t.kind == ChangeDropColumn {
+		c.rebuild.loses = []string{t.name}
+	}
+	for _, ix := range ct.CarriedIndexes() {
+		c.rebuild.declaredIndexes = append(c.rebuild.declaredIndexes, ix.IndexName())
+	}
+	return c, nil
+}
+
+// sqliteMainSchema is the schema SQLite's own database file is read under.
+const sqliteMainSchema = "main"
+
+// columnInUse reports whether a key, an index, a foreign key or a check of
+// lt uses the column named name, which SQLite's DROP COLUMN refuses. A check
+// is judged by whether its text names the column, quoted or bare, which may
+// find a use that is not one and send the drop through a rebuild, never the
+// other way.
+func columnInUse(lt catalog.Table, name string) bool {
+	if slices.Contains(lt.PrimaryKey, name) {
+		return true
+	}
+	for _, ix := range lt.Indexes {
+		if slices.Contains(ix.Columns, name) || strings.Contains(ix.Where, name) {
+			return true
+		}
+	}
+	if len(lt.EngineIndexes) > 0 {
+		return true
+	}
+	for _, fk := range lt.ForeignKeys {
+		if slices.Contains(fk.Columns, name) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(lt.Checks, func(c schema.Check) bool { return strings.Contains(c.Expr, name) })
+}
+
+// ErrDropReferenced is a SQLite table drop refused because another table's
+// foreign key references the table: with enforcement on, SQLite would delete
+// the table's rows first and fail, or cascade into the other table's. The
+// error names the other table; retire it too, or drop its key first.
+var ErrDropReferenced = errors.New("migrate: another table's foreign key references a table being dropped")
+
+// notReferenced is the check of a SQLite table drop: ErrDropReferenced when
+// a foreign key of another table references table.
+func notReferenced(table string) func(context.Context, sqlb.DBTX) error {
+	const query = `SELECT m.name FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS f
+WHERE m.type = 'table' AND m.name <> ?1 AND f."table" = ?1 LIMIT 1`
+	return func(ctx context.Context, q sqlb.DBTX) error {
+		rows, err := q.QueryContext(ctx, query, table)
+		if err != nil {
+			return fmt.Errorf("checking what references %s: %w", table, err)
+		}
+		var other string
+		found := rows.Next()
+		if found {
+			err = rows.Scan(&other)
+		}
+		if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
+			return fmt.Errorf("checking what references %s: %w", table, err)
+		}
+		if found {
+			return fmt.Errorf("%w: %s references %s; retire %s too, or drop its foreign key first", ErrDropReferenced, other, table, other)
+		}
+		return nil
+	}
+}
+
+// ErrBrokenView is a SQLite drop after which a view no longer prepares,
+// because it names what was dropped: SQLite drops it and leaves the view
+// broken. The change is rolled back; the error names the view.
+var ErrBrokenView = errors.New("migrate: a drop would leave a view naming what it dropped")
+
+// viewsPrepare runs after a SQLite drop, in its transaction: every view of
+// the schema must still prepare, or the drop is ErrBrokenView.
+func viewsPrepare(ctx context.Context, q sqlb.DBTX) error {
+	rows, err := q.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name")
+	if err != nil {
+		return err
+	}
+	var views []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		views = append(views, v)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, v := range views {
+		r, err := q.QueryContext(ctx, "SELECT * FROM "+quoteSQLite(v)+" LIMIT 0")
+		if err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrBrokenView, v, err)
+		}
+		if err := r.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
 }

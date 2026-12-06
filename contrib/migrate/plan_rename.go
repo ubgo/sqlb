@@ -11,9 +11,11 @@ import (
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/mysql"
 	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
+	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
 // A rename is never guessed. Without a hint, a column the database has and
@@ -116,6 +118,12 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 		}
 		liveKey := lt.PrimaryKeyName
 		p.renameChange(ChangeRenameTable, tp, old, from, detail, func() (ddl.Script, error) {
+			switch p.engine {
+			case render.DialectSQLite:
+				return sqliteddl.AlterTable(old).Clause(sqliteddl.RenameTo(tr)).Build()
+			case render.DialectMySQL:
+				return mysql.RenameTable(old, tr).Build()
+			}
 			s, err := pg.AlterTable(old).Clause(pg.RenameTo(tr)).Build()
 			if err != nil || !withKey {
 				return s, err
@@ -135,7 +143,14 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 			return slices.ContainsFunc(lt.Columns, func(lc catalog.Column) bool { return lc.Name == n })
 		}); ok {
 			p.renameChange(ChangeRenameColumn, cp, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
-				return pg.AlterTable(tr).Action(ddl.RenameColumn(sqlb.Col[any](tr, from), sqlb.Col[any](tr, c))).Build()
+				rename := ddl.RenameColumn(sqlb.Col[any](tr, from), sqlb.Col[any](tr, c))
+				switch p.engine {
+				case render.DialectSQLite:
+					return sqliteddl.AlterTable(tr).Action(rename).Build()
+				case render.DialectMySQL:
+					return mysql.AlterTable(tr).Action(rename).Build()
+				}
+				return pg.AlterTable(tr).Action(rename).Build()
 			})
 			renameColumnIn(&lt, from, c)
 		}
@@ -152,6 +167,12 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 			ip := tp + " " + kind.word + " " + quote(ix)
 			if from, ok := p.oldName(ip, "index", ix, hasIndex); ok {
 				p.renameChange(ChangeRenameIndex, ip, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
+					switch p.engine {
+					case render.DialectSQLite:
+						return renameSQLiteIndex(t.def, from, ix)
+					case render.DialectMySQL:
+						return renameMySQLIndex(tr, from, ix)
+					}
 					return pg.RenameIndex(pg.Index{Schema: t.desc.Schema, Name: from}, pg.Index{Name: ix}).Build()
 				})
 				renameIndexIn(&lt, from, ix)
@@ -164,7 +185,11 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 	}
 	for _, c := range p.constraintPaths(t) {
 		if from, ok := p.oldName(c.path, "constraint", c.name, hasConstraint); ok {
+			renaming := lt
 			p.renameChange(ChangeRenameConstraint, c.path, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
+				if p.engine == render.DialectMySQL {
+					return renameMySQLConstraint(t.def, renaming, from, c.name)
+				}
 				return pg.AlterTable(tr).Clause(pg.RenameConstraint(pg.TableConstraint{Table: tr, Name: from}, pg.TableConstraint{Table: tr, Name: c.name})).Build()
 			})
 			renameConstraintIn(&lt, from, c.name)
@@ -177,15 +202,18 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 type namedPath struct{ name, path string }
 
 // constraintPaths is the declared foreign keys and checks of t whose names
-// the engine's catalogue reads, sorted by path: SQLite reports no constraint
-// names, and a catalogue that reads no checks no check names.
+// the engine's catalogue reads, sorted by path: a catalogue that reads no
+// checks reads no check names. SQLite reports no foreign-key names, and
+// renames a check only by rebuilding the table, which the diff plans
+// (compareChecks), so it has none here.
 func (p *planner) constraintPaths(t ownedTable) []namedPath {
 	tp := tablePath(t.desc)
 	var out []namedPath
-	if p.engine != render.DialectSQLite {
-		for _, fk := range t.desc.ForeignKeys {
-			out = append(out, namedPath{fk.Name, tp + " foreign_key " + quote(fk.Name)})
-		}
+	if p.engine == render.DialectSQLite {
+		return nil
+	}
+	for _, fk := range t.desc.ForeignKeys {
+		out = append(out, namedPath{fk.Name, tp + " foreign_key " + quote(fk.Name)})
 	}
 	if p.reads.checks {
 		for _, c := range t.desc.Checks {

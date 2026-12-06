@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -28,7 +29,10 @@ type engineQueries struct {
 	columns        string
 	columnsFilter  [2]string
 	quotedDefaults bool // MySQL reports a literal default unquoted
-	objects        func(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error
+	// unmodelled is MySQL's: the columns query's extra holds attributes no
+	// schema.Column field holds, which mysqlUnmodelled keeps.
+	unmodelled bool
+	objects    func(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error
 }
 
 // The Postgres queries. Each reads only user schemas: the system schemas,
@@ -101,7 +105,9 @@ const postgresSerial = `SELECT true AS serial FROM pg_depend own
 // query states identity and generated in Postgres's letters, from extra, so
 // one scan reads both engines: 'd' for auto_increment, which takes an
 // explicit value as a BY DEFAULT identity does, and 's' or 'v' for a STORED
-// or VIRTUAL GENERATED column. MySQL's collations have no schema. table_rows
+// or VIRTUAL GENERATED column. extra also carries a spatial column's SRID,
+// which mysqlUnmodelled keeps with whatever else it says that no
+// schema.Column field holds. MySQL's collations have no schema. table_rows
 // is NULL for a view, which has no estimate.
 var mysqlQueries = engineQueries{
 	defaultSchema: `SELECT DATABASE()`,
@@ -109,7 +115,8 @@ var mysqlQueries = engineQueries{
 		FROM information_schema.columns
 		WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
 		ORDER BY 1, 2`,
-	columns: `SELECT c.table_schema, c.table_name, c.column_name, lower(c.data_type), c.is_nullable = 'YES', c.column_default, c.extra, lower(c.column_type),
+	columns: `SELECT c.table_schema, c.table_name, c.column_name, lower(c.data_type), c.is_nullable = 'YES', c.column_default,
+			CONCAT(c.extra, CASE WHEN c.srs_id IS NULL THEN '' ELSE CONCAT(' SRID ', c.srs_id) END), lower(c.column_type),
 			c.column_comment,
 			CASE WHEN LOCATE('auto_increment', c.extra) > 0 THEN 'd' ELSE '' END,
 			CASE WHEN LOCATE('STORED GENERATED', c.extra) > 0 THEN 's' WHEN LOCATE('VIRTUAL GENERATED', c.extra) > 0 THEN 'v' ELSE '' END,
@@ -122,6 +129,7 @@ var mysqlQueries = engineQueries{
 		ORDER BY c.table_schema, c.table_name, c.ordinal_position`,
 	columnsFilter:  [2]string{"c.table_schema", "c.table_name"},
 	quotedDefaults: true,
+	unmodelled:     true,
 	objects:        readMySQLObjects,
 }
 
@@ -224,6 +232,9 @@ func readColumns(ctx context.Context, q Querier, d render.Dialect, ts []target, 
 			return fmt.Errorf("%w: identity %q on %s.%s", ErrUnknownColumnKind, identity, table, name)
 		}
 		col.Identity = kind
+		if e.unmodelled {
+			col.Unmodelled = mysqlUnmodelled(extra)
+		}
 		switch generated {
 		case "":
 		case generatedStored, generatedVirtual:
@@ -559,14 +570,14 @@ const (
 	mysqlPrimaryIndex = "PRIMARY"
 )
 
-// readMySQLObjects reads the named tables' indexes, foreign keys and checks
-// into b.
+// readMySQLObjects reads the named tables' indexes, foreign keys, checks
+// and dependents into b.
 func readMySQLObjects(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error {
 	if err := readMySQLKeys(ctx, q, d, ts, b); err != nil {
 		return err
 	}
 	filter, args := pairsIn(d, [2]string{"tc.table_schema", "tc.table_name"}, ts)
-	return eachRow(ctx, q, fmt.Sprintf(mysqlCheckQuery, filter), args, func(rows *sql.Rows) error {
+	err := eachRow(ctx, q, fmt.Sprintf(mysqlCheckQuery, filter), args, func(rows *sql.Rows) error {
 		var sch, table, name, expr string
 		if err := rows.Scan(&sch, &table, &name, &expr); err != nil {
 			return err
@@ -575,6 +586,129 @@ func readMySQLObjects(ctx context.Context, q Querier, d render.Dialect, ts []tar
 		t.Checks = append(t.Checks, schema.Check{Name: name, Expr: expr})
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return readMySQLDependents(ctx, q, d, ts, b)
+}
+
+// The MySQL dependents queries. MySQL keeps no dependency catalogue like
+// pg_depend, so a named table's dependents are put together from what reads
+// them: the views over it from view_table_usage, which names the table and
+// never the columns a view uses, and the foreign keys referencing it, its own
+// included, from key_column_usage by the referenced table.
+const (
+	mysqlViewQuery = `SELECT table_schema, table_name, view_schema, view_name
+		FROM information_schema.view_table_usage
+		WHERE %s
+		ORDER BY view_schema, view_name`
+	mysqlReferencingQuery = `SELECT r.referenced_table_schema, r.referenced_table_name, r.referenced_column_name,
+			r.table_schema, r.table_name, r.constraint_name
+		FROM information_schema.key_column_usage r
+		WHERE r.referenced_table_name IS NOT NULL AND %s
+		ORDER BY r.table_schema, r.table_name, r.constraint_name, r.ordinal_position`
+)
+
+// readMySQLDependents fills the named tables' Dependents, which on Postgres
+// pg_depend lists and on MySQL are put together, read after the keys and
+// checks they are partly derived from:
+//
+//   - each view over the table, as a dependent of the table as a whole
+//     (Column empty), since MySQL does not say which columns it uses:
+//     dropping one it uses succeeds and leaves the view broken (measured on
+//     8.4);
+//   - each foreign key referencing a column of the table, from another table
+//     or its own;
+//   - each of the table's own indexes on a column, the primary key's under
+//     PRIMARY, and an expression index as a dependent of the table as a
+//     whole: MySQL drops a dropped column from an index on it without a
+//     word, narrowing (a, b) to (a) (measured);
+//   - each of the table's own foreign keys on a column;
+//   - each of its checks on every column the predicate names, found as MySQL
+//     prints every column of a check, between backticks: MySQL drops a check
+//     on a dropped column without a word too (measured).
+//
+// A generated column is not a dependent, as on Postgres: MySQL refuses to
+// drop a column one uses (3108), so nothing is lost silently.
+func readMySQLDependents(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error {
+	filter, args := pairsIn(d, [2]string{"table_schema", "table_name"}, ts)
+	err := eachRow(ctx, q, fmt.Sprintf(mysqlViewQuery, filter), args, func(rows *sql.Rows) error {
+		var sch, table, vsch, view string
+		if err := rows.Scan(&sch, &table, &vsch, &view); err != nil {
+			return err
+		}
+		t := b.table(sch, table)
+		t.Dependents = append(t.Dependents, Dependent{Kind: DependentView, Table: Key(vsch, view), Name: view})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	filter, args = pairsIn(d, [2]string{"r.referenced_table_schema", "r.referenced_table_name"}, ts)
+	err = eachRow(ctx, q, fmt.Sprintf(mysqlReferencingQuery, filter), args, func(rows *sql.Rows) error {
+		var sch, table, col, fsch, ftable, name string
+		if err := rows.Scan(&sch, &table, &col, &fsch, &ftable, &name); err != nil {
+			return err
+		}
+		t := b.table(sch, table)
+		t.Dependents = append(t.Dependents, Dependent{Column: col, Kind: DependentForeignKey, Table: Key(fsch, ftable), Name: name})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, t := range ts {
+		tbl, ok := b.tables[t]
+		if !ok {
+			continue
+		}
+		tbl.Dependents = append(tbl.Dependents, mysqlOwnDependents(tbl)...)
+		sortDependents(tbl)
+	}
+	return nil
+}
+
+// mysqlOwnDependents is what of a MySQL table's own, read already, uses one
+// of its columns: its indexes, the primary key's among them, its foreign keys
+// and its checks, as readMySQLDependents says.
+func mysqlOwnDependents(t *Table) []Dependent {
+	self := Key(t.Schema, t.Name)
+	var out []Dependent
+	on := func(kind DependentKind, name string, cols []string) {
+		for _, c := range cols {
+			out = append(out, Dependent{Column: c, Kind: kind, Table: self, Name: name})
+		}
+	}
+	on(DependentIndex, mysqlPrimaryIndex, t.PrimaryKey)
+	for _, ix := range t.Indexes {
+		on(DependentIndex, ix.Name, ix.Columns)
+	}
+	for _, ix := range t.EngineIndexes {
+		out = append(out, Dependent{Kind: DependentIndex, Table: self, Name: ix.Name})
+	}
+	for _, fk := range t.ForeignKeys {
+		on(DependentForeignKey, fk.Name, fk.Columns)
+	}
+	for _, c := range t.Checks {
+		for _, col := range t.Columns {
+			if strings.Contains(c.Expr, "`"+strings.ReplaceAll(col.Name, "`", "``")+"`") {
+				on(DependentCheck, c.Name, []string{col.Name})
+			}
+		}
+	}
+	return out
+}
+
+// sortDependents orders t's dependents as Dependent says, by column, the
+// table as a whole first, then by kind, table and name, without repeats: a
+// table's foreign key to itself is read both as its own and as referencing
+// it.
+func sortDependents(t *Table) {
+	slices.SortFunc(t.Dependents, func(a, b Dependent) int {
+		return cmp.Or(strings.Compare(a.Column, b.Column), strings.Compare(string(a.Kind), string(b.Kind)),
+			strings.Compare(a.Table, b.Table), strings.Compare(a.Name, b.Name))
+	})
+	t.Dependents = slices.Compact(t.Dependents)
 }
 
 func readMySQLKeys(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error {
@@ -663,6 +797,30 @@ func readMySQLKeys(ctx context.Context, q Querier, d render.Dialect, ts []target
 		t.ForeignKeys = append(t.ForeignKeys, f.key)
 	}
 	return nil
+}
+
+// mysqlModelledExtra is every word MySQL's EXTRA uses for an attribute a
+// schema.Column holds: AUTO_INCREMENT is Identity, DEFAULT_GENERATED marks an
+// expression Default, and STORED and VIRTUAL GENERATED are Generated.
+var mysqlModelledExtra = []string{"auto_increment", "default_generated", "stored generated", "virtual generated"}
+
+// mysqlUnmodelled is what MySQL's EXTRA, with the SRID the columns query
+// appends, says of a column beyond mysqlModelledExtra, as MySQL prints it:
+// "on update CURRENT_TIMESTAMP", "INVISIBLE", "SRID 4326". It keeps anything
+// it does not recognise rather than listing what it knows, so an attribute a
+// later server adds reads as unmodelled, never as nothing.
+func mysqlUnmodelled(extra string) string {
+	rest := extra
+	for _, w := range mysqlModelledExtra {
+		for {
+			i := strings.Index(strings.ToLower(rest), w)
+			if i < 0 {
+				break
+			}
+			rest = rest[:i] + rest[i+len(w):]
+		}
+	}
+	return strings.Join(strings.Fields(rest), " ")
 }
 
 // mysqlCatalogueDefault turns MySQL's COLUMN_DEFAULT and EXTRA into SQL text:

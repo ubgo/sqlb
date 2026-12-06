@@ -34,7 +34,9 @@ import (
 // Every difference is either a change, a refusal or a finding:
 //
 //   - A change is a kind the engine makes (changeEngines): creating a table
-//     and adding a column on every engine, and on Postgres adding,
+//     and adding a column on every engine, on SQLite every other kind but
+//     adding an index, most of them folded into one rebuild of the table
+//     (plan_sqlite.go), and on Postgres adding,
 //     rebuilding and replacing an index (plan_index.go), changing a type
 //     (plan_type.go), a default or a nullability (plan_default_null.go),
 //     setting a comment (plan_pg.go), and adding and validating a foreign
@@ -109,7 +111,7 @@ type engineReads struct {
 var catalogReads = map[string]engineReads{
 	render.DialectPostgres: {columnFacts: true, checks: true, comments: true},
 	render.DialectMySQL:    {columnFacts: true, checks: true, comments: true},
-	render.DialectSQLite:   {},
+	render.DialectSQLite:   {checks: true},
 }
 
 // planner holds one owner's diff as it is made.
@@ -127,6 +129,16 @@ type planner struct {
 	// after every other change of the owner (diff says why).
 	constraintChanges []change
 	findings          []Finding
+	// rebuild is every difference of the SQLite table being compared that
+	// only a rebuild makes (plan_sqlite.go).
+	rebuild []rebuildDifference
+	// tableBeingCompared is the declared table compareTable is comparing.
+	tableBeingCompared schema.Table
+	// modify is every difference of the MySQL column being compared that
+	// only MODIFY COLUMN makes, and defaultDiff its default's difference,
+	// both folded into the column's one change (plan_mysql.go).
+	modify      []columnDifference
+	defaultDiff *columnDifference
 }
 
 // diff plans one owner: o's tables against live, the catalogue's snapshot of
@@ -217,8 +229,7 @@ func (p *planner) retiredLeft(object string) {
 
 // notPlanned handles a difference of kind k the planner does not write as a
 // change: nothing when the engine has no such object, otherwise a refusal
-// naming the kind, wrapping ErrNotInPhase1 when the engine does not make it
-// in phase 1. A kind the engine runs never reaches it.
+// naming the kind as not built yet. A kind the engine runs never reaches it.
 func (p *planner) notPlanned(k ChangeKind, object, why string) {
 	if f, ok := notMade(k, p.engine, p.o.c.Owner, object, why); ok {
 		p.findings = append(p.findings, f)
@@ -233,8 +244,6 @@ func notMade(k ChangeKind, engine, owner, object, why string) (Finding, bool) {
 	switch changeEngines[k].on(engine) {
 	case supportSkipped, supportRuns:
 		return Finding{}, false
-	case supportNotInPhase1:
-		f.Message, f.Err = fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has", k, why, engine), ErrNotInPhase1
 	default:
 		f.Message = fmt.Sprintf("%s (%s) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has", k, why)
 	}
@@ -245,6 +254,11 @@ func notMade(k ChangeKind, engine, owner, object, why string) (Finding, bool) {
 // shape.
 func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 	tp := tablePath(t.desc)
+	p.tableBeingCompared = t.desc
+	if p.engine == render.DialectSQLite {
+		changesAt, constraintsAt := len(p.changes), len(p.constraintChanges)
+		defer p.planSQLiteRebuild(t, lt, changesAt, constraintsAt)
+	}
 	if !slices.Equal(t.desc.PrimaryKey, lt.PrimaryKey) {
 		p.refuse(tp, fmt.Sprintf("the primary key is %s in the database and %s declared; migrate never changes a primary key", cols(lt.PrimaryKey), cols(t.desc.PrimaryKey)), nil)
 	}
@@ -276,8 +290,15 @@ func (p *planner) compareComment(t schema.Table, column, path, declared, live st
 		return
 	}
 	what := fmt.Sprintf("comment: live %q, declared %q", live, declared)
-	if changeEngines[ChangeComment].on(p.engine) != supportRuns {
+	switch {
+	case changeEngines[ChangeComment].on(p.engine) != supportRuns:
 		p.notPlanned(ChangeComment, path, what)
+		return
+	case p.engine == render.DialectMySQL && column != "":
+		p.needModify(columnDifference{kind: ChangeComment, what: what, effect: EffectAdditive})
+		return
+	case p.engine == render.DialectMySQL:
+		p.mysqlTableComment(t, path, declared, what)
 		return
 	}
 	script, err := postgresComment(t, column, declared)
@@ -378,6 +399,9 @@ func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) str
 // column before: no engine changes one in place, and dropping and adding the
 // column is not a change a plan makes.
 func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
+	if p.engine == render.DialectMySQL {
+		defer p.planMySQLColumn(t, c, lc, cp)
+	}
 	switch catalog.CompareType(p.engine, c, lc) {
 	case catalog.TypeDiffers:
 		what := fmt.Sprintf("type: live %s, declared %s", liveType(lc), declaredType(p.engine, c))
@@ -391,7 +415,7 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 		// here. It is reported on every run, not only on adoption, so a
 		// later change of the spelling is never passed in silence.
 		if c.Raw != "" {
-			p.report(cp, fmt.Sprintf("its type is not compared (%s compares a raw type only as the catalogue prints it): live %s, declared %s; declare it as the database prints it to have it compared", p.engine, liveType(lc), c.Raw))
+			p.report(cp, fmt.Sprintf("its type is not compared (%s compares this raw type only as the catalogue prints it): live %s, declared %s; declare it as the database prints it to have it compared", p.engine, liveType(lc), c.Raw))
 		}
 	case catalog.TypeSame:
 	}
@@ -523,7 +547,7 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	// judged undeclared, only dropped by the index's own change.
 	leftover := func(name string) string {
 		tmp := temporaryIndexName(name)
-		if !exists(tmp) || p.engine != render.DialectPostgres {
+		if !exists(tmp) || p.engine == render.DialectSQLite {
 			return ""
 		}
 		matched[tmp] = true
@@ -831,6 +855,21 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 	}
 }
 
+// sqliteRenamedCheck is the old name a rename hint gives the declared check
+// at path, when the run is on SQLite and the live table has a check of that
+// name, and whether it does.
+func (p *planner) sqliteRenamedCheck(path string, live map[string]schema.Check) (string, bool) {
+	if p.engine != render.DialectSQLite {
+		return "", false
+	}
+	for _, old := range p.h.renamedFrom[path] {
+		if _, ok := live[old]; ok {
+			return old, true
+		}
+	}
+	return "", false
+}
+
 // foreignKeyDifference says how a declared foreign key differs from the live
 // one, and whether it does.
 func foreignKeyDifference(fk, g schema.ForeignKey, defaultSchema string) (string, bool) {
@@ -874,6 +913,15 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 		cp := tp + " check " + quote(c.Name)
 		lc, ok := liveByName[c.Name]
 		if !ok {
+			if old, renamed := p.sqliteRenamedCheck(cp, liveByName); renamed {
+				// SQLite renames a check only by rebuilding the table, so
+				// the rename is the rebuild's, not a change of the rename
+				// phase (plan_rename.go).
+				matched[old] = true
+				p.needRebuild(ChangeRenameConstraint, cp, fmt.Sprintf("from %q; breaking: a release from before it still uses %q", old, old), EffectBreaking,
+					violationsCheck(p.cfg.Dialect, tableRef(t).Qualified(p.cfg.Dialect), t.PrimaryKey, c))
+				continue
+			}
 			p.planConstraint(constraintChange{kind: ChangeAddCheck, t: ot, name: c.Name, path: cp, why: "the database does not have it", check: &c})
 			continue
 		}
@@ -888,8 +936,17 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 			p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp, why: what, check: &c})
 			continue
 		case catalog.PredicateNotCompared:
-			if !p.prev.declares(cp) {
+			switch recorded := p.prev.checkOf(cp); {
+			case !p.prev.declares(cp):
 				p.report(cp, fmt.Sprintf("adopted without comparing its predicate (%s): live %s, declared %s; check it by eye", why, lc.Expr, c.Expr))
+			case p.engine == render.DialectMySQL && recorded != "" && recorded != c.Expr:
+				// MySQL reprints a predicate (parentheses, backticks,
+				// character sets), so the text cannot judge it; a
+				// definition changed since the recorded state is the
+				// change, as for an expression default (decision A5).
+				p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp,
+					why: fmt.Sprintf("predicate: live %s, declared %s; the definition changed since the recorded state", lc.Expr, c.Expr), check: &c})
+				continue
 			}
 		case catalog.PredicateSame:
 		}

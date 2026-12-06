@@ -320,6 +320,19 @@ func Check(c TableConstraint, p sqlb.Predicate) CheckClause {
 	return CheckClause{con: c, c: ddl.Check(c, p)}
 }
 
+// CheckOf is a universal check, one ddl.Check or ddl.OneOf made, as a MySQL
+// constraint, so ALTER TABLE can add it (AddConstraint) to a table that
+// already exists: ADD CONSTRAINT is MySQL's and takes a MySQL constraint,
+// while a CREATE TABLE written for every engine declares its checks through
+// ddl, as pg's CheckOf says for Postgres. It writes exactly what c writes in
+// CREATE TABLE and is named as c was declared (ddl.ConstraintRef). A
+// constraint that failed when it was made fails Build with its own error, and
+// a nil one with ddl.ErrZeroValue.
+func CheckOf(c ddl.Constraint) CheckClause {
+	con, _ := ddl.ConstraintRef(c)
+	return CheckClause{con: con, c: c}
+}
+
 // ClauseTable is the constraint's declared table.
 func (c CheckClause) ClauseTable() sqlb.Table { return c.con.Table }
 
@@ -523,6 +536,36 @@ func (r colRef) Table() sqlb.Table { return r.c.ColumnTable() }
 func SetDefault[T any](col sqlb.Expr[T], v T) AlterClause {
 	return alterAction{cols: []ddl.ColumnRef{col}, sql: func(a *sqlb.Args) string {
 		return kwAlterColumn + " " + a.Dialect().QuoteIdent(col.Name()) + " " + kwSetDefault + " " + a.Literal(v)
+	}}
+}
+
+// SetDefaultFrom sets a column's default to the one its definition c
+// declares, written exactly as CREATE TABLE writes it: a literal bare, an
+// expression in parentheses. It is how a
+// migration brings a column's default to its declaration without restating
+// the whole column, which MODIFY COLUMN would; SetDefault cannot, since it
+// takes a Go value, and wrapping the definition's text in parentheses would
+// make a literal such as -5 an expression default (measured on 8.4). MySQL
+// refuses it on a JSON, TEXT, BLOB or GEOMETRY column whatever the form
+// (1101), so such a column's default is changed by MODIFY COLUMN. A
+// definition with no default, or one that cannot write its default alone
+// (ddl.DefaultWriter), fails Build with ddl.ErrNoDefault.
+func SetDefaultFrom(c ddl.ColumnSpec) AlterClause {
+	var cols []ddl.ColumnRef
+	if c != nil {
+		cols = []ddl.ColumnRef{colRef{c}}
+	}
+	return alterAction{cols: cols, sql: func(a *sqlb.Args) string {
+		if c == nil {
+			a.Fail(ddl.ErrZeroValue)
+			return ""
+		}
+		var b strings.Builder
+		if dw, ok := c.(ddl.DefaultWriter); !ok || !dw.WriteDefault(&b, a) {
+			a.Fail(fmt.Errorf("%w: %s", ddl.ErrNoDefault, c.ColumnName()))
+			return ""
+		}
+		return kwAlterColumn + " " + a.Dialect().QuoteIdent(c.ColumnName()) + " " + kwSetDefault + " " + b.String()
 	}}
 }
 

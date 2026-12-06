@@ -9,6 +9,7 @@ import (
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/mysql"
 	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/schema"
 	"github.com/ubgo/sqlb/sqlite"
@@ -205,12 +206,43 @@ func TestPlanDrops_Concurrently(t *testing.T) {
 	}
 }
 
-// TestPlanDrops_NotInPhase1 refuses a drop on SQLite with ErrNotInPhase1.
-func TestPlanDrops_NotInPhase1(t *testing.T) {
+// TestPlanDrops_MySQL drops every kind on MySQL, in the same order as on
+// Postgres, each by MySQL's own statement: DROP CHECK for a check, DROP
+// FOREIGN KEY with the index MySQL made for the key in one ALTER TABLE,
+// DROP INDEX ... ON its table, never CASCADE. A view on the table, which
+// MySQL's catalogue names without its columns, refuses the drop of any
+// column of it, naming the view.
+func TestPlanDrops_MySQL(t *testing.T) {
 	live := dropShop()
-	changes, findings := planDrops(sqlite.Dialect{}, []dropTarget{target(ChangeDropColumn, "widgets", "legacy")}, live)
-	if len(changes) != 0 || len(findings) != 1 || !errors.Is(findings[0].Err, ErrNotInPhase1) {
-		t.Errorf("want one ErrNotInPhase1 refusal:\n%s", dropText(changes, findings))
+	orders := live.Tables["old_orders"]
+	orders.Indexes = []schema.Index{{Name: "old_orders_widget_fk", Columns: []string{"widget_id"}}}
+	live.Tables["old_orders"] = orders
+	targets := []dropTarget{
+		target(ChangeDropConstraint, "old_orders", "old_orders_widget_fk"),
+		target(ChangeDropColumn, "widgets", "legacy"),
+		target(ChangeDropIndex, "widgets", "widgets_by_legacy"),
+		target(ChangeDropConstraint, "widgets", "widgets_legacy_ck"),
+		target(ChangeDropTable, "old_items", "old_items"),
+	}
+	changes, findings := planDrops(mysql.Dialect{}, targets, live)
+	want := "table \"old_orders\" constraint \"old_orders_widget_fk\" [breaking] drop constraint with the index MySQL made for it, retired foreign key: ALTER TABLE `old_orders` DROP FOREIGN KEY `old_orders_widget_fk`, DROP INDEX `old_orders_widget_fk`\n" +
+		"table \"widgets\" constraint \"widgets_legacy_ck\" [breaking] drop constraint, retired check: ALTER TABLE `widgets` DROP CHECK `widgets_legacy_ck`\n" +
+		"table \"widgets\" index \"widgets_by_legacy\" [breaking] drop index, retired: DROP INDEX `widgets_by_legacy` ON `widgets`\n" +
+		"table \"widgets\" column \"legacy\" [breaking] drop column, retired; the table holds about 42 rows, estimated: ALTER TABLE `widgets` DROP COLUMN `legacy`\n" +
+		"table \"old_items\" [breaking] drop table, retired; no row estimate, the table was never analysed: DROP TABLE `old_items`\n"
+	if got := dropText(changes, findings); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+	w := live.Tables["widgets"]
+	w.Dependents = append(slices.Clone(w.Dependents), catalog.Dependent{Kind: catalog.DependentView, Table: "public.widget_names", Name: "widget_names"})
+	live.Tables["widgets"] = w
+	_, findings = planDrops(mysql.Dialect{}, []dropTarget{target(ChangeDropColumn, "widgets", "color")}, live)
+	if len(findings) != 1 || !strings.Contains(findings[0].Message, "view public.widget_names") {
+		t.Errorf("a column of a table a view is on: %v, want the drop refused naming the view", findings)
+	}
+	_, findings = planDrops(pg.Dialect{}, []dropTarget{target(ChangeDropColumn, "widgets", "color")}, live)
+	if len(findings) != 0 {
+		t.Errorf("on Postgres a view on the table as a whole does not refuse a column's drop: %v", findings)
 	}
 }
 
@@ -237,5 +269,27 @@ func TestRetiredTargets(t *testing.T) {
 	}
 	if got := dropTables(got); !slices.Equal(got, []string{"app.old", "widgets"}) {
 		t.Errorf("dropTables: %q", got)
+	}
+}
+
+// TestPlanDrops_SQLiteColumnInUseNeedsTheDeclaration drops a column on
+// SQLite: one an index and a check use is dropped only by rebuilding the
+// table from its declaration, refused without one, and a column nothing uses
+// by DROP COLUMN.
+func TestPlanDrops_SQLiteColumnInUseNeedsTheDeclaration(t *testing.T) {
+	live := dropShop()
+	// SQLite's catalogue reads no dependents.
+	lt := live.Tables["widgets"]
+	lt.Dependents = nil
+	live.Tables["widgets"] = lt
+	changes, findings := planDrops(sqlite.Dialect{}, []dropTarget{target(ChangeDropColumn, "widgets", "legacy")}, live)
+	if len(changes) != 0 || len(findings) != 1 || !strings.Contains(findings[0].Message, "sqlite.CreateTable builder") {
+		t.Errorf("want one refusal asking for the declaration:\n%s", dropText(changes, findings))
+	}
+	lt.Columns = append(lt.Columns, catalog.Column{Name: "spare", Type: "text", Nullable: true})
+	live.Tables["widgets"] = lt
+	changes, findings = planDrops(sqlite.Dialect{}, []dropTarget{target(ChangeDropColumn, "widgets", "spare")}, live)
+	if len(findings) != 0 || len(changes) != 1 || changes[0].rebuild != nil || !strings.Contains(changes[0].script[0].SQL, `DROP COLUMN "spare"`) {
+		t.Errorf("want one plain DROP COLUMN:\n%s", dropText(changes, findings))
 	}
 }

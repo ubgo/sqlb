@@ -47,10 +47,32 @@ func (x *RebuildQuery) Into(def *CreateTableReady) *RebuildStatement {
 	return &RebuildStatement{old: x.old, def: def}
 }
 
+// IntoDeclared gives the new table's definition as its author declared it,
+// under the old table's own name, and the temporary name tmp it is created
+// under beside the old one. It is the form for a planner that brings a table
+// to its declaration: the definition needs no second copy under another
+// name, the rows are copied into tmp, the old table is dropped, tmp is
+// renamed to the old name, and then the statements after the definition's
+// CREATE TABLE and the indexes it carries run on the renamed table, under
+// the names they were declared with. Copy takes columns of the declared
+// table. A tmp that is empty or the old table's name is ErrRebuildSameName,
+// and a definition of another table than old is ErrRebuildOtherTable.
+func (x *RebuildQuery) IntoDeclared(def *CreateTableReady, tmp sqlb.Table) *RebuildStatement {
+	return &RebuildStatement{old: x.old, def: def, tmp: tmp, declared: true}
+}
+
+// ErrRebuildOtherTable is returned by a rebuild IntoDeclared whose definition
+// declares another table than the one rebuilt.
+var ErrRebuildOtherTable = errors.New("sqlb/sqlite: a rebuild into its declaration needs the declaration of the table it rebuilds")
+
 // RebuildStatement is a rebuild with its new definition.
 type RebuildStatement struct {
-	old      sqlb.Table
-	def      *CreateTableReady
+	old sqlb.Table
+	def *CreateTableReady
+	// tmp is the name the declared table is created under, and declared is
+	// true, when the rebuild was started with IntoDeclared.
+	tmp      sqlb.Table
+	declared bool
 	copies   []CopyPair
 	recreate []interface{ Build() (ddl.Script, error) }
 }
@@ -82,12 +104,28 @@ func (x *RebuildStatement) Build() (ddl.Script, error) {
 	if x.def == nil || len(x.copies) == 0 || x.old.Name == "" {
 		return nil, ErrRebuildIncomplete
 	}
-	created, err := x.def.Build()
+	newT := x.def.Table()
+	var created ddl.Script
+	var err error
+	switch {
+	case !x.declared:
+		created, err = x.def.Build()
+	case newT.Name != x.old.Name || newT.Schema != x.old.Schema:
+		return nil, ErrRebuildOtherTable
+	case x.tmp.Name == "" || x.tmp.Name == x.old.Name:
+		return nil, ErrRebuildSameName
+	default:
+		created, err = x.def.BuildUnder(x.tmp)
+	}
 	if err != nil {
 		return nil, err
 	}
-	newT := x.def.Table()
-	if newT.Name == x.old.Name {
+	// into is the table the rows are copied into: the definition's own, or
+	// the temporary name a declared definition is created under.
+	into := newT
+	if x.declared {
+		into = x.tmp
+	} else if newT.Name == x.old.Name {
 		return nil, ErrRebuildSameName
 	}
 	a := sqlb.NewInlineArgs(Dialect{})
@@ -114,17 +152,23 @@ func (x *RebuildStatement) Build() (ddl.Script, error) {
 	// created is the CREATE TABLE and then the indexes the definition carries,
 	// in that order (ddl.CreateTableReady.Build). The indexes go after the old
 	// table is dropped: SQLite's index names are per schema, so the old
-	// table's indexes of the same names would refuse them before that, and
-	// the rename that follows carries them to the old name.
+	// table's indexes of the same names would refuse them before that. A
+	// definition under its own name has them on that name, so they run after
+	// the rename; one under a name of its own has them on it, and the rename
+	// carries them to the old name.
 	out := ddl.Script{off[0], created[0]}
 	out = append(out,
-		ddl.Statement{SQL: "INSERT INTO " + d.QuoteIdent(newT.Name) + " (" + strings.Join(names, ", ") + ") " + sel.String(), Transactional: true},
+		ddl.Statement{SQL: "INSERT INTO " + d.QuoteIdent(into.Name) + " (" + strings.Join(names, ", ") + ") " + sel.String(), Transactional: true},
 		ddl.Statement{SQL: "DROP TABLE " + d.QuoteIdent(x.old.Name), Transactional: true},
 	)
-	out = append(out, created[1:]...)
-	out = append(out,
-		ddl.Statement{SQL: "ALTER TABLE " + d.QuoteIdent(newT.Name) + " " + kwRenameTo + " " + d.QuoteIdent(x.old.Name), Transactional: true},
-	)
+	rename := ddl.Statement{SQL: "ALTER TABLE " + d.QuoteIdent(into.Name) + " " + kwRenameTo + " " + d.QuoteIdent(x.old.Name), Transactional: true}
+	if x.declared {
+		out = append(out, rename)
+		out = append(out, created[1:]...)
+	} else {
+		out = append(out, created[1:]...)
+		out = append(out, rename)
+	}
 	for _, b := range x.recreate {
 		s, err := b.Build()
 		if err != nil {

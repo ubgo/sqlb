@@ -62,7 +62,7 @@ func (p *planner) addColumn(t ownedTable, c schema.Column, cp string) {
 		p.refuse(cp, fmt.Sprintf("the table can be created but not altered: adding a column needs the engine's own CREATE TABLE builder (%s), whose column definitions and clauses an ADD COLUMN takes, and this table is a %T", builderName(p.engine), t.def), nil)
 		return
 	case err != nil && p.engine == render.DialectSQLite && sqliteNeedsRebuild(err):
-		p.refuse(cp, fmt.Sprintf("%s on sqlite: %v; SQLite adds such a column only by rebuilding the table, which is not made in phase 1", ChangeAddColumn, err), ErrNotInPhase1)
+		p.needRebuild(ChangeAddColumn, cp, fmt.Sprintf("SQLite's ADD COLUMN cannot add it: %v", err), EffectAdditive, nil)
 		return
 	case err != nil:
 		p.refuse(cp, "the column does not build as an ADD COLUMN: "+err.Error(), nil)

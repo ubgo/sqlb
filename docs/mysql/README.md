@@ -99,7 +99,7 @@ mysql.CreateTable(Users).IfNotExists().
 
 ## Changing a table
 
-`ModifyColumn(spec, with...)` redefines a column in place: MySQL has no `ALTER COLUMN ... TYPE`, so a type change restates the whole definition and a property left out is dropped. `SetDefault` and `DropDefault` change a default; `AddConstraint` takes a `mysql.Constraint` (a unique key, a foreign key or a check); `DropForeignKey`, `DropCheck`, `DropKey` and `RenameKey` take the constraint's declared `TableConstraint` and refuse one of another table, and `RenameIndex` renames a plain `Index`; `RenameTo` renames the table. The universal `ddl.AddColumn`, `DropColumn` and `RenameColumn` work too, and MySQL combines actions into one statement. One thing it refuses, measured: an `ALTER TABLE` cannot refer to a column the same statement adds, so adding a column and then setting its default is two statements.
+`ModifyColumn(spec, with...)` redefines a column in place: MySQL has no `ALTER COLUMN ... TYPE`, so a type change restates the whole definition and a property left out is dropped. `SetDefault` and `DropDefault` change a default; `SetDefaultFrom(spec)` sets the default a column definition declares, written as `CREATE TABLE` writes it, a literal bare and an expression in parentheses, which `SetDefault` cannot since it takes a Go value, and which wrapping the text in parentheses gets wrong (MySQL reads `(-5)` as an expression default); MySQL refuses either form on a JSON, `TEXT`, `BLOB` or spatial column (1101), whose default only `ModifyColumn` changes. `AddConstraint` takes a `mysql.Constraint` (a unique key, a foreign key or a check), and `CheckOf(c)` makes a check declared for every engine with `ddl.Check` or `ddl.OneOf` one, so it can be added to a table that exists; `DropForeignKey`, `DropCheck`, `DropKey` and `RenameKey` take the constraint's declared `TableConstraint` and refuse one of another table, and `RenameIndex` renames a plain `Index`; `RenameTo` renames the table. The universal `ddl.AddColumn`, `DropColumn` and `RenameColumn` work too, and MySQL combines actions into one statement. One thing it refuses, measured: an `ALTER TABLE` cannot refer to a column the same statement adds, so adding a column and then setting its default is two statements.
 
 Every table option has an `ALTER` form, which is what lets a table declared by this module be altered by it rather than by a string: `SetEngine`, `SetRowFormat`, `SetTableComment`, `SetAutoIncrement(n)`, `SetDefaultCharset`, `SetTableCollate` and `ConvertToCharset`. The last is the one that rewrites existing rows; `SetDefaultCharset` changes what new columns get and leaves the old ones where they were, which is the difference between fixing a table and appearing to. `SetAutoIncrement` reserves a range rather than rewinding one, since MySQL will not lower the counter below the current maximum key, and `SetAutoIncrement(0)` fails with `ErrAutoIncrementZero` because MySQL reads a zero as "reset to the default".
 
@@ -111,7 +111,7 @@ Every table option has an `ALTER` form, which is what lets a table declared by t
 
 ## Repeatable indexes and multi-statement triggers
 
-MySQL has no `IF NOT EXISTS` for `CREATE INDEX`, nor `IF EXISTS` for `DROP INDEX`. `CreateIndex(ix, t).On(keys...).IfNotExists()` and `DropIndex(ix, t).IfExists()` write the statement with a `SkipIf` guard, a query for the index in `information_schema.statistics` that the runner checks first: `contrib/migrate`'s `Execute` skips the statement when the guard finds a row, and a runner that does not know the field runs it and fails loudly on a repeat. `CreateTrigger(tr).After(event, t).Do(first, more...)` takes one or more typed steps; several are written `BEGIN s1; s2; END` and need no `DELIMITER`, which only the `mysql` client uses, because `database/sql` sends the statement whole.
+MySQL has no `IF NOT EXISTS` for `CREATE INDEX`, nor `IF EXISTS` for `DROP INDEX`. `CreateIndexReady.Named(ix)` is the same index under another name, which is how a tool builds a changed index beside the old one before swapping it in. `CreateIndex(ix, t).On(keys...).IfNotExists()` and `DropIndex(ix, t).IfExists()` write the statement with a `SkipIf` guard, a query for the index in `information_schema.statistics` that the runner checks first: `contrib/migrate`'s `Execute` skips the statement when the guard finds a row, and a runner that does not know the field runs it and fails loudly on a repeat. `CreateTrigger(tr).After(event, t).Do(first, more...)` takes one or more typed steps; several are written `BEGIN s1; s2; END` and need no `DELIMITER`, which only the `mysql` client uses, because `database/sql` sends the statement whole.
 
 ## Partitioning
 
@@ -565,6 +565,7 @@ Generated from the source by `task docs:reference`. Every exported name in `mysq
 | `mysql.References` | the one-column foreign key |
 | `mysql.CheckClause` | a named CHECK constraint, the same one ddl.Check writes, for ALTER TABLE .. |
 | `mysql.Check` | Check makes a named CHECK constraint |
+| `mysql.CheckOf` | a universal check, one ddl.Check or ddl.OneOf made, as a MySQL constraint, so ALTER TABLE can add it (AddConstraint) to a table that already exists: ADD CONSTRAINT is MySQL's and takes a MySQL constraint, while a CREATE TABLE written for every engine declares its checks through ddl, as pg's CheckOf says for Postgres |
 | `mysql.Constraint` | a MySQL table constraint ALTER TABLE can add: a unique key, a foreign key or a check |
 | `mysql.AutoIncrement` | AutoIncrement makes col take the next value when an INSERT gives none |
 | `mysql.ColumnCollate` | ColumnCollate gives a text column a collation, utf8mb4_bin for a case-sensitive key, say; the default utf8mb4_0900_ai_ci is case- and accent-insensitive, so a UNIQUE on it refuses "Ada" beside "ada" |
@@ -577,6 +578,7 @@ Generated from the source by `task docs:reference`. Every exported name in `mysq
 | `mysql.TableComment` | TableComment attaches a comment to the table, and describes the table's Comment as text |
 | `mysql.ModifyColumn` | ModifyColumn redefines a column in place, its type, nullability and default together: MySQL has no ALTER COLUMN .. |
 | `mysql.SetDefault` | SetDefault sets a column's default to a value of its type |
+| `mysql.SetDefaultFrom` | SetDefaultFrom sets a column's default to the one its definition c declares, written exactly as CREATE TABLE writes it: a literal bare, an expression in parentheses |
 | `mysql.DropDefault` | DropDefault removes a column's default |
 | `mysql.AddConstraint` | AddConstraint adds a unique key, a foreign key or a check |
 | `mysql.DropForeignKey` | DropForeignKey drops a declared foreign key; its index stays |
@@ -611,6 +613,6 @@ Generated from the source by `task docs:reference`. Every exported name in `mysq
 | `mysql.UpdateLimit` | UpdateLimit caps an UPDATE at n rows, in the order given, which is how a large backfill is done in batches without a key range |
 | `mysql.DeleteLimit` | DeleteLimit caps a DELETE at n rows, in the order given: the batched purge of an old-rows table |
 
-332 exported names.
+334 exported names.
 
 <!-- END GENERATED REFERENCE -->

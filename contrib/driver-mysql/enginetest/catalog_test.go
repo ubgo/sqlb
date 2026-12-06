@@ -165,3 +165,94 @@ func TestCatalog_MySQLReadsColumnFactsChecksAndComments(t *testing.T) {
 		t.Errorf("EstimatedRows after ANALYZE TABLE: %d", got)
 	}
 }
+
+// TestCatalog_MySQLReadsUnmodelledColumnAttributes reads what EXTRA says of
+// a column beyond what a schema.Column holds, which a MODIFY COLUMN restating
+// the column from its declaration would drop: ON UPDATE CURRENT_TIMESTAMP,
+// INVISIBLE and a spatial column's SRID, each as MySQL prints it; and nothing
+// for AUTO_INCREMENT, an expression default and a generated column, which a
+// schema.Column holds.
+func TestCatalog_MySQLReadsUnmodelledColumnAttributes(t *testing.T) {
+	ctx := context.Background()
+	db := openOrSkip(t)
+	drops := []string{`DROP TABLE IF EXISTS cat_extra`}
+	cleanup(t, db, drops...)
+	for _, q := range append(drops,
+		`CREATE TABLE cat_extra (id bigint AUTO_INCREMENT PRIMARY KEY,
+			touched datetime(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			stamped datetime ON UPDATE CURRENT_TIMESTAMP,
+			made datetime DEFAULT (now()),
+			hidden varchar(10) INVISIBLE,
+			spot point NOT NULL SRID 4326,
+			doubled bigint AS (plain * 2) STORED,
+			plain int)`,
+	) {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	snap, err := catalog.Read(ctx, db, mysql.Dialect{}, []string{"cat_extra"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, c := range snap.Tables["cat_extra"].Columns {
+		got[c.Name] = c.Unmodelled
+	}
+	want := map[string]string{
+		"id": "", "touched": "on update CURRENT_TIMESTAMP(3)", "stamped": "on update CURRENT_TIMESTAMP",
+		"made": "", "hidden": "INVISIBLE", "spot": "SRID 4326", "doubled": "", "plain": "",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Unmodelled by column:\n%v\nwant\n%v", got, want)
+	}
+}
+
+// TestCatalog_MySQLReadsDependents reads what uses a table and its columns,
+// put together since MySQL has no pg_depend: a view over it (the table as a
+// whole, since MySQL names no column a view uses), a foreign key from another
+// table and the table's own key to itself by the referenced column, and the
+// table's own indexes, the primary key's under PRIMARY, its foreign keys and
+// its checks by every column they use; a generated column is not one.
+func TestCatalog_MySQLReadsDependents(t *testing.T) {
+	ctx := context.Background()
+	db := openOrSkip(t)
+	drops := []string{`DROP VIEW IF EXISTS cat_dep_names`, `DROP TABLE IF EXISTS cat_dep_lines`, `DROP TABLE IF EXISTS cat_dep_items`}
+	cleanup(t, db, drops...)
+	for _, q := range append(drops,
+		`CREATE TABLE cat_dep_items (id bigint PRIMARY KEY, parent bigint, name varchar(20), qty int, half int AS (qty / 2),
+			CONSTRAINT cat_dep_items_qty CHECK (qty > 0 AND qty < 100),
+			CONSTRAINT cat_dep_items_parent FOREIGN KEY (parent) REFERENCES cat_dep_items (id))`,
+		`CREATE INDEX cat_dep_items_name_qty ON cat_dep_items (name, qty)`,
+		`CREATE TABLE cat_dep_lines (id bigint PRIMARY KEY, item bigint,
+			CONSTRAINT cat_dep_lines_item FOREIGN KEY (item) REFERENCES cat_dep_items (id))`,
+		`CREATE VIEW cat_dep_names AS SELECT id, name FROM cat_dep_items`,
+	) {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	snap, err := catalog.Read(ctx, db, mysql.Dialect{}, []string{"cat_dep_items"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var def string
+	if err := db.QueryRowContext(ctx, `SELECT DATABASE()`).Scan(&def); err != nil {
+		t.Fatal(err)
+	}
+	items, lines, names := def+".cat_dep_items", def+".cat_dep_lines", def+".cat_dep_names"
+	want := []catalog.Dependent{
+		{Kind: catalog.DependentView, Table: names, Name: "cat_dep_names"},
+		{Column: "id", Kind: catalog.DependentForeignKey, Table: items, Name: "cat_dep_items_parent"},
+		{Column: "id", Kind: catalog.DependentForeignKey, Table: lines, Name: "cat_dep_lines_item"},
+		{Column: "id", Kind: catalog.DependentIndex, Table: items, Name: "PRIMARY"},
+		{Column: "name", Kind: catalog.DependentIndex, Table: items, Name: "cat_dep_items_name_qty"},
+		{Column: "parent", Kind: catalog.DependentForeignKey, Table: items, Name: "cat_dep_items_parent"},
+		{Column: "parent", Kind: catalog.DependentIndex, Table: items, Name: "cat_dep_items_parent"},
+		{Column: "qty", Kind: catalog.DependentCheck, Table: items, Name: "cat_dep_items_qty"},
+		{Column: "qty", Kind: catalog.DependentIndex, Table: items, Name: "cat_dep_items_name_qty"},
+	}
+	if got := snap.Tables["cat_dep_items"].Dependents; !reflect.DeepEqual(got, want) {
+		t.Errorf("dependents:\n%+v\nwant\n%+v", got, want)
+	}
+}

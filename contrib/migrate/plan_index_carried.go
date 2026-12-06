@@ -7,46 +7,31 @@ import (
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/mysql"
 	"github.com/ubgo/sqlb/render"
-	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
-// planCarriedIndex plans ChangeAddIndex on SQLite and MySQL: the index's own
-// CREATE INDEX, as the table's CREATE TABLE builder carries it (an owned
-// table's Index, or an extension's index), which is how a plugin's index on
-// another owner's table reaches an existing database. On SQLite it runs in
-// the change's transaction with its row. On MySQL, which commits DDL
-// implicitly, it runs alone with its row written after it, so it is built
-// with the engine's IF NOT EXISTS, a SkipIf query on the catalogue: a run
-// stopped between the index and its row finds the index and skips it, and
-// the change is safe to repeat. A unique index is checked for duplicate keys
-// first, as on Postgres.
+// planCarriedIndex plans ChangeAddIndex on MySQL: the index's own CREATE
+// INDEX, as the table's CREATE TABLE builder carries it (an owned table's
+// Index, or an extension's index), which is how a plugin's index on another
+// owner's table reaches an existing database. MySQL commits DDL implicitly,
+// so it runs alone with its row written after it, and is built with the
+// engine's IF NOT EXISTS, a SkipIf query on the catalogue: a run stopped
+// between the index and its row finds the index and skips it, and the change
+// is safe to repeat. A unique index is checked for duplicate keys first, as
+// on Postgres. (SQLite adds its carried index through planSQLiteIndex, in
+// the change's transaction.)
 //
 // A UNIQUE constraint written inside CREATE TABLE, named or not, has no
-// CREATE INDEX to build: SQLite adds one only by rebuilding the table, and
-// phase 1 adds no constraint on MySQL, so it is refused with ErrNotInPhase1
-// and the advice to carry it as a unique CREATE INDEX. Replacing, rebuilding,
-// renaming and dropping an index stay phase 2's on both engines.
+// CREATE INDEX to build, and phase 2 adds no key constraint on MySQL, so it
+// is refused with ErrNotInPhase1 and the advice to carry it as a unique
+// CREATE INDEX.
 func (p *planner) planCarriedIndex(c indexChange) {
-	var (
-		build func() (ddl.Script, error)
-		table sqlb.Table
-		err   error
-	)
-	switch p.engine {
-	case render.DialectSQLite:
-		build, table, err = carriedIndex[sqliteddl.Dialect](c.t.def, c.name, false)
-	case render.DialectMySQL:
-		build, table, err = carriedIndex[mysql.Dialect](c.t.def, c.name, true)
-	default:
-		p.notPlanned(c.kind, c.path, c.why)
-		return
-	}
+	build, table, err := carriedIndex[mysql.Dialect](c.t.def, c.name, true)
 	switch {
 	case err == errNotAlterable:
 		p.refuse(c.path, fmt.Sprintf("%s (%s): the table can be created but not altered: adding an index needs the engine's own CREATE TABLE builder (%s), which carries the index's statement, and this table is a %T", c.kind, c.why, builderName(p.engine), c.t.def), nil)
 		return
 	case err == errNoIndexBuilder:
-		p.refuse(c.path, fmt.Sprintf("%s on %s (%s): it is a UNIQUE constraint of the table, which phase 1 does not add to an existing table on %s; carry it as a unique CREATE INDEX on the table (Index) to have it added", c.kind, p.engine, c.why, p.engine), ErrNotInPhase1)
+		p.refuse(c.path, fmt.Sprintf("%s on %s (%s): it is a UNIQUE constraint of the table, which is not added to an existing table on %s; carry it as a unique CREATE INDEX on the table (Index) to have it added", c.kind, p.engine, c.why, p.engine), ErrNotInPhase1)
 		return
 	}
 	script, err := build()

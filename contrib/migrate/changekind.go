@@ -209,11 +209,6 @@ const (
 	// planned and never reported (a run there refuses Config.Extensions
 	// before it plans).
 	supportSkipped
-	// supportNotInPhase1: phase 1 does not make this change on the engine,
-	// whether it needs a table rebuild or a MODIFY COLUMN or has a plain
-	// statement not built yet (changeEngines says which), so it is refused
-	// with ErrNotInPhase1 naming the engine (decision A21).
-	supportNotInPhase1
 	// supportNotBuilt: the engine makes this change in phase 1, but this
 	// version of the planner does not write it yet, so it is refused naming
 	// the kind. Every kind with this support is on the engine-case
@@ -241,62 +236,47 @@ func (s engineSupport) on(engine string) support {
 
 // changeEngines is what every engine does with every kind. Phase 1 makes
 // every kind on Postgres, and only CREATE TABLE, ADD COLUMN and an added
-// index (its carried CREATE INDEX, planCarriedIndex) on SQLite and MySQL;
-// every supportNotInPhase1 entry below is phase 2's list, for one of three
-// reasons:
-//
-//   - the engine needs a statement phase 1 does not write: SQLite changes a
-//     default, nullability, type, foreign key or check, and drops or renames
-//     a constraint, only by rebuilding the table; MySQL changes nullability,
-//     a type or a column's comment only by MODIFY COLUMN, which restates the
-//     whole column and so must be rendered from the catalogue's column, and
-//     renames a constraint only by dropping and adding it;
-//   - the engine has a plain statement for it (an index replaced, dropped or
-//     renamed, on SQLite by dropping and building it again; a table or
-//     column renamed or dropped; on MySQL a default set or dropped, a
-//     foreign key or check added or dropped), but phase 1 neither renders
-//     it from the declaration nor has an engine case for it there, and the
-//     ratchet lets a kind run only with one;
-//   - the difference never arises there: neither engine leaves an index
-//     invalid or holds a constraint NOT VALID, so rebuild index and validate
-//     constraint are listed only to keep the table complete.
-//
-// A comment is skipped on SQLite, which has none, and an extension outside
-// Postgres; MySQL writes a comment inline, so CREATE TABLE and ADD COLUMN
-// carry it.
+// index on SQLite and MySQL; phase 2 makes every kind on SQLite (plain
+// statements, or the table rebuild of plan_sqlite.go) and on MySQL (plain
+// statements, a column's changes by one MODIFY COLUMN, plan_mysql.go). Both
+// skip rebuild index and validate constraint, which never arise there:
+// neither engine leaves an index invalid or holds a constraint NOT VALID. A
+// comment is skipped on SQLite, which has none, and an extension outside
+// Postgres. A kind runs on an engine only with its engine case there, which
+// the ratchet (TestChangeKinds_HaveEngineCases) holds every supportRuns
+// entry to.
 var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateTable:        {supportRuns, supportRuns, supportRuns},
 	ChangeAddColumn:          {supportRuns, supportRuns, supportRuns},
 	ChangeAddIndex:           {supportRuns, supportRuns, supportRuns},
-	ChangeRebuildIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeReplaceIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeSetDefault:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropDefault:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeSetNotNull:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropNotNull:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeAlterType:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeAddForeignKey:      {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeAddCheck:           {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeReplaceCheck:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeValidateConstraint: {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeRenameTable:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeRenameColumn:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeRenameIndex:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeRenameConstraint:   {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropTable:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropColumn:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropIndex:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropConstraint:     {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeComment:            {supportRuns, supportSkipped, supportNotInPhase1},
+	ChangeRebuildIndex:       {supportRuns, supportSkipped, supportSkipped},
+	ChangeReplaceIndex:       {supportRuns, supportRuns, supportRuns},
+	ChangeSetDefault:         {supportRuns, supportRuns, supportRuns},
+	ChangeDropDefault:        {supportRuns, supportRuns, supportRuns},
+	ChangeSetNotNull:         {supportRuns, supportRuns, supportRuns},
+	ChangeDropNotNull:        {supportRuns, supportRuns, supportRuns},
+	ChangeAlterType:          {supportRuns, supportRuns, supportRuns},
+	ChangeAddForeignKey:      {supportRuns, supportRuns, supportRuns},
+	ChangeAddCheck:           {supportRuns, supportRuns, supportRuns},
+	ChangeReplaceCheck:       {supportRuns, supportRuns, supportRuns},
+	ChangeValidateConstraint: {supportRuns, supportSkipped, supportSkipped},
+	ChangeRenameTable:        {supportRuns, supportRuns, supportRuns},
+	ChangeRenameColumn:       {supportRuns, supportRuns, supportRuns},
+	ChangeRenameIndex:        {supportRuns, supportRuns, supportRuns},
+	ChangeRenameConstraint:   {supportRuns, supportRuns, supportRuns},
+	ChangeDropTable:          {supportRuns, supportRuns, supportRuns},
+	ChangeDropColumn:         {supportRuns, supportRuns, supportRuns},
+	ChangeDropIndex:          {supportRuns, supportRuns, supportRuns},
+	ChangeDropConstraint:     {supportRuns, supportRuns, supportRuns},
+	ChangeComment:            {supportRuns, supportSkipped, supportRuns},
 	ChangeCreateExtension:    {supportRuns, supportSkipped, supportSkipped},
 }
 
-// ErrNotInPhase1 is a difference a run found on SQLite or MySQL that phase 1
-// does not change there: on those engines it creates tables and adds
-// columns, and refuses every other kind of change naming the kind and the
-// engine, whether the engine would need a table rebuild (SQLite) or a
-// MODIFY COLUMN restating the whole column (MySQL), or has a plain statement
-// phase 1 does not write yet (changeEngines lists which). The database is
-// left as it is; change it by hand, or keep the definition as the database
-// has it.
+// ErrNotInPhase1 is something a run on SQLite or MySQL does not make there:
+// an extension the application declares (Config.Extensions), which only
+// Postgres has, and on MySQL a UNIQUE constraint written inside CREATE TABLE
+// added to a table that exists, which is to be carried as a unique CREATE
+// INDEX instead. Phase 1 refused every change kind but a created table, an
+// added column and an added index there with it (decision A21); phase 2
+// makes every kind on both engines. The database is left as it is.
 var ErrNotInPhase1 = errors.New("migrate: this change is not made on this engine in phase 1")
