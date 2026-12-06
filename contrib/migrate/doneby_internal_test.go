@@ -68,7 +68,7 @@ func TestStatementChanges_DoneBy(t *testing.T) {
 		"the first name the ledger records counts": {numbered("0005_orders_status", "0006_prices_in_cents"), nil, "0005_orders_status"},
 		"no numbered migration: a fresh database":  {nil, nil, ""},
 	} {
-		changes, changed, findings := statementChanges(o, nil, c.numbered, c.planned)
+		changes, changed, findings := statementChanges(o, nil, c.numbered, c.planned, nil)
 		if len(changes) != 1 || len(changed)+len(findings) > 0 {
 			t.Fatalf("%s: %+v %v %v", name, changes, changed, findings)
 		}
@@ -92,7 +92,7 @@ func TestStatementChanges_DoneBy(t *testing.T) {
 
 	// Numbered history without the names: a misspelt name, or a database
 	// older than the migration. Refused, naming the statement and the names.
-	changes, _, findings := statementChanges(o, nil, numbered("0001_widgets", "0002_widgets_sku"), nil)
+	changes, _, findings := statementChanges(o, nil, numbered("0001_widgets", "0002_widgets_sku"), nil, nil)
 	if len(changes) != 0 || len(findings) != 1 || !findings[0].Refused || findings[0].Object != `statement "prices_in_cents"` ||
 		!strings.Contains(findings[0].Message, `done by "0005_orders_status" or "0006_prices_in_cents", which the ledger does not record`) {
 		t.Fatalf("a name the history lacks: %+v %+v", changes, findings)
@@ -101,7 +101,7 @@ func TestStatementChanges_DoneBy(t *testing.T) {
 	// The statement's own row decides first: once recorded, DoneBy is not
 	// asked again, whatever the history holds.
 	ran := ledgerRows(AppliedMigration{Name: "statement/prices_in_cents", Kind: RowStatement, Checksum: Checksum(text)})
-	if changes, changed, findings := statementChanges(o, ran, numbered("0001_widgets"), nil); len(changes)+len(changed)+len(findings) > 0 {
+	if changes, changed, findings := statementChanges(o, ran, numbered("0001_widgets"), nil, nil); len(changes)+len(changed)+len(findings) > 0 {
 		t.Errorf("a recorded statement was judged again: %+v %v %v", changes, changed, findings)
 	}
 }

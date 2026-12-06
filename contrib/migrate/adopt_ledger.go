@@ -59,6 +59,30 @@ type LegacyLedger struct {
 	// row of Owner as it is. It applies only to a Table; in place the rows
 	// are already the central ledger's own.
 	Translate func(LegacyRow) (LegacyRow, error)
+	// Known is the numbered migrations this release knows the old ledger
+	// may hold, each with its script as it ran: the list the module deleted
+	// from Contribution.Migrations when it switched. Optional; empty adopts
+	// every row of Owner, as without it.
+	//
+	// Given, only rows named in Known are adopted, and each one's checksum
+	// is compared with Checksum(m.Script) when it is adopted, once: a row
+	// recorded with another checksum is ErrChecksumMismatch, and nothing of
+	// the owner is adopted. Any other migration row of Owner is not adopted
+	// but reported as a migration a newer release ran, as Auto reports one
+	// the release does not list (OwnerStatus.Unknown, ErrUnknownMigration):
+	// a numbered migration from a release newer than the switch is seen, not
+	// silently turned into history. In place such a row stays a migration
+	// row, judged as one; from a Table it is reported the same way, and one
+	// Contribution.Migrations lists is refused, since the central ledger
+	// does not record it and Auto would run it again: add it to Known.
+	//
+	// Known also tells DoneBy and IsMigration which names the owner had, so
+	// a misspelt name is refused at validation, before any read, and an
+	// IsMigration database missing the migration is known to be older than
+	// it. Every LegacyLedger of one owner gives Known or none does, and a
+	// name two of them list has one script. A Migration's Owner is empty or
+	// Owner.
+	Known []Migration
 }
 
 // LegacyRow is one row of a legacy ledger, the four columns every ledger
@@ -126,10 +150,8 @@ func AdoptLedger(ctx context.Context, db *sql.DB, cfg Config) ([]AdoptedRow, err
 	if err != nil {
 		return nil, err
 	}
-	for _, f := range cfg.Legacy {
-		if err := f.valid(l.table.Name); err != nil {
-			return nil, err
-		}
+	if err := validLegacyLedgers(cfg.Legacy, l.table.Name); err != nil {
+		return nil, err
 	}
 	conn, err := l.pinConn(ctx, db)
 	if err != nil {
@@ -166,7 +188,7 @@ func (l Ledger) adoptInTx(ctx context.Context, conn *sql.Conn, from []LegacyLedg
 		if err != nil {
 			return err
 		}
-		if adopted, err = adoption(rows, sources); err != nil {
+		if adopted, _, err = adoption(rows, sources); err != nil {
 			return err
 		}
 		return l.recordAdoption(ctx, tx, rows, adopted, appliedBy)
@@ -190,7 +212,70 @@ func (f LegacyLedger) valid(ledger string) error {
 	case f.Table == ledger:
 		return fmt.Errorf("%w: %s: %q is the ledger itself; leave Table empty to adopt the owner's rows in place", errBadLegacyLedger, f.Owner, f.Table)
 	}
+	seen := map[string]bool{}
+	for _, m := range f.Known {
+		switch {
+		case m.Name == "" || len(m.Script) == 0:
+			return fmt.Errorf("%w: %s: Known holds migration %q with no name or no script, which no row can be checked against", errBadLegacyLedger, f.Owner, m.Name)
+		case m.Owner != "" && m.Owner != f.Owner:
+			return fmt.Errorf("%w: %s: Known holds %s/%s, a migration of another owner", errBadLegacyLedger, f.Owner, m.Owner, m.Name)
+		case seen[m.Name]:
+			return fmt.Errorf("%w: %s: Known lists migration %q twice", errBadLegacyLedger, f.Owner, m.Name)
+		}
+		seen[m.Name] = true
+	}
 	return nil
+}
+
+// validLegacyLedgers refuses what each LegacyLedger refuses (valid), and
+// owners whose entries disagree on Known: one gives Known and another does
+// not, which would leave the owner's history half known, or two give one
+// name different scripts. Every caller that reads Config.Legacy runs it
+// before a connection is used.
+func validLegacyLedgers(legacy []LegacyLedger, ledger string) error {
+	for _, f := range legacy {
+		if err := f.valid(ledger); err != nil {
+			return err
+		}
+	}
+	giving := map[string]int{}
+	entries := map[string]int{}
+	sums := map[[2]string]string{}
+	for _, f := range legacy {
+		entries[f.Owner]++
+		if len(f.Known) > 0 {
+			giving[f.Owner]++
+		}
+		for _, m := range f.Known {
+			k, sum := [2]string{f.Owner, m.Name}, Checksum(m.Script)
+			if prev, ok := sums[k]; ok && prev != sum {
+				return fmt.Errorf("%w: %s: two entries of Config.Legacy list migration %q in Known with different scripts", errBadLegacyLedger, f.Owner, m.Name)
+			}
+			sums[k] = sum
+		}
+	}
+	for _, f := range legacy {
+		if n := giving[f.Owner]; n > 0 && n != entries[f.Owner] {
+			return fmt.Errorf("%w: %s: one entry of Config.Legacy gives Known and another does not; give every entry of the owner the same Known, or none", errBadLegacyLedger, f.Owner)
+		}
+	}
+	return nil
+}
+
+// knownOf is the checksum of every migration the LegacyLedgers in legacy
+// list in Known, by owner and name; an owner whose entries give no Known has
+// no entry. validLegacyLedgers has refused a name with two scripts.
+func knownOf(legacy []LegacyLedger) map[string]map[string]string {
+	out := map[string]map[string]string{}
+	for _, f := range legacy {
+		for _, m := range f.Known {
+			if out[f.Owner] == nil {
+				out[f.Owner] = map[string]string{}
+			}
+			out[f.Owner][m.Name] = Checksum(m.Script)
+		}
+	}
+	return out
 }
 
 // inTxUnderLock runs fn in one transaction on conn under the ledger's lock: a
@@ -252,18 +337,48 @@ func (l Ledger) readLegacy(ctx context.Context, q execQuerier, from []LegacyLedg
 // before they are, and adoptInTx to know what to record. Its error is a
 // refusal of the adoption, ErrChecksumMismatch, a Translate's error or a row
 // the ledger cannot hold, and nothing of it may be recorded.
-func adoption(rows []AppliedMigration, sources []legacySource) ([]AdoptedRow, error) {
+//
+// An owner whose entries give Known has only the rows Known names adopted,
+// each checked against Known's checksum as it is adopted; a row the ledger
+// already holds was adopted before and is not checked again. newer is every
+// row of a source Table that Known does not name and the ledger does not
+// hold, as a migration row: what a newer release ran, which the plan
+// reports. A row in place that Known does not name is not in newer: it stays
+// a migration row of the ledger, and the plan judges it as one.
+func adoption(rows []AppliedMigration, sources []legacySource) (adopted []AdoptedRow, newer []AppliedMigration, err error) {
 	held := make(map[[2]string]AppliedMigration, len(rows))
 	for _, r := range rows {
 		held[[2]string{r.Owner, r.Name}] = r
 	}
-	out := []AdoptedRow{}
+	var legacy []LegacyLedger
 	for _, s := range sources {
+		legacy = append(legacy, s.f)
+	}
+	known := knownOf(legacy)
+	// mismatch is ErrChecksumMismatch for a row recorded with sum whose
+	// migration Known lists with another script.
+	mismatch := func(owner, name, where, sum string) error {
+		return fmt.Errorf("%w: %s/%s: %s records checksum %s and LegacyLedger.Known's script has %s; nothing was adopted",
+			ErrChecksumMismatch, owner, name, where, sum, known[owner][name])
+	}
+	out := []AdoptedRow{}
+	reported := map[[2]string]bool{}
+	for _, s := range sources {
+		ks := known[s.f.Owner]
 		if s.f.Table == "" {
 			for _, r := range rows {
 				k := [2]string{r.Owner, r.Name}
 				if r.Owner != s.f.Owner || held[k].Kind != RowMigration {
 					continue
+				}
+				if ks != nil {
+					sum, ok := ks[r.Name]
+					if !ok {
+						continue
+					}
+					if sum != r.Checksum {
+						return nil, nil, mismatch(r.Owner, r.Name, "the central ledger", r.Checksum)
+					}
 				}
 				r.Kind = RowBaseline
 				held[k] = r
@@ -275,7 +390,7 @@ func adoption(rows []AppliedMigration, sources []legacySource) ([]AdoptedRow, er
 		for _, row := range s.rows {
 			a, ok, err := s.f.adoptable(row)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if !ok {
 				continue
@@ -283,10 +398,24 @@ func adoption(rows []AppliedMigration, sources []legacySource) ([]AdoptedRow, er
 			k := [2]string{a.Owner, a.Name}
 			if prev, there := held[k]; there {
 				if prev.Checksum != a.Checksum {
-					return nil, fmt.Errorf("%w: %s/%s: the central ledger records checksum %s and %s holds %s; nothing was adopted",
+					return nil, nil, fmt.Errorf("%w: %s/%s: the central ledger records checksum %s and %s holds %s; nothing was adopted",
 						ErrChecksumMismatch, a.Owner, a.Name, prev.Checksum, s.f.Table, a.Checksum)
 				}
 				continue
+			}
+			if ks != nil {
+				sum, ok := ks[a.Name]
+				if !ok {
+					if !reported[k] {
+						reported[k] = true
+						newer = append(newer, AppliedMigration{Owner: a.Owner, Name: a.Name, Checksum: a.Checksum, AppliedAt: a.AppliedAt, Kind: RowMigration,
+							Detail: "in " + s.f.Table + ", not adopted: LegacyLedger.Known does not list it"})
+					}
+					continue
+				}
+				if sum != a.Checksum {
+					return nil, nil, mismatch(a.Owner, a.Name, s.f.Table, a.Checksum)
+				}
 			}
 			held[k] = AppliedMigration{Owner: a.Owner, Name: a.Name, Checksum: a.Checksum, AppliedAt: a.AppliedAt, Kind: RowBaseline}
 			copied = append(copied, a)
@@ -299,7 +428,7 @@ func adoption(rows []AppliedMigration, sources []legacySource) ([]AdoptedRow, er
 		})
 		out = append(out, copied...)
 	}
-	return out, nil
+	return out, newer, nil
 }
 
 // asAdopted is rows as they read once adopted is recorded: each row converted

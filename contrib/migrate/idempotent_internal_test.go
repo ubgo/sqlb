@@ -98,7 +98,7 @@ func TestIdempotent_DerivesAndLeavesTheStateAlone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cs, _, _ := statementChanges(owned{c: Contribution{Owner: "acme/orders"}, statements: []ownedStatement{{s: s, script: st, rows: rows}}}, nil, nil, nil)
+		cs, _, _ := statementChanges(owned{c: Contribution{Owner: "acme/orders"}, statements: []ownedStatement{{s: s, script: st, rows: rows}}}, nil, nil, nil, nil)
 		return cs
 	}
 	a, b := plan(base), plan(marked)

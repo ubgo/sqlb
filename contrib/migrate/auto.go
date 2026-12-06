@@ -421,10 +421,10 @@ func validLegacy(legacy []LegacyLedger, l Ledger, owners []owned) error {
 	for _, o := range owners {
 		contributed[o.c.Owner] = true
 	}
+	if err := validLegacyLedgers(legacy, l.table.Name); err != nil {
+		return err
+	}
 	for _, f := range legacy {
-		if err := f.valid(l.table.Name); err != nil {
-			return err
-		}
 		if !contributed[f.Owner] {
 			return fmt.Errorf("%w: %s: Config.Legacy names an owner no contribution has, so its rows would be adopted under an owner no run judges", errBadLegacyLedger, f.Owner)
 		}
@@ -733,18 +733,26 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	// history is the ledger as it reads once the owner's legacy ledgers are
 	// adopted: what the owner is judged by before Auto has adopted them.
 	history := rows
+	// legacyNewer is every row of an old ledger table LegacyLedger.Known
+	// does not list, left in that table: what a newer release ran.
+	var legacyNewer []AppliedMigration
 	if legacy := s.legacy(o); len(legacy) > 0 {
 		sources, err := s.ledger.readLegacy(ctx, q, legacy)
 		if err != nil {
 			return ownerPlan{}, err
 		}
-		if p.adopting, p.stop = adoption(rows, sources); p.stop == nil {
+		if p.adopting, legacyNewer, p.stop = adoption(rows, sources); p.stop == nil {
 			history = asAdopted(rows, p.adopting)
 		}
 	}
 	listed := map[string]bool{}
 	for _, m := range o.c.Migrations {
 		listed[m.Name] = true
+	}
+	for _, r := range legacyNewer {
+		if listed[r.Name] && p.stop == nil {
+			p.stop = fmt.Errorf("%w: %s: migration %q is %s; Contribution.Migrations lists it, so Auto would run it again: add it to LegacyLedger.Known", errBadLegacyLedger, owner, r.Name, r.Detail)
+		}
 	}
 	// recorded is every migration the ledger says ran for the owner: its own
 	// rows, and the baseline rows adopting made or will make, which count as
@@ -763,6 +771,14 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 		case RowBaseline:
 			recorded[r.Name] = r
 		}
+	}
+	for _, r := range legacyNewer {
+		if !listed[r.Name] {
+			p.unknown = append(p.unknown, r)
+		}
+	}
+	if len(legacyNewer) > 0 {
+		slices.SortStableFunc(p.unknown, func(a, b AppliedMigration) int { return a.AppliedAt.Compare(b.AppliedAt) })
 	}
 	judged, stop := judgeOwner(owner, rows, o.c.Generation, s.cfg.Newer)
 	p.judged = judged
@@ -822,7 +838,7 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	p.renames = renames.changes
 	// The owner's statements and steps run after its tables, in the order
 	// written, so a backfill finds the columns it fills.
-	stmts, changed, stmtFindings := statementChanges(o, p.rows, recorded, p.migrations)
+	stmts, changed, stmtFindings := statementChanges(o, p.rows, recorded, p.migrations, knownOf(s.legacy(o))[owner])
 	changes = append(changes, stmts...)
 	p.changed = append(p.changed, changed...)
 	findings = append(findings, stmtFindings...)

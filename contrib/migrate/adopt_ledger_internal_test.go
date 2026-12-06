@@ -122,7 +122,7 @@ func TestAdoption_JudgesWithoutReadingOrWriting(t *testing.T) {
 		{Owner: "acme/notes", Name: "0001_notes", Checksum: "n1", AppliedAt: day(1), Kind: RowBaseline, Seq: 3},
 	}
 	inPlace := legacySource{f: LegacyLedger{Owner: "acme/shop"}}
-	got, err := adoption(rows, []legacySource{inPlace, inPlace})
+	got, _, err := adoption(rows, []legacySource{inPlace, inPlace})
 	want := []AdoptedRow{
 		{Owner: "acme/shop", Name: "0001_widgets", Checksum: "c1", AppliedAt: day(1)},
 		{Owner: "acme/shop", Name: "0002_orders", Checksum: "c2", AppliedAt: day(2)},
@@ -142,7 +142,7 @@ func TestAdoption_JudgesWithoutReadingOrWriting(t *testing.T) {
 	second := legacySource{f: LegacyLedger{Table: "notes_archive", Owner: "acme/notes"}, rows: []LegacyRow{
 		{Owner: "acme/notes", Name: "0002_b", Checksum: "n2", AppliedAt: at(2)},
 	}}
-	got, err = adoption(rows, []legacySource{table, second})
+	got, _, err = adoption(rows, []legacySource{table, second})
 	from := func(name, sum string, d int) AdoptedRow {
 		return AdoptedRow{Owner: "acme/notes", Name: name, Checksum: sum, AppliedAt: day(d), From: "notes_migrations"}
 	}
@@ -152,16 +152,16 @@ func TestAdoption_JudgesWithoutReadingOrWriting(t *testing.T) {
 	}
 
 	changed := legacySource{f: table.f, rows: []LegacyRow{{Owner: "acme/notes", Name: "0001_notes", Checksum: "n1-edited", AppliedAt: at(1)}}}
-	if got, err := adoption(rows, []legacySource{table, changed}); !errors.Is(err, ErrChecksumMismatch) || got != nil ||
+	if got, _, err := adoption(rows, []legacySource{table, changed}); !errors.Is(err, ErrChecksumMismatch) || got != nil ||
 		!strings.Contains(err.Error(), "acme/notes/0001_notes: the central ledger records checksum n1 and notes_migrations holds n1-edited") {
 		t.Errorf("a changed checksum: %+v %v", got, err)
 	}
 	errOld := errors.New("ran as another script")
 	refusing := legacySource{f: LegacyLedger{Table: "notes_migrations", Owner: "acme/notes", Translate: func(LegacyRow) (LegacyRow, error) { return LegacyRow{}, errOld }}, rows: table.rows}
-	if _, err := adoption(rows, []legacySource{refusing}); !errors.Is(err, errOld) {
+	if _, _, err := adoption(rows, []legacySource{refusing}); !errors.Is(err, errOld) {
 		t.Errorf("a Translate that refuses: %v", err)
 	}
-	if got, err := adoption(rows, []legacySource{{f: table.f}}); err != nil || len(got) != 0 {
+	if got, _, err := adoption(rows, []legacySource{{f: table.f}}); err != nil || len(got) != 0 {
 		t.Errorf("a table that is not there: %+v %v", got, err)
 	}
 }
