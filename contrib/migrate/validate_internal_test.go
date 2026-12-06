@@ -487,3 +487,26 @@ func TestInstall_IgnoresTheRunFields(t *testing.T) {
 		t.Fatalf("Install = %v, %v", s, err)
 	}
 }
+
+// TestInstall_ASerialKey pins that a table whose key is pg.Serial or
+// pg.BigSerial installs: Install validates the described table, and
+// schema.Table.Validate once listed every identity kind but serial, so
+// every module that declared its serial keys could plan and adopt them but
+// not render its install script.
+func TestInstall_ASerialKey(t *testing.T) {
+	small := sqlb.Table{Name: "tickets"}
+	c := Contribution{Owner: "acme/widgets", Tables: []Table{
+		pg.CreateTable(widgetsT).Column(ddl.Column(sqlb.Col[int64](widgetsT, "id")).As(pg.BigSerial[int64]())),
+		pg.CreateTable(small).Column(ddl.Column(sqlb.Col[int32](small, "id")).As(pg.Serial[int32]())),
+	}}
+	s, err := Install(c)
+	if err != nil || len(s) != 2 {
+		t.Fatalf("Install = %v, %v", s, err)
+	}
+	// Install orders tables by name: tickets, then widgets.
+	for i, want := range []string{`"id" serial NOT NULL`, `"id" bigserial NOT NULL`} {
+		if got := s[i].SQL; !strings.Contains(got, want) {
+			t.Errorf("statement %d = %q, want %s", i, got, want)
+		}
+	}
+}
