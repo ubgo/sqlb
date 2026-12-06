@@ -236,8 +236,9 @@ func TestExtend_RemovedPostgres(t *testing.T) {
 	emptyPlan(t, db, allowDrop(cfg), core, removed)
 }
 
-// TestExtend_RemovedSQLite is the same removal on SQLite, which drops nothing
-// in phase 1: the drop is refused with ErrNotInPhase1 and the column stays.
+// TestExtend_RemovedSQLite is the same removal on SQLite: the plugin's
+// retired column, which nothing else uses, is dropped by DROP COLUMN under
+// the plugin, and a second start drops nothing.
 func TestExtend_RemovedSQLite(t *testing.T) {
 	e := autoEngines()[render.DialectSQLite]
 	db := freshAutoDB(t, e, "xs")
@@ -249,12 +250,16 @@ func TestExtend_RemovedSQLite(t *testing.T) {
 	}
 	w := widgetsT("xs")
 	removed := migrate.Contribution{Owner: reviewsOwner, Generation: 2, Extend: []migrate.TableExtension{{Table: w}}, Retired: []migrate.Retirement{migrate.RetireColumn(w, "rating")}}
-	_, err := migrate.Auto(ctx, db, allowDrop(cfg), core, removed)
-	if !errors.Is(err, migrate.ErrNotInPhase1) {
-		t.Fatalf("a drop on SQLite: %v, want ErrNotInPhase1", err)
+	res, err := migrate.Auto(ctx, db, allowDrop(cfg), core, removed)
+	if err != nil || len(res.Applied) != 1 || res.Applied[0].Kind != migrate.ChangeDropColumn || res.Applied[0].Owner != reviewsOwner {
+		t.Fatalf("a drop on SQLite: applied\n%s%v", res.Applied.Text(), err)
 	}
-	if got := columnShape(t, e, db, "xs_widgets", "rating"); got != "not null 0" {
-		t.Errorf("the refused drop left %q", got)
+	if got := columnShape(t, e, db, "xs_widgets", "rating"); got != "" {
+		t.Errorf("the dropped column is still there: %q", got)
+	}
+	again, err := migrate.Auto(ctx, db, allowDrop(cfg), core, removed)
+	if err != nil || len(again.Applied) != 0 {
+		t.Errorf("a second start applied\n%s%v", again.Applied.Text(), err)
 	}
 }
 
