@@ -4,6 +4,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Added
+
+- `contrib/migrate`: `StatusOf` folds what `Inspect` read, one `OwnerStatus` per owner, into the one `Status` a start-up version gate reads, as `Ledger.Status` gives it for numbered migrations: `Unknown` is every hand-written migration the release does not list and every row of a higher generation, each once (a state row only when it is all a newer release wrote), `Applied`, `Pending` and `Changed` are named with their owner, and a refusal that is not about a newer database is its error. Every application that gates its start on its version had folded `[]OwnerStatus` itself, and the fold is easy to get wrong: an unknown migration of a later generation counted twice, a changed migration named without its owner ([Start-up gate](contrib/migrate/README.md#start-up-gate)).
+
 ## [0.1.6] - 2026-12-05
 
 `v0.1.6`, `contrib/migrate/v0.1.8` and `contrib/vet/v0.1.4`, released together: `contrib/migrate` and `contrib/vet` require `v0.1.6`.
