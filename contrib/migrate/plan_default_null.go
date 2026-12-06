@@ -17,8 +17,9 @@ import (
 	"github.com/ubgo/sqlb/schema"
 )
 
-// A column's default and its nullability are changed on Postgres only in
-// phase 1 (spec 7.4); SQLite and MySQL refuse them with ErrNotInPhase1.
+// A column's default and its nullability are changed on Postgres as below
+// (spec 7.4), and on SQLite by the table's rebuild (plan_sqlite.go), after
+// the same check for a NULL; MySQL refuses them with ErrNotInPhase1.
 //
 // A default is compared by meaning (catalog.CompareDefault). Two literals, or
 // a default on one side only, are judged, and a difference is SET DEFAULT or
@@ -52,7 +53,8 @@ import (
 // ErrColumnHoldsNull is a column declared NOT NULL that holds NULL in a row:
 // the change that would make it NOT NULL is refused before any statement of
 // it runs, and the error names the owner, the column and one such row by its
-// primary key (by ctid when the table has none). Fill the NULLs, or keep the
+// primary key (by ctid on Postgres, rowid on SQLite, when the table has
+// none). Fill the NULLs, or keep the
 // column nullable, then run again.
 var ErrColumnHoldsNull = errors.New("migrate: a column declared NOT NULL holds NULL")
 
@@ -144,6 +146,10 @@ func (p *planner) compareDefault(t schema.Table, c schema.Column, lc catalog.Col
 // text the table's CREATE TABLE writes after DEFAULT, so a table that is not
 // pg.CreateTable's builder gets the change too.
 func (p *planner) setDefault(t schema.Table, c schema.Column, cp string, k ChangeKind, what string) {
+	if p.engine == render.DialectSQLite {
+		p.needRebuild(k, cp, what, EffectAdditive, nil)
+		return
+	}
 	col := sqlb.Col[any](tableRef(t), c.Name)
 	clause := pg.DropDefault(col)
 	if k == ChangeSetDefault {
@@ -182,6 +188,14 @@ func (p *planner) compareNullability(t schema.Table, lt catalog.Table, c schema.
 		return
 	}
 	n := notNull{t: t, column: c.Name, check: notNullCheckName(t.Name, c.Name), d: p.cfg.Dialect}
+	if p.engine == render.DialectSQLite {
+		if nullable {
+			p.needRebuild(k, cp, what, EffectAdditive, nil)
+		} else {
+			p.needRebuild(k, cp, what, EffectBreaking, n.nullsCheck())
+		}
+		return
+	}
 	if nullable {
 		p.addNotNullStep(n, cp, k, EffectAdditive, k.String()+"; "+what, nil, func() (ddl.Script, error) { return n.dropNotNull(!lc.Nullable, leftover != "") })
 		return
@@ -296,7 +310,7 @@ func (n notNull) nullsCheck() func(context.Context, sqlb.DBTX) error {
 	table := tableRef(n.t).Qualified(n.d)
 	keys := n.t.PrimaryKey
 	if len(keys) == 0 {
-		keys = []string{"ctid"}
+		keys = []string{physicalRowID(n.d)}
 	}
 	texts := make([]string, len(keys))
 	for i, k := range keys {

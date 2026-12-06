@@ -52,11 +52,22 @@ const (
 // Widening judges a declared column's type against the live column's, on the
 // engine named by engine (a render.DialectName value): whether changing the
 // live type to the declared one keeps every value, against a closed table of
-// widenings that is Postgres's alone, the one engine a migration changes a
-// type on. Both types are parsed as [CompareType] parses them; a type the
-// table does not know, an array, or a pair of types that are already the same
-// is NotWidening.
+// widenings per engine. On Postgres both types are parsed as [CompareType]
+// parses them; a type the table does not know, an array, or a pair of types
+// that are already the same is NotWidening. On SQLite a value is stored by
+// the column's type affinity, not its spelling, so a change between two
+// spellings of one affinity (integer to bigint, varchar(20) to text) keeps
+// every value as it is, and anything else converts; SQLite changes a type
+// only by rebuilding the table, so a widening there is WidensWithRewrite.
+// MySQL has no table here and is NotWidening.
 func Widening(engine string, declared schema.Column, live Column) TypeWidening {
+	if engine == render.DialectSQLite {
+		spelling, ok := declaredSpelling(engine, declared)
+		if !ok || normaliseType(spelling) == normaliseType(live.Type) || SQLiteAffinity(spelling) != SQLiteAffinity(live.Type) {
+			return NotWidening
+		}
+		return WidensWithRewrite
+	}
 	if engine != render.DialectPostgres {
 		return NotWidening
 	}
@@ -83,6 +94,27 @@ func Widening(engine string, declared schema.Column, live Column) TypeWidening {
 		}
 	}
 	return NotWidening
+}
+
+// SQLiteAffinity is the type affinity SQLite gives a column declared with
+// the type spelling decl, by the five rules of its documentation
+// (https://www.sqlite.org/datatype3.html, 3.1), in their order: INTEGER when
+// it holds INT, TEXT for CHAR, CLOB or TEXT, BLOB for BLOB or no type, REAL
+// for REAL, FLOA or DOUB, and NUMERIC otherwise. It is how SQLite stores a
+// value, so two spellings with one affinity hold every value alike.
+func SQLiteAffinity(decl string) string {
+	u := strings.ToUpper(decl)
+	switch {
+	case strings.Contains(u, "INT"):
+		return "INTEGER"
+	case strings.Contains(u, "CHAR"), strings.Contains(u, "CLOB"), strings.Contains(u, "TEXT"):
+		return "TEXT"
+	case strings.Contains(u, "BLOB"), strings.TrimSpace(u) == "":
+		return "BLOB"
+	case strings.Contains(u, "REAL"), strings.Contains(u, "FLOA"), strings.Contains(u, "DOUB"):
+		return "REAL"
+	}
+	return "NUMERIC"
 }
 
 // The names of the types the widening table speaks of, as format_type

@@ -615,8 +615,9 @@ func (s *session) plans(ctx context.Context) (runPlan, error) {
 }
 
 // snapshot runs fn with what a plan reads from: on Postgres a REPEATABLE
-// READ transaction on the run's connection, always rolled back; on SQLite
-// and MySQL the connection itself.
+// READ transaction on the run's connection, on SQLite a deferred read
+// transaction there, both always rolled back; on MySQL the connection
+// itself.
 //
 // A plan is many statements: the ledger, the owner's last state, the
 // catalogue's columns, then its indexes, keys and checks, then the engine's
@@ -633,15 +634,23 @@ func (s *session) plans(ctx context.Context) (runPlan, error) {
 // leave nothing, the probes canonicalise makes included, so a dry run and a
 // read-only gate read this way too.
 //
-// SQLite and MySQL read as before: their default locks are plain Lockers,
-// held for the whole run, so Auto plans there with no other run changing the
-// catalogue, and MySQL commits each DDL statement on its own, which no read
-// transaction could make atomic.
+// On SQLite a transaction's first read takes its snapshot: in WAL mode every
+// later read of it sees the file as that moment left it while another
+// connection commits beside it, and in a rollback journal its read lock keeps
+// every writer from committing until it ends. A plan beside a running Auto,
+// a PlanDB, Check or Inspect that takes no lock, therefore never reads a
+// table half rebuilt or half altered. MySQL reads as before: it commits each
+// DDL statement on its own, which no read transaction could make atomic.
 func (s *session) snapshot(ctx context.Context, fn func(q execQuerier) error) (err error) {
-	if render.DialectName(s.cfg.Dialect) != render.DialectPostgres {
+	var opts *sql.TxOptions
+	switch render.DialectName(s.cfg.Dialect) {
+	case render.DialectPostgres:
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
+	case render.DialectSQLite:
+	default:
 		return fn(s.conn)
 	}
-	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	tx, err := s.conn.BeginTx(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("migrate: a snapshot to plan from: %w", err)
 	}

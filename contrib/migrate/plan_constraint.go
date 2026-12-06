@@ -13,8 +13,9 @@ import (
 	"github.com/ubgo/sqlb/schema"
 )
 
-// The foreign key and check changes, made on Postgres only in phase 1 (SQLite
-// and MySQL refuse them with ErrNotInPhase1). Adding a constraint checks every
+// The foreign key and check changes. SQLite makes them by the table's rebuild
+// (plan_sqlite.go), after the same check of the rows; MySQL refuses them with
+// ErrNotInPhase1. On Postgres adding a constraint checks every
 // row, and in one statement Postgres holds the table's strong lock for the
 // whole scan, so a declared constraint the database lacks arrives as two
 // changes, each in its own transaction (spec 7.4):
@@ -96,6 +97,10 @@ func (p *planner) planConstraint(c constraintChange) {
 	}
 	if c.kind == ChangeValidateConstraint {
 		p.validateConstraint(c, tableRef(c.t.desc), c.why)
+		return
+	}
+	if p.engine == render.DialectSQLite {
+		p.needRebuild(c.kind, c.path, c.why, EffectBreaking, p.rowsCheck(c))
 		return
 	}
 	pc, err := findPostgresConstraint(c.t.def, c.name)
@@ -258,8 +263,17 @@ func orphansCheck(d render.Dialect, table string, fk schema.ForeignKey) func(con
 // predicate is NULL, so a row the check lets through by NULL is left out, as
 // the server lets it through.
 func violationsQuery(d render.Dialect, table string, key []string, check schema.Check) string {
-	id := "CAST(ctid AS text)"
-	if len(key) > 0 {
+	id := "CAST(" + physicalRowID(d) + " AS text)"
+	switch {
+	case len(key) > 0 && render.DialectName(d) == render.DialectSQLite:
+		// SQLite has no row value cast to text, so the key is written as
+		// one: (7,a b).
+		texts := make([]string, len(key))
+		for i, c := range key {
+			texts[i] = "CAST(" + d.QuoteIdent(c) + " AS text)"
+		}
+		id = "'(' || " + strings.Join(texts, " || ',' || ") + " || ')'"
+	case len(key) > 0:
 		quoted := make([]string, len(key))
 		for i, c := range key {
 			quoted[i] = d.QuoteIdent(c)
@@ -282,12 +296,21 @@ func violationsCheck(d render.Dialect, table string, key []string, check schema.
 		if !found {
 			return nil
 		}
-		row := "the row at ctid " + values[0]
+		row := "the row at " + physicalRowID(d) + " " + values[0]
 		if len(key) > 0 {
 			row = "the row with " + cols(key) + " = " + values[0]
 		}
 		return fmt.Errorf("%w: check %q on %s: %s breaks %s; change such rows, then run again", ErrCheckViolated, check.Name, table, row, check.Expr)
 	}
+}
+
+// physicalRowID is the column that names a row of a table with no primary
+// key in a message: ctid on Postgres, rowid on SQLite.
+func physicalRowID(d render.Dialect) string {
+	if render.DialectName(d) == render.DialectSQLite {
+		return "rowid"
+	}
+	return "ctid"
 }
 
 // firstRow runs query on q and reads its first row of n text columns, and

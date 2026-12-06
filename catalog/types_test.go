@@ -92,7 +92,8 @@ func TestCompareType_PostgresPortableTypesAreTheirSpelling(t *testing.T) {
 // TestWidening_IsAClosedPostgresTable pins every widening a migration makes
 // without asking, with its cost, and the changes next to them that are not
 // one: a narrowing, a change of scale, an array, a type outside the table,
-// the same type, and any engine but Postgres.
+// the same type, MySQL, which has no table, and SQLite's one row, two
+// spellings of one affinity (TestWidening_SQLiteKeepsAnAffinity has the rest).
 func TestWidening_IsAClosedPostgresTable(t *testing.T) {
 	for _, c := range []struct {
 		engine         string
@@ -122,7 +123,7 @@ func TestWidening_IsAClosedPostgresTable(t *testing.T) {
 		{render.DialectPostgres, "text", "citext", catalog.NotWidening},
 		{render.DialectPostgres, "bigint", "text", catalog.NotWidening},
 		{render.DialectMySQL, "bigint", "int", catalog.NotWidening},
-		{render.DialectSQLite, "text", "varchar(20)", catalog.NotWidening},
+		{render.DialectSQLite, "text", "varchar(20)", catalog.WidensWithRewrite},
 	} {
 		live := catalog.Column{Type: c.live, ColumnType: c.live}
 		if got := catalog.Widening(c.engine, schema.Column{Raw: c.declared}, live); got != c.want {

@@ -41,6 +41,9 @@ type createCore[D render.Dialect] struct {
 	constraints []Constraint
 	clauses     []TableClause[D]
 	indexes     []CarriedIndex[D]
+	// under is the name the CREATE TABLE writes when it is not the table's
+	// own, set only by BuildUnder; every check is still made against table.
+	under expr.Table
 }
 
 func (c createCore[D]) derive() createCore[D] {
@@ -203,26 +206,56 @@ func (c *CreateTableReady[D]) CarriedIndexes() []CarriedIndex[D] { return slices
 // rebuild, relies on. Every value in it is a literal, so the Script carries
 // no arguments.
 func (c *CreateTableReady[D]) Build() (Script, error) {
-	if c.core.table.Name == "" {
+	return c.core.build()
+}
+
+// ErrUnderOwnName is returned by BuildUnder for a name that is the table's
+// own or empty: the statement is meant to create the table beside the one it
+// replaces, which a single schema cannot hold under one name.
+var ErrUnderOwnName = errors.New("sqlb/ddl: BuildUnder needs a name other than the table's own")
+
+// BuildUnder renders the statement as Build does, with one difference: the
+// CREATE TABLE creates the table named t instead of its own. It exists for a
+// table rebuild, which creates the declared table beside the old one, copies
+// the rows, drops the old one and renames the new one into its place, so the
+// table ends with exactly the definition its author declared. Every check
+// Build makes is still made against the declared table, so a column or
+// constraint of another table fails as it does there, and the statements
+// after the CREATE TABLE and the indexes it carries still name the declared
+// table: they are meant to run once t has been renamed to it. A name that is
+// empty or the table's own is ErrUnderOwnName.
+func (c *CreateTableReady[D]) BuildUnder(t expr.Table) (Script, error) {
+	if t.Name == "" || t.Name == c.core.table.Name && t.Schema == c.core.table.Schema {
+		return nil, ErrUnderOwnName
+	}
+	core := c.core
+	core.under = t
+	return core.build()
+}
+
+// build renders the statement, the CREATE TABLE under core.under when it is
+// set; Build and BuildUnder say what the Script holds.
+func (c createCore[D]) build() (Script, error) {
+	if c.table.Name == "" {
 		return nil, ErrZeroValue
 	}
-	if len(c.core.columns) == 0 {
+	if len(c.columns) == 0 {
 		return nil, ErrNoColumns
 	}
-	indexes, err := c.core.buildIndexes()
+	indexes, err := c.buildIndexes()
 	if err != nil {
 		return nil, err
 	}
-	a, err := inlineArgs(c.core.dialect)
+	a, err := inlineArgs(c.dialect)
 	if err != nil {
 		return nil, err
 	}
 	var b strings.Builder
-	c.core.write(&b, a)
+	c.write(&b, a)
 	if err := a.Err(); err != nil {
 		return nil, err
 	}
-	after := c.core.writeAfter(a)
+	after := c.writeAfter(a)
 	if err := a.Err(); err != nil {
 		return nil, err
 	}
@@ -273,7 +306,11 @@ func (c createCore[D]) write(b *strings.Builder, a *render.Args) {
 		b.WriteString(kwIfNotExists)
 		b.WriteString(sepSpace)
 	}
-	b.WriteString(c.table.Qualified(d))
+	written := c.table
+	if c.under.Name != "" {
+		written = c.under
+	}
+	b.WriteString(written.Qualified(d))
 	b.WriteString(sepSpace)
 	b.WriteString(parOpen)
 

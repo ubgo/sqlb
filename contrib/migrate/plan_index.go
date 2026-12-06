@@ -12,9 +12,10 @@ import (
 	"github.com/ubgo/sqlb/schema"
 )
 
-// The index changes, made on Postgres only in phase 1 (SQLite and MySQL
-// refuse them with ErrNotInPhase1). Each is rendered from the index's own
-// declaration (findPostgresIndex) and runs as one change:
+// The index changes. On SQLite a replaced index is dropped and built again in
+// one transaction (planSQLiteIndex); MySQL refuses them with ErrNotInPhase1.
+// On Postgres each is rendered from the index's own declaration
+// (findPostgresIndex) and runs as one change:
 //
 //   - add: the declared CREATE INDEX, or ALTER TABLE ... ADD CONSTRAINT for a
 //     UNIQUE constraint;
@@ -75,6 +76,10 @@ type indexChange struct {
 func (p *planner) planIndex(c indexChange) {
 	if changeEngines[c.kind].on(p.engine) != supportRuns {
 		p.notPlanned(c.kind, c.path, c.why)
+		return
+	}
+	if p.engine == render.DialectSQLite {
+		p.planSQLiteIndex(c)
 		return
 	}
 	ix, err := findPostgresIndex(c.t.def, c.name)

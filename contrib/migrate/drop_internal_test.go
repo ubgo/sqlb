@@ -9,6 +9,7 @@ import (
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/mysql"
 	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/schema"
 	"github.com/ubgo/sqlb/sqlite"
@@ -205,10 +206,10 @@ func TestPlanDrops_Concurrently(t *testing.T) {
 	}
 }
 
-// TestPlanDrops_NotInPhase1 refuses a drop on SQLite with ErrNotInPhase1.
+// TestPlanDrops_NotInPhase1 refuses a drop on MySQL with ErrNotInPhase1.
 func TestPlanDrops_NotInPhase1(t *testing.T) {
 	live := dropShop()
-	changes, findings := planDrops(sqlite.Dialect{}, []dropTarget{target(ChangeDropColumn, "widgets", "legacy")}, live)
+	changes, findings := planDrops(mysql.Dialect{}, []dropTarget{target(ChangeDropColumn, "widgets", "legacy")}, live)
 	if len(changes) != 0 || len(findings) != 1 || !errors.Is(findings[0].Err, ErrNotInPhase1) {
 		t.Errorf("want one ErrNotInPhase1 refusal:\n%s", dropText(changes, findings))
 	}
@@ -237,5 +238,27 @@ func TestRetiredTargets(t *testing.T) {
 	}
 	if got := dropTables(got); !slices.Equal(got, []string{"app.old", "widgets"}) {
 		t.Errorf("dropTables: %q", got)
+	}
+}
+
+// TestPlanDrops_SQLiteColumnInUseNeedsTheDeclaration drops a column on
+// SQLite: one an index and a check use is dropped only by rebuilding the
+// table from its declaration, refused without one, and a column nothing uses
+// by DROP COLUMN.
+func TestPlanDrops_SQLiteColumnInUseNeedsTheDeclaration(t *testing.T) {
+	live := dropShop()
+	// SQLite's catalogue reads no dependents.
+	lt := live.Tables["widgets"]
+	lt.Dependents = nil
+	live.Tables["widgets"] = lt
+	changes, findings := planDrops(sqlite.Dialect{}, []dropTarget{target(ChangeDropColumn, "widgets", "legacy")}, live)
+	if len(changes) != 0 || len(findings) != 1 || !strings.Contains(findings[0].Message, "sqlite.CreateTable builder") {
+		t.Errorf("want one refusal asking for the declaration:\n%s", dropText(changes, findings))
+	}
+	lt.Columns = append(lt.Columns, catalog.Column{Name: "spare", Type: "text", Nullable: true})
+	live.Tables["widgets"] = lt
+	changes, findings = planDrops(sqlite.Dialect{}, []dropTarget{target(ChangeDropColumn, "widgets", "spare")}, live)
+	if len(findings) != 0 || len(changes) != 1 || changes[0].rebuild != nil || !strings.Contains(changes[0].script[0].SQL, `DROP COLUMN "spare"`) {
+		t.Errorf("want one plain DROP COLUMN:\n%s", dropText(changes, findings))
 	}
 }

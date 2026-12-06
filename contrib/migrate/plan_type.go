@@ -15,8 +15,8 @@ import (
 	"github.com/ubgo/sqlb/schema"
 )
 
-// A column's type is changed only on Postgres in phase 1, and in one of two
-// ways (spec 7.4). A widening keeps every value, so it runs without asking:
+// A column's type is changed on Postgres, and on SQLite by the table's
+// rebuild (alterSQLiteType), in one of two ways (spec 7.4). A widening keeps every value, so it runs without asking:
 // catalog.Widening's closed table says which changes are one and whether the
 // server rewrites the table for it, integer to bigint, or changes only its
 // catalogue, a longer varchar. Any other change can lose or alter a value, so
@@ -43,6 +43,10 @@ func (p *planner) alterType(t ownedTable, c schema.Column, lc catalog.Column, lt
 	widening := catalog.Widening(p.engine, c, lc)
 	if widening == catalog.NotWidening && !p.cfg.AllowTypeChange {
 		p.refuse(cp, what+"; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change", nil)
+		return
+	}
+	if p.engine == render.DialectSQLite {
+		p.alterSQLiteType(c, lc, cp, what, widening)
 		return
 	}
 	if c.Collation == "" && lc.Collation != "" && lc.Collation != pgDefaultCollation {
@@ -153,5 +157,41 @@ func valuesConvert(table, column, spelling string) func(context.Context, sqlb.DB
 			return err
 		}
 		return fmt.Errorf("%w: the column holds %q, which is not a %s", ErrValueDoesNotConvert, bad, spelling)
+	}
+}
+
+// alterSQLiteType records the type change of column c, live lc, for the
+// table's rebuild. A widening, one affinity to another spelling of it, keeps
+// every stored value; any other change, allowed by Config.AllowTypeChange,
+// stores each value under the declared type's affinity, and is checked first
+// by sqliteValuesConvert.
+func (p *planner) alterSQLiteType(c schema.Column, lc catalog.Column, cp, what string, widening catalog.TypeWidening) {
+	if widening != catalog.NotWidening {
+		p.needRebuild(ChangeAlterType, cp, "widens, one affinity; "+what, EffectAdditive, nil)
+		return
+	}
+	spelling := declaredType(p.engine, c)
+	p.needRebuild(ChangeAlterType, cp, "converts every value, allowed by AllowTypeChange, each checked first; "+what, EffectBreaking,
+		sqliteValuesConvert(tableRef(p.tableBeingCompared).Qualified(p.cfg.Dialect), p.cfg.Dialect.QuoteIdent(c.Name), catalog.SQLiteAffinity(spelling), spelling))
+}
+
+// sqliteValuesConvert is the check of a SQLite type change that is not a
+// widening, run in the rebuild's transaction before it: one non-NULL value of
+// the column that does not survive the round trip through the declared
+// type's affinity, CAST to it and back to text, is refused with
+// ErrValueDoesNotConvert naming it. SQLite never refuses a value its column's
+// affinity cannot hold, it stores it as it is, so without this check text
+// that is not a number would stay text in an INTEGER column.
+func sqliteValuesConvert(table, column, affinity, spelling string) func(context.Context, sqlb.DBTX) error {
+	query := "SELECT CAST(" + column + " AS TEXT) FROM " + table + " WHERE " + column + " IS NOT NULL AND CAST(CAST(" + column + " AS " + affinity + ") AS TEXT) IS NOT CAST(" + column + " AS TEXT) LIMIT 1"
+	return func(ctx context.Context, q sqlb.DBTX) error {
+		values, found, err := firstRow(ctx, q, query, 1)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		return fmt.Errorf("%w: the column holds %q, which is not a %s", ErrValueDoesNotConvert, values[0], spelling)
 	}
 }

@@ -49,8 +49,9 @@ import (
 // is dropped by a plain DROP INDEX in the change's transaction, a brief lock
 // on the table under the change's lock_timeout, unless its retirement says
 // Concurrently, which makes it DROP INDEX CONCURRENTLY, run alone on
-// Config.Direct. Postgres only in phase 1: SQLite and MySQL refuse a drop with
-// ErrNotInPhase1.
+// Config.Direct. SQLite drops through sqliteChange (plan_sqlite.go), with its
+// own checks, since its catalogue reads no dependents; MySQL refuses a drop
+// with ErrNotInPhase1.
 
 // dropTarget is one retired object a run may drop.
 type dropTarget struct {
@@ -66,6 +67,10 @@ type dropTarget struct {
 	path string
 	// concurrently is an index whose drop runs CONCURRENTLY.
 	concurrently bool
+	// on is the owner's declared table the object is on, for a SQLite drop
+	// that rebuilds it; zero for a retired table, and for a table the owner
+	// does not declare.
+	on ownedTable
 }
 
 // dropKinds is the change that drops each kind of retired object, and
@@ -87,6 +92,11 @@ func retiredTargets(owners []owned) []dropTarget {
 			t := dropTarget{
 				owner: o.c.Owner, generation: int64(o.c.Generation), kind: dropKinds[r.kind],
 				table: r.table, name: r.name, path: retirementPath(r), concurrently: r.concurrently,
+			}
+			for _, ot := range o.tables {
+				if r.kind != kindTable && ot.desc.Schema == r.table.Schema && ot.desc.Name == r.table.Name {
+					t.on = ot
+				}
 			}
 			if i, ok := at[t.path]; ok {
 				out[i].concurrently = out[i].concurrently || t.concurrently
@@ -309,8 +319,12 @@ func (g dropped) covers(d catalog.Dependent) bool {
 	return g.tables[d.Table] || g.objects[d.Table+" "+d.Name]
 }
 
-// change is the change that drops the target from lt, on Postgres.
+// change is the change that drops the target from lt, on Postgres, or on
+// SQLite through sqliteChange.
 func (t dropTarget) change(d render.Dialect, lt catalog.Table) (change, error) {
+	if render.DialectName(d) == render.DialectSQLite {
+		return t.sqliteChange(d, lt)
+	}
 	var script ddl.Script
 	var err error
 	detail := t.kind.String()

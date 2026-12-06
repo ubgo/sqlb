@@ -72,7 +72,15 @@ change: add column table "widgets" column "token" [additive] "add column" locks 
     ALTER TABLE "widgets" ADD COLUMN "token" TEXT NOT NULL DEFAULT (lower('X'))
 
 == add a column with an expression default (sqlite)
-finding: refused acme/widgets: table "widgets" column "token": add column on sqlite: sqlb/ddl: this dialect cannot add a column with an expression default: token; SQLite adds such a column only by rebuilding the table, which is not made in phase 1 [migrate: this change is not made on this engine in phase 1]
+change: add column table "widgets" column "token" [additive, rewrites] "rebuilds the table from its declaration: add column table \"widgets\" column \"token\" (SQLite's ADD COLUMN cannot add it: sqlb/ddl: this dialect cannot add a column with an expression default: token)" locks "widgets"
+    PRAGMA foreign_keys = OFF
+    CREATE TABLE "widgets_sqlb_new" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, "token" TEXT NOT NULL DEFAULT (lower('X')), PRIMARY KEY ("id"))
+    INSERT INTO "widgets_sqlb_new" ("id", "name") SELECT "widgets"."id", "widgets"."name" FROM "widgets"
+    DROP TABLE "widgets"
+    ALTER TABLE "widgets_sqlb_new" RENAME TO "widgets"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+    PRAGMA foreign_key_check
+    PRAGMA foreign_keys = ON
 
 == add a column with an expression default (mysql)
 change: add column table "widgets" column "token" [additive, rewrites] "add column, rewrites the table: MySQL copies the table for an expression default" locks `widgets`
@@ -118,7 +126,7 @@ finding: refused acme/widgets: table "widgets" column "id": adopting it, the dat
 finding: refused acme/widgets: table "widgets" column "id": type: live text, declared bigint; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change
 
 == a recorded column whose type changed (sqlite)
-finding: refused acme/widgets: table "widgets" column "id": alter type (type: live text, declared integer) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+finding: refused acme/widgets: table "widgets" column "id": type: live text, declared integer; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change
 
 == a recorded column whose type changed (mysql)
 finding: refused acme/widgets: table "widgets" column "id": alter type (type: live text, declared bigint) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
@@ -168,8 +176,15 @@ change: set default table "widgets" column "sku" [additive] "set default; defaul
     ALTER TABLE "widgets" ALTER COLUMN "sku" SET DEFAULT ('')
 
 == a recorded column whose nullability and default changed (sqlite)
-finding: refused acme/widgets: table "widgets" column "sku": set not null (nullability: live NULL, declared NOT NULL) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
-finding: refused acme/widgets: table "widgets" column "sku": set default (default: live none, declared '') is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: set not null table "widgets" [breaking, rewrites] "rebuilds the table from its declaration: set not null table \"widgets\" column \"sku\" (nullability: live NULL, declared NOT NULL); set default table \"widgets\" column \"sku\" (default: live none, declared '')" locks "widgets" (data check)
+    PRAGMA foreign_keys = OFF
+    CREATE TABLE "widgets_sqlb_new" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, "sku" TEXT NOT NULL DEFAULT '', PRIMARY KEY ("id"))
+    INSERT INTO "widgets_sqlb_new" ("id", "name", "sku") SELECT "widgets"."id", "widgets"."name", "widgets"."sku" FROM "widgets"
+    DROP TABLE "widgets"
+    ALTER TABLE "widgets_sqlb_new" RENAME TO "widgets"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+    PRAGMA foreign_key_check
+    PRAGMA foreign_keys = ON
 
 == a recorded column whose nullability and default changed (mysql)
 finding: refused acme/widgets: table "widgets" column "sku": set not null (nullability: live NULL, declared NOT NULL) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
@@ -180,7 +195,15 @@ change: drop default table "widgets" column "sku" [additive] "drop default; defa
     ALTER TABLE "widgets" ALTER COLUMN "sku" DROP DEFAULT
 
 == a recorded literal default dropped (sqlite)
-finding: refused acme/widgets: table "widgets" column "sku": drop default (default: live 'x', declared none) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: drop default table "widgets" column "sku" [additive, rewrites] "rebuilds the table from its declaration: drop default table \"widgets\" column \"sku\" (default: live 'x', declared none)" locks "widgets"
+    PRAGMA foreign_keys = OFF
+    CREATE TABLE "widgets_sqlb_new" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, "sku" TEXT NOT NULL, PRIMARY KEY ("id"))
+    INSERT INTO "widgets_sqlb_new" ("id", "name", "sku") SELECT "widgets"."id", "widgets"."name", "widgets"."sku" FROM "widgets"
+    DROP TABLE "widgets"
+    ALTER TABLE "widgets_sqlb_new" RENAME TO "widgets"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+    PRAGMA foreign_key_check
+    PRAGMA foreign_keys = ON
 
 == a recorded literal default dropped (mysql)
 finding: refused acme/widgets: table "widgets" column "sku": drop default (default: live 'x', declared none) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
@@ -190,7 +213,15 @@ change: drop not null table "widgets" column "color" [additive] "drop not null; 
     ALTER TABLE "widgets" ALTER COLUMN "color" DROP NOT NULL
 
 == a recorded column made nullable (sqlite)
-finding: refused acme/widgets: table "widgets" column "color": drop not null (nullability: live NOT NULL, declared NULL) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: drop not null table "widgets" column "color" [additive, rewrites] "rebuilds the table from its declaration: drop not null table \"widgets\" column \"color\" (nullability: live NOT NULL, declared NULL)" locks "widgets"
+    PRAGMA foreign_keys = OFF
+    CREATE TABLE "widgets_sqlb_new" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, "color" TEXT, PRIMARY KEY ("id"))
+    INSERT INTO "widgets_sqlb_new" ("id", "name", "color") SELECT "widgets"."id", "widgets"."name", "widgets"."color" FROM "widgets"
+    DROP TABLE "widgets"
+    ALTER TABLE "widgets_sqlb_new" RENAME TO "widgets"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+    PRAGMA foreign_key_check
+    PRAGMA foreign_keys = ON
 
 == a recorded column made nullable (mysql)
 finding: refused acme/widgets: table "widgets" column "color": drop not null (nullability: live NOT NULL, declared NULL) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
@@ -242,6 +273,7 @@ finding: acme/widgets: table "widgets" column "legacy": retired; left in place, 
 finding: acme/widgets: table "widgets" column "notes": the database has this column and no definition declares it; left in place
 finding: acme/widgets: table "widgets" index "widgets_by_legacy": the database has this index and no definition declares it; left in place
 finding: acme/widgets: table "widgets" foreign_key "on (legacy)": the database has a foreign key (legacy) to main.widgets and no definition declares it; left in place
+finding: acme/widgets: table "widgets" check "widgets_name_ok": the database has this check and no definition declares it; left in place
 
 == undeclared objects: reported and left in place (mysql)
 finding: acme/widgets: table "widgets" column "legacy": retired; left in place, since Config.AllowDrop is not set
@@ -330,7 +362,8 @@ change: rename column table "widgets" column "color" [breaking] "rename column f
     ALTER TABLE "widgets" RENAME COLUMN "colour" TO "color"
 
 == a renamed column whose old name the database has (sqlite)
-finding: refused acme/widgets: table "widgets" column "color": rename column (the database has it as "colour") is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: rename column table "widgets" column "color" [breaking] "rename column from \"colour\"; breaking: a release from before it still uses \"colour\"" locks "widgets"
+    ALTER TABLE "widgets" RENAME COLUMN "colour" TO "color"
 
 == a renamed column whose old name the database has (mysql)
 finding: refused acme/widgets: table "widgets" column "color": rename column (the database has it as "colour") is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
@@ -453,7 +486,14 @@ change: validate constraint table "orders" foreign_key "orders_widget_fk" [addit
     ALTER TABLE "orders" VALIDATE CONSTRAINT "orders_widget_fk"
 
 == a missing foreign key: added NOT VALID, then validated, both checked for orphans (sqlite)
-finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": add foreign key (the database does not have it) is not made on sqlite in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: add foreign key table "orders" foreign_key "orders_widget_fk" [breaking, rewrites] "rebuilds the table from its declaration: add foreign key table \"orders\" foreign_key \"orders_widget_fk\" (the database does not have it)" locks "orders" (data check)
+    PRAGMA foreign_keys = OFF
+    CREATE TABLE "orders_sqlb_new" ("id" INTEGER NOT NULL, "widget_id" INTEGER NOT NULL, PRIMARY KEY ("id"), CONSTRAINT "orders_widget_fk" FOREIGN KEY ("widget_id") REFERENCES "widgets" ("id"))
+    INSERT INTO "orders_sqlb_new" ("id", "widget_id") SELECT "orders"."id", "orders"."widget_id" FROM "orders"
+    DROP TABLE "orders"
+    ALTER TABLE "orders_sqlb_new" RENAME TO "orders"
+    PRAGMA foreign_key_check
+    PRAGMA foreign_keys = ON
 
 == a missing foreign key: added NOT VALID, then validated, both checked for orphans (mysql)
 finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": add foreign key (the database does not have it) is not made on mysql in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]

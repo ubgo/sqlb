@@ -58,6 +58,9 @@ type change struct {
 	// the change, holding its strongest lock throughout, which a plan says
 	// beside the change; detail says why.
 	rewrites bool
+	// rebuild is set for a SQLite table rebuild, which the runner applies
+	// its own way (runner_sqlite.go); nil for every other change.
+	rebuild *rebuildSpec
 	// state is a RowState change's canonical encoding of the owner's
 	// definitions, written to the row's state column and checksummed for
 	// its checksum; empty for every other kind.
@@ -73,9 +76,9 @@ type change struct {
 	// checksum; zero for every other kind.
 	version int
 	// step runs after the script, where the script runs: a RowStep change's
-	// Go function, or a created extension's check that its version is not
-	// below the declared one, which fails the change; nil for every other
-	// kind.
+	// Go function, a created extension's check that its version is not
+	// below the declared one, or a SQLite drop's check that every view still
+	// prepares, each of which fails the change; nil for every other kind.
 	step StepFunc
 	// replaces is true for an OnChange statement that ran before and runs
 	// again, and for an extension created before and dropped since: its row

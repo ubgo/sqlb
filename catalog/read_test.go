@@ -124,6 +124,7 @@ const (
 	ltIndexInfo  = "pragma_index_xinfo"
 	ltIndexSQL   = "sqlite_master"
 	ltFKs        = "pragma_foreign_key_list"
+	ltTableSQL   = "type = 'table' AND name = ?"
 )
 
 // TestRead_Postgres runs the Postgres reader on canned rows: a name given bare
@@ -367,6 +368,8 @@ func TestRead_SQLite(t *testing.T) {
 			{int64(0), "widgets", "widget_sku", nil, "CASCADE", "NO ACTION"},
 		}},
 		fakeQuery{match: ltPK, args: []any{"makers"}, cols: []string{"name"}, rows: [][]driver.Value{{"code"}}},
+		fakeQuery{match: ltTableSQL, args: []any{"widgets"}, cols: []string{"sql"}, rows: [][]driver.Value{{`CREATE TABLE widgets (sku TEXT, shop TEXT, name TEXT NOT NULL DEFAULT 'unnamed', CONSTRAINT "widgets_named" CHECK (name <> ''), PRIMARY KEY (shop, sku))`}}},
+		fakeQuery{match: ltTableSQL, args: []any{"orders"}, cols: []string{"sql"}, rows: [][]driver.Value{{`CREATE TABLE orders (id TEXT PRIMARY KEY) STRICT`}}},
 	)
 	f := &faultDB{queries: qs}
 	snap, err := catalog.Read(context.Background(), f.open(), sqlite.Dialect{}, []string{"widgets", "main.orders", "gone", "aux.widgets"})
@@ -388,6 +391,9 @@ func TestRead_SQLite(t *testing.T) {
 	}
 	if want := []schema.EngineIndexRef{{Name: "widgets_lower"}}; !reflect.DeepEqual(w.EngineIndexes, want) || w.EstimatedRows != -1 {
 		t.Fatalf("widgets: engine indexes %+v, estimate %d", w.EngineIndexes, w.EstimatedRows)
+	}
+	if want := []schema.Check{{Name: "widgets_named", Expr: "name <> ''"}}; !reflect.DeepEqual(w.Checks, want) {
+		t.Fatalf("widgets checks, read from its CREATE TABLE: %+v", w.Checks)
 	}
 	o := snap.Tables["main.orders"]
 	if o.Columns[0].Nullable {
