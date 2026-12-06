@@ -186,6 +186,7 @@ var engineClauses = map[string]clauseCase{
 	"mysql.ForeignKey":              {sample: mysql.ForeignKey(ecMyCon, mysql.RefPair(ecID, ecID))},
 	"mysql.References":              {sample: mysql.References(ecID, ecID)},
 	"mysql.Check":                   {sample: mysql.Check(ecMyCon, sqlb.Greater(ecID, 0))},
+	"mysql.CheckOf":                 {sample: mysql.CheckOf(ddl.Check(ecMyCon, sqlb.Greater(ecID, 0)))},
 	"mysql.AutoIncrement":           {sample: mysql.AutoIncrement(ecID)},
 	"mysql.GeneratedStored":         {sample: mysql.GeneratedStored(ecID, ecID)},
 	"mysql.GeneratedVirtual":        {sample: mysql.GeneratedVirtual(ecID, ecID)},
