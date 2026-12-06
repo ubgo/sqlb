@@ -79,8 +79,10 @@ const (
 	// status printed what they read, drift found no difference.
 	ExitOK = 0
 	// ExitDifference is drift finding a difference, or status --strict
-	// finding an owner behind this release (changes pending, legacy rows to
-	// adopt) or ahead of it (the database newer).
+	// finding an owner behind this release (changes pending) or ahead of it
+	// (the database newer). Legacy rows to adopt and statements to record
+	// without running are not behind: apply writes only their ledger rows,
+	// so status --strict judges a database as migrate.Check does.
 	ExitDifference = 1
 	// ExitRefused is a run refused, with nothing of the refused owner
 	// changed: a command line Main cannot run (an unknown command or flag,
@@ -162,7 +164,7 @@ const usage = `usage: migrate <command> [flags]
 commands:
   plan     print the changes apply would make; nothing is applied
   sql      print the plan as plain SQL, for a person to read or run
-  status   print how each owner stands: generations, rows, legacy rows to adopt, pending changes
+  status   print how each owner stands: generations, rows, legacy rows to adopt, statements to record, pending changes
   drift    print what the database has that no definition declares, or has otherwise
   apply    bring the database to the definitions, adopting legacy ledgers first
 
@@ -177,11 +179,11 @@ flags:
   --ledger-schema NAME   the ledger table's schema, Postgres and MySQL (default the application's)
   --lock-wait DURATION   how long apply waits for the migration lock; negative tries once (apply)
   --lock-timeout DURATION  how long each change waits for a table's lock (apply)
-  --strict               exit 1 when an owner is behind or ahead of this release (status)
+  --strict               exit 1 when an owner has changes pending or is ahead of this release (status)
 
 exit codes:
   0  done, or nothing to do
-  1  drift found a difference, or status --strict found an owner behind or ahead
+  1  drift found a difference, or status --strict found changes pending or an owner ahead
   2  refused: the command line, the definitions, the plan or the data; nothing of that owner changed
   3  locked: another process holds the migration lock, or a table's lock was not taken in time
   4  a database error

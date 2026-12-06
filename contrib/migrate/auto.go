@@ -282,6 +282,12 @@ func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Resu
 // against the catalogue as it will read once they ran; Auto runs the renames
 // and plans the owner again, so a check or predicate that names a renamed
 // column is compared there as the engine reprints it.
+// Like the state row, a Once statement Auto would record without running,
+// because a hand-written migration the ledger records (or will once the
+// owner's legacy ledgers are adopted) did its work (DoneBy, IsMigration), is
+// not in the plan: it writes only its ledger row, so the plan of a database
+// that needs nothing else is empty. OwnerStatus.Recording lists it, and Auto
+// still writes it and lists it in Result.Applied.
 // It returns the error Auto would stop with: ErrRefused (an extension refused
 // among them), ErrNewerDatabase,
 // ErrUnknownMigration or the error adopting its legacy ledgers would stop
@@ -315,8 +321,12 @@ func PlanDB(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Ch
 // which fails with ErrPending, listing the changes, when the database is
 // behind this release's definitions, and with PlanDB's error when Auto would
 // refuse. A database a newer release migrated additively passes, as Auto
-// would start on it. A state row Auto would write and no change beside it is
-// not pending: the schema is already what this release needs.
+// would start on it. A row Auto would write and no change beside it is not
+// pending: the state row, a legacy ledger's row to adopt
+// (OwnerStatus.Adopting) and a statement recorded without running
+// (OwnerStatus.Recording) each leave the schema and the data as they are, so
+// a start-up gate run before the first Auto passes on the database the last
+// numbered release migrated.
 func Check(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) error {
 	changes, err := PlanDB(ctx, db, cfg, cs...)
 	if err != nil {
@@ -590,7 +600,9 @@ func (s *session) dryRun(ctx context.Context, res *Result) error {
 		for _, a := range p.adopting {
 			s.report.wouldAdopt(ctx, a)
 		}
-		for _, c := range p.pending() {
+		// Every change Auto would report as applied, a statement recorded
+		// without running among them, in the order it would apply them.
+		for _, c := range p.written(func(change) bool { return true }) {
 			s.report.planned(ctx, c)
 		}
 	}
@@ -827,7 +839,11 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	if len(legacyNewer) > 0 {
 		slices.SortStableFunc(p.unknown, func(a, b AppliedMigration) int { return a.AppliedAt.Compare(b.AppliedAt) })
 	}
-	judged, stop := judgeOwner(owner, rows, o.c.Generation, s.cfg.Newer)
+	// The generation is judged by the same history: an adopted row carries
+	// no generation (copied) or keeps its own (in place), so the answer is
+	// the one Auto gets after adopting, read from the one view every
+	// judgement of the plan reads.
+	judged, stop := judgeOwner(owner, history, o.c.Generation, s.cfg.Newer)
 	p.judged = judged
 	if p.stop == nil {
 		p.stop = stop
@@ -968,13 +984,31 @@ func (p ownerPlan) behind() OwnerBehind {
 	return OwnerBehind{Owner: p.o.c.Owner, Generation: p.o.c.Generation, Recorded: p.judged.recorded, Breaking: p.judged.breaking, Unknown: p.unknown}
 }
 
-// pending is what Auto would apply for the owner, the hand-written
-// migrations first, then the renames, without the state row.
+// pending is what the database lacks that Auto would apply for the owner,
+// the hand-written migrations first, then the renames, without the state row
+// and without a statement recorded without running (recording): what PlanDB,
+// Check, OwnerStatus.Pending and StatusOf count. Both left out only write a
+// ledger row, so a database that needs nothing else is not behind.
 func (p ownerPlan) pending() Changes {
+	return p.written(func(c change) bool { return !c.recordOnly() })
+}
+
+// recording is every statement Auto would record for the owner without
+// running it, because the ledger records the migration that did its work, or
+// will once the owner's legacy ledgers are adopted (change.recordOnly):
+// OwnerStatus.Recording.
+func (p ownerPlan) recording() Changes {
+	return p.written(change.recordOnly)
+}
+
+// written is every change of the plan but the state row that keep accepts,
+// in the order Auto applies them: the one walk pending and recording share,
+// so a change is in exactly one of them.
+func (p ownerPlan) written(keep func(change) bool) Changes {
 	out := Changes{}
 	for _, cs := range [][]change{p.migrations, p.renames, p.changes} {
 		for _, c := range cs {
-			if c.kind != RowState {
+			if c.kind != RowState && keep(c) {
 				out = append(out, c.export())
 			}
 		}
@@ -987,7 +1021,7 @@ func (p ownerPlan) status() OwnerStatus {
 	return OwnerStatus{
 		Owner: p.o.c.Owner, Generation: p.o.c.Generation, Recorded: p.judged.recorded,
 		Newer: p.older, Breaking: p.judged.breaking, Unknown: p.unknown,
-		Applied: p.rows, Adopting: p.adopting, Changed: p.changed, Pending: p.pending(), Findings: p.findings, Refusal: p.stop,
+		Applied: p.rows, Adopting: p.adopting, Changed: p.changed, Pending: p.pending(), Recording: p.recording(), Findings: p.findings, Refusal: p.stop,
 	}
 }
 

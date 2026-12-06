@@ -339,7 +339,7 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 		name, detail = c.name, ""
 	case RowStatement:
 		name = statementRowName(c.name)
-		if c.doneBy != "" {
+		if c.recordOnly() {
 			sum = Checksum(c.text)
 		}
 	case RowStep:

@@ -116,13 +116,18 @@ func TestDoneBy_AdoptedInTheSameRun(t *testing.T) {
 	release := centsShop(2, "0006_prices_in_cents")
 
 	// Before the adoption the plan already counts the row as baseline, so
-	// the gate sees a statement recorded without running, and no SQL.
-	plan, err := migrate.PlanDB(ctx, db, legacyShop, release)
-	if err != nil {
-		t.Fatal(err)
+	// the statement is one Auto records without running: only a ledger row,
+	// which the plan and the gate leave out and Inspect lists as recording.
+	if plan := planText(t, db, legacyShop, release); plan != "nothing to apply\n" {
+		t.Fatalf("the plan:\n%s", plan)
 	}
-	if len(plan) != 1 || plan[0].Object != `statement "prices_in_cents"` || plan[0].Detail != `done by migration "0006_prices_in_cents", recorded without running` || len(plan.SQL()) != 0 {
-		t.Fatalf("the plan:\n%s", plan.Text())
+	if err := migrate.Check(ctx, db, legacyShop, release); err != nil {
+		t.Fatalf("Check before the switch: %v", err)
+	}
+	statuses, err := migrate.Inspect(ctx, db, legacyShop, release)
+	if err != nil || len(statuses[0].Pending) != 0 || len(statuses[0].Recording) != 1 || statuses[0].Recording[0].Object != `statement "prices_in_cents"` ||
+		statuses[0].Recording[0].Detail != `done by migration "0006_prices_in_cents", recorded without running` || len(statuses[0].Recording.SQL()) != 0 {
+		t.Fatalf("Inspect before the switch: %+v: %v", statuses, err)
 	}
 
 	res, err := migrate.Auto(ctx, db, legacyShop, release)
@@ -256,8 +261,9 @@ func TestDoneBy_ANameTheHistoryLacksIsRefused(t *testing.T) {
 // its own, shop_migrations, whose rows Auto copies into the central ledger
 // as baseline rows. Before anything is copied the central ledger records
 // none of the shop's migrations, so only the rows adoption will make can say
-// the sixth migration ran: the plan and the gate count them, and the run
-// records the statement without running it.
+// the sixth migration ran: the status counts them, listing the statement as
+// recording and nothing as pending, the gate passes, and the run records the
+// statement without running it.
 func TestDoneBy_CountsWhatAdoptionWillCopy(t *testing.T) {
 	db := migratetest.Postgres(t, openPGX, os.Getenv("SQLB_PG_DSN"))
 	ctx := t.Context()
@@ -271,12 +277,15 @@ func TestDoneBy_CountsWhatAdoptionWillCopy(t *testing.T) {
 
 	cfg := migrate.Config{Dialect: pg.Dialect{}, Clock: fixedClock, Legacy: []migrate.LegacyLedger{{Table: "shop_migrations", Owner: shopOwner}}}
 	release := centsShop(2, "0006_prices_in_cents")
-	plan, err := migrate.PlanDB(ctx, db, cfg, release)
-	if err != nil || len(plan) != 1 || plan[0].Detail != `done by migration "0006_prices_in_cents", recorded without running` {
-		t.Fatalf("the plan before the copy:\n%s: %v", plan.Text(), err)
+	statuses, err := migrate.Inspect(ctx, db, cfg, release)
+	if err != nil || len(statuses[0].Pending) != 0 || len(statuses[0].Recording) != 1 || statuses[0].Recording[0].Detail != `done by migration "0006_prices_in_cents", recorded without running` {
+		t.Fatalf("Inspect before the copy: %+v: %v", statuses, err)
+	}
+	if err := migrate.Check(ctx, db, cfg, release); err != nil {
+		t.Fatalf("Check before the copy: %v", err)
 	}
 	res, err := migrate.Auto(ctx, db, cfg, release)
-	if err != nil || len(res.Adopted) != 6 || len(res.Applied) != 1 || res.Applied[0].Detail != plan[0].Detail {
+	if err != nil || len(res.Adopted) != 6 || len(res.Applied) != 1 || res.Applied[0].Detail != statuses[0].Recording[0].Detail {
 		t.Fatalf("the run adopted %d rows and applied\n%s: %v", len(res.Adopted), res.Applied.Text(), err)
 	}
 	if got := prices(t, db); !slices.Equal(got, []int64{500, 700}) {

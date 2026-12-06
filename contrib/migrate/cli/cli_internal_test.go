@@ -322,14 +322,15 @@ func TestStatusText(t *testing.T) {
 		{Owner: "app", Applied: []migrate.AppliedMigration{{Name: "extension/citext"}}},
 		{
 			Owner: "acme/widgets", Generation: 2, Recorded: 3, Newer: true,
-			Applied:  []migrate.AppliedMigration{{Name: "0001_widgets"}, {Name: "change/2"}, {Name: "state/3"}},
-			Adopting: []migrate.AdoptedRow{{Owner: "acme/widgets", Name: "0001_widgets", AppliedAt: at}, {Owner: "acme/widgets", Name: "0002_sku", AppliedAt: at, From: "widgets_migrations"}},
-			Unknown:  []migrate.AppliedMigration{{Name: "0003_colors"}},
-			Breaking: []migrate.AppliedMigration{{Name: "change/7", Generation: 3, Detail: `table "widgets" column "name": rename column from "title"`}},
-			Changed:  []string{"0001_widgets"},
-			Pending:  migrate.Changes{{Owner: "acme/widgets", Object: `table "widgets" column "color"`, Detail: "add column, nullable"}, {Owner: "acme/widgets", Object: `migration "0004_fill"`}},
-			Findings: []migrate.Finding{{Owner: "acme/widgets", Object: `table "widgets" index "old_by_name"`, Message: "no definition declares it"}, {Owner: "acme/widgets", Refused: true, Message: "the release is older"}},
-			Refusal:  fmt.Errorf("%w: first line\n  second line", migrate.ErrNewerDatabase),
+			Applied:   []migrate.AppliedMigration{{Name: "0001_widgets"}, {Name: "change/2"}, {Name: "state/3"}},
+			Adopting:  []migrate.AdoptedRow{{Owner: "acme/widgets", Name: "0001_widgets", AppliedAt: at}, {Owner: "acme/widgets", Name: "0002_sku", AppliedAt: at, From: "widgets_migrations"}},
+			Unknown:   []migrate.AppliedMigration{{Name: "0003_colors"}},
+			Breaking:  []migrate.AppliedMigration{{Name: "change/7", Generation: 3, Detail: `table "widgets" column "name": rename column from "title"`}},
+			Changed:   []string{"0001_widgets"},
+			Recording: migrate.Changes{{Owner: "acme/widgets", Object: `statement "prices_in_cents"`, Detail: `done by migration "0002_prices_in_cents", recorded without running`}},
+			Pending:   migrate.Changes{{Owner: "acme/widgets", Object: `table "widgets" column "color"`, Detail: "add column, nullable"}, {Owner: "acme/widgets", Object: `migration "0004_fill"`}},
+			Findings:  []migrate.Finding{{Owner: "acme/widgets", Object: `table "widgets" index "old_by_name"`, Message: "no definition declares it"}, {Owner: "acme/widgets", Refused: true, Message: "the release is older"}},
+			Refusal:   fmt.Errorf("%w: first line\n  second line", migrate.ErrNewerDatabase),
 		},
 	}
 	want := `app
@@ -341,6 +342,7 @@ acme/widgets generation 2, recorded 3, the database is newer than this release
   unknown: migration "0003_colors", which this release does not list
   breaking, generation 3: table "widgets" column "name": rename column from "title"
   changed since it ran: 0001_widgets
+  recording: statement "prices_in_cents": done by migration "0002_prices_in_cents", recorded without running
   pending: table "widgets" column "color": add column, nullable
   pending: migration "0004_fill"
   left in place: table "widgets" index "old_by_name": no definition declares it
@@ -352,6 +354,33 @@ acme/widgets generation 2, recorded 3, the database is newer than this release
 	}
 	if got := statusText(nil); got != "no owners\n" {
 		t.Errorf("no owners: %q", got)
+	}
+}
+
+// TestStrictCode is what status --strict fails on: a pending change and a
+// newer database are a difference and a refusal is a refusal, while rows to
+// adopt and statements to record without running, which apply writes as
+// ledger rows only, are not, so the database the last numbered release
+// migrated passes before the first apply, as migrate.Check passes it.
+func TestStrictCode(t *testing.T) {
+	at := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+	recordOnly := migrate.Changes{{Owner: "acme/widgets", Object: `statement "prices_in_cents"`, Detail: `done by migration "0002_prices_in_cents", recorded without running`}}
+	adopting := []migrate.AdoptedRow{{Owner: "acme/widgets", Name: "0001_widgets", AppliedAt: at}}
+	pending := migrate.Changes{{Owner: "acme/widgets", Object: `table "widgets" column "color"`, Detail: "add column, nullable"}}
+	for _, c := range []struct {
+		name     string
+		statuses []migrate.OwnerStatus
+		want     int
+	}{
+		{"nothing", []migrate.OwnerStatus{{Owner: "acme/widgets"}}, ExitOK},
+		{"rows to adopt and statements to record", []migrate.OwnerStatus{{Owner: "acme/widgets", Adopting: adopting, Recording: recordOnly}}, ExitOK},
+		{"a pending change", []migrate.OwnerStatus{{Owner: "acme/widgets", Adopting: adopting, Recording: recordOnly}, {Owner: "acme/orders", Pending: pending}}, ExitDifference},
+		{"a newer database", []migrate.OwnerStatus{{Owner: "acme/widgets", Newer: true}}, ExitDifference},
+		{"a refusal after a difference", []migrate.OwnerStatus{{Owner: "acme/widgets", Pending: pending}, {Owner: "acme/orders", Refusal: migrate.ErrRefused}}, ExitRefused},
+	} {
+		if got := strictCode(c.statuses); got != c.want {
+			t.Errorf("%s: exit %d, want %d", c.name, got, c.want)
+		}
 	}
 }
 
