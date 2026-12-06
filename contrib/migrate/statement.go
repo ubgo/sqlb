@@ -49,6 +49,10 @@ type Statement struct {
 	// idempotent is true when the author of a Once statement stated that
 	// running it twice does no harm: set by Idempotent.
 	idempotent bool
+	// migration names the hand-written migration whose work a Once
+	// statement is: set by IsMigration, one name per call, which validation
+	// refuses more than one of.
+	migration []string
 }
 
 // statementKind is how a statement decides whether to run. Its zero value is
@@ -92,14 +96,61 @@ func Once(name string, scripts ...EngineScript) Statement {
 // that records some but none of these, it is refused rather than run: the
 // name is misspelt, or the database is older than that migration, and
 // running a non-idempotent statement a migration already ran would do its
-// work twice. Validation refuses DoneBy on an OnChange statement or a step,
-// and a name the owner cannot have had: none of its Contribution.Migrations,
-// when Config.Legacy names no old ledger of the owner's. DoneBy returns a
-// derived statement and leaves s as it was; called again, it adds the names.
+// work twice; IsMigration is how a statement that is that migration's work
+// runs there instead. Validation refuses DoneBy on an OnChange statement or
+// a step, and a name the owner cannot have had: none of its
+// Contribution.Migrations, when Config.Legacy names no old ledger of the
+// owner's, or, when its entries give LegacyLedger.Known, a name neither Known
+// nor Contribution.Migrations lists. DoneBy returns a derived statement and
+// leaves s as it was; called again, it adds the names.
 func (s Statement) DoneBy(migration string, more ...string) Statement {
 	names := make([]string, 0, len(s.doneBy)+1+len(more))
 	s.doneBy = append(append(append(names, s.doneBy...), migration), more...)
 	return s
+}
+
+// IsMigration is the Once statement s, its author stating that it is the
+// work of the owner's hand-written migration m: the work m did, moved into a
+// statement when the module switched. From that fact both halves follow. On a
+// database whose ledger records m (as a migration or baseline row, or the
+// rows adopting will make) the statement is recorded without running, as
+// DoneBy(m) does. On a database whose ledger records some of the owner's
+// numbered migrations but not m, and that is provably older than m, it runs,
+// because m's work was never done there; DoneBy alone refuses that database,
+// which then has to reach m with the last numbered release before it can
+// switch. On a fresh database it runs, as any Once does.
+//
+// Provably older: when the owner's Config.Legacy entries give
+// LegacyLedger.Known, m is in Known and the ledger does not record it.
+// Without Known, every numbered migration the ledger records for the owner
+// sorts before m, compared as bytes, so numbered names must sort in the order
+// they ran (zero-padded: 0009 before 0010); a missing m with a later name
+// recorded is a misspelt name, or names that do not sort, and is refused
+// rather than run, since running it where m's work was done would do it
+// twice. A statement can be the work of one migration only; DoneBy may still
+// name others whose recording also counts it as done. Validation refuses
+// IsMigration on an OnChange statement or a step, more than one call, and a
+// name DoneBy would refuse. It returns a derived statement and leaves s as it
+// was.
+//
+// It is a fact about the statement rather than a switch on the run, so the
+// author can only say it where it is true: a statement that is not m's work
+// must not run on a database older than m, and DoneBy alone stays the default.
+func (s Statement) IsMigration(m string) Statement {
+	s.migration = append(slices.Clip(s.migration), m)
+	return s
+}
+
+// doneNames is every migration whose recording counts the statement as
+// done: DoneBy's names, then IsMigration's when DoneBy does not name it.
+func (s Statement) doneNames() []string {
+	out := slices.Clone(s.doneBy)
+	for _, m := range s.migration {
+		if !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // Idempotent is the Once statement s, its author stating that running it a
@@ -327,9 +378,11 @@ type ownedStatement struct {
 // name for OwnerStatus.Changed and a finding, since it is not run again.
 // numbered is the owner's hand-written migrations the ledger records, as
 // migration or baseline rows, the rows adopting would make counted, and
-// planned the plan's migrations that run before the statements: what a Once
-// with DoneBy is judged by (doneByChange).
-func statementChanges(o owned, rows []AppliedMigration, numbered map[string]AppliedMigration, planned []change) (changes []change, changed []string, findings []Finding) {
+// planned the plan's migrations that run before the statements, and known
+// the checksums of the owner's LegacyLedger.Known by name, nil when its
+// entries give none: what a Once with DoneBy or IsMigration is judged by
+// (doneByChange).
+func statementChanges(o owned, rows []AppliedMigration, numbered map[string]AppliedMigration, planned []change, known map[string]string) (changes []change, changed []string, findings []Finding) {
 	ran := map[string]AppliedMigration{}
 	for _, r := range rows {
 		if r.Kind == RowStatement || r.Kind == RowStep {
@@ -351,9 +404,9 @@ func statementChanges(o owned, rows []AppliedMigration, numbered map[string]Appl
 		prev, ok := ran[statementRowName(s.name)]
 		sum := Checksum(st.script)
 		switch {
-		case !ok && s.kind == runOnce && len(s.doneBy) > 0:
+		case !ok && s.kind == runOnce && len(s.doneNames()) > 0:
 			var refused *Finding
-			if c, refused = doneByChange(c, s, st.script, numbered, planned); refused != nil {
+			if c, refused = doneByChange(c, s, st.script, numbered, planned, known); refused != nil {
 				findings = append(findings, *refused)
 				continue
 			}
@@ -376,17 +429,20 @@ func statementChanges(o owned, rows []AppliedMigration, numbered map[string]Appl
 	return changes, changed, findings
 }
 
-// doneByChange is c, the change of a Once statement s with DoneBy that has
-// no row, once judged against the owner's numbered migrations. When the
-// ledger records one of the migrations DoneBy names, or the plan runs one
-// before the statements, c runs nothing and records the statement's row,
-// checksummed over text, the statement's text on the run's engine. When the
-// ledger records none of the owner's numbered migrations, a fresh database,
-// c runs the statement. When it records some but none of these, the
-// statement is refused: the name is misspelt or the database is older than
-// that migration, and running it could do the migration's work twice.
-func doneByChange(c change, s Statement, text ddl.Script, numbered map[string]AppliedMigration, planned []change) (change, *Finding) {
-	for _, m := range s.doneBy {
+// doneByChange is c, the change of a Once statement s with DoneBy or
+// IsMigration that has no row, once judged against the owner's numbered
+// migrations. When the ledger records one of the migrations named, or the
+// plan runs one before the statements, c runs nothing and records the
+// statement's row, checksummed over text, the statement's text on the run's
+// engine. When the ledger records none of the owner's numbered migrations, a
+// fresh database, c runs the statement. When it records some but none of
+// these, c runs the statement if it is the work of a migration the database
+// is provably older than (olderThan), and is refused otherwise: the name is
+// misspelt or the database is older than that migration, and running it
+// could do the migration's work twice.
+func doneByChange(c change, s Statement, text ddl.Script, numbered map[string]AppliedMigration, planned []change, known map[string]string) (change, *Finding) {
+	names := s.doneNames()
+	for _, m := range names {
 		_, recorded := numbered[m]
 		if recorded || slices.ContainsFunc(planned, func(p change) bool { return p.name == m }) {
 			c.doneBy, c.text, c.script, c.rows = m, text, nil, true
@@ -398,11 +454,47 @@ func doneByChange(c change, s Statement, text ddl.Script, numbered map[string]Ap
 		c.detail = "run once"
 		return c, nil
 	}
-	quoted := make([]string, len(s.doneBy))
-	for i, m := range s.doneBy {
-		quoted[i] = quote(m)
+	if len(s.migration) > 0 {
+		m := s.migration[0]
+		later, older := olderThan(m, numbered, known)
+		if older {
+			c.detail = "run once: the work of migration " + quote(m) + ", which this database is older than"
+			return c, nil
+		}
+		return c, &Finding{Owner: c.owner, Object: c.path, Refused: true, Message: fmt.Sprintf(
+			"is the work of migration %s, which the ledger does not record for the owner, though it records %s, which sorts after it: the name is misspelt, or the owner's numbered names do not sort in the order they ran (zero-pad them, or give Config.Legacy's entries LegacyLedger.Known); run here, the statement could do that migration's work a second time",
+			quote(m), strings.Join(quoteAll(later), ", "))}
 	}
 	return c, &Finding{Owner: c.owner, Object: c.path, Refused: true, Message: fmt.Sprintf(
-		"done by %s, which the ledger does not record for the owner, though it records %d of the owner's numbered migrations: the name is misspelt, or the database is older than that migration, which a switch with DoneBy does not support; run here, the statement could do that migration's work a second time. Correct the name, or bring the database to that migration with the release before the switch first",
-		strings.Join(quoted, " or "), len(numbered))}
+		"done by %s, which the ledger does not record for the owner, though it records %d of the owner's numbered migrations: the name is misspelt, or the database is older than that migration, which DoneBy alone does not support; run here, the statement could do that migration's work a second time. Correct the name, mark the statement IsMigration when it is that migration's work, or bring the database to that migration with the release before the switch first",
+		strings.Join(quoteAll(names), " or "), len(numbered))}
+}
+
+// olderThan reports whether a database whose ledger records numbered, the
+// owner's numbered migrations, and not m is provably older than m: with
+// known, the owner's LegacyLedger.Known, when Known lists m, since every row
+// Known does not list is reported as newer; without, when every name
+// recorded sorts before m as bytes. later is the names recorded that sort
+// after m, sorted, which make the database not provably older.
+func olderThan(m string, numbered map[string]AppliedMigration, known map[string]string) (later []string, older bool) {
+	if known != nil {
+		_, older = known[m]
+		return nil, older
+	}
+	for name := range numbered {
+		if name > m {
+			later = append(later, name)
+		}
+	}
+	slices.Sort(later)
+	return later, len(later) == 0
+}
+
+// quoteAll is each name quoted, in order.
+func quoteAll(names []string) []string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = quote(n)
+	}
+	return out
 }

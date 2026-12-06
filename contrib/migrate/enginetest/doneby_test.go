@@ -212,7 +212,7 @@ func TestDoneBy_NoNumberedHistory(t *testing.T) {
 // TestDoneBy_ANameTheHistoryLacksIsRefused is a ledger that records the
 // shop's numbered migrations but none DoneBy names: a misspelt name on an
 // adopted database, and a database older than the migration named, which a
-// switch does not support. Both are refused, naming the statement and the
+// DoneBy alone does not support (IsMigration does). Both are refused, naming the statement and the
 // name, and the statement does not run: the prices stay as they were.
 func TestDoneBy_ANameTheHistoryLacksIsRefused(t *testing.T) {
 	for _, c := range []struct {

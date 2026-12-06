@@ -160,6 +160,14 @@ With it, `Auto` adopts the rows first: for each owner with an entry, before it c
 
 A module may keep listing some of its migrations in `Contribution.Migrations` for a while: a baseline row counts as applied for a migration of the same name, so `Auto` does not run it again, and its checksum is not compared, since a baseline was verified when it was adopted.
 
+Give the entry `Known`, the migrations the module deleted, with their scripts as they ran, and adoption takes only those:
+
+```go
+Legacy: []migrate.LegacyLedger{{Owner: "acme/shop", Known: shop.NumberedMigrations()}}
+```
+
+Without `Known`, every migration row of the owner becomes history, so a numbered migration from a release newer than the switch (a rollback of the switch past a numbered release) would be adopted silently instead of being reported. With it, a row `Known` names is adopted once its checksum matches the script's (`ErrChecksumMismatch` otherwise, with nothing of the owner adopted), and any other row is reported as a migration a newer release ran: `Inspect` puts it in `OwnerStatus.Unknown`, and `Auto` changes nothing for the owner and refuses with `ErrUnknownMigration`. `Known` also lets validation check every `DoneBy` and `IsMigration` name before the database is read (step 6). Keep `Known` frozen: the scripts as the old release ran them, not rebuilt with a newer sqlb, though a row already adopted is never checked again.
+
 `migrate.AdoptLedger(ctx, db, config)` is the same adoption alone, for every entry at once in one transaction: for a release job that adopts as a step of its own. A start path that calls `Auto` does not need it.
 
 ## Step 5: a status gate before migrating
@@ -209,7 +217,7 @@ func Contribution() migrate.Contribution {
 }
 ```
 
-On a database whose ledger records `0006_prices_in_cents`, as a migration row or as the baseline row adoption makes of it, in the same start or an earlier one, the statement is not run: its row is recorded with the detail `done by migration "0006_prices_in_cents", recorded without running`, and the prices stay as the migration left them. On a fresh database the ledger records none of the owner's numbered migrations, so the statement runs, on tables created empty. A ledger that records the owner's numbered migrations but not the one named is refused, naming the statement and the name: either the name is misspelt, or the database is older than that migration, which the switch does not support for an owner with `DoneBy` (bring such a database to that migration with the old release first). So the switch test of step 2 catches a misspelt name: `Auto` returns `migrate.ErrRefused` instead of running the statement. With `DoneBy` the test expects one applied change, the statement recorded without running:
+On a database whose ledger records `0006_prices_in_cents`, as a migration row or as the baseline row adoption makes of it, in the same start or an earlier one, the statement is not run: its row is recorded with the detail `done by migration "0006_prices_in_cents", recorded without running`, and the prices stay as the migration left them. On a fresh database the ledger records none of the owner's numbered migrations, so the statement runs, on tables created empty. A ledger that records the owner's numbered migrations but not the one named is refused, naming the statement and the name: either the name is misspelt, or the database is older than that migration, which `DoneBy` alone does not support (bring such a database to that migration with the old release first, or use `IsMigration` below). So the switch test of step 2 catches a misspelt name: `Auto` returns `migrate.ErrRefused` instead of running the statement. With `DoneBy` the test expects one applied change, the statement recorded without running:
 
 ```go
 res, err := migrate.Auto(t.Context(), db, config, Contribution())
@@ -218,7 +226,15 @@ if err != nil || len(res.Applied) != 1 || res.Applied[0].Detail != `done by migr
 }
 ```
 
-`DoneBy` may name several migrations, any one of which counts. Validation refuses a name the owner cannot have had: one its `Contribution.Migrations` does not list, when `Config.Legacy` names no old ledger of the owner's. `TestDoneBy_*` in `contrib/migrate/enginetest` are this step on Postgres 17 and 18.
+`DoneBy` may name several migrations, any one of which counts. Validation refuses a name the owner cannot have had: with `Known`, one neither `Known` nor `Contribution.Migrations` lists, so a misspelt name stops the start before any read; without it, one its `Contribution.Migrations` does not list, when `Config.Legacy` names no old ledger of the owner's. `TestDoneBy_*` in `contrib/migrate/enginetest` are this step on Postgres 17 and 18.
+
+**A database older than the migration.** When the statement is that migration's work, as the prices statement is the sixth migration's, say so with `IsMigration` in place of `DoneBy`, and a database still at the fifth migration switches directly:
+
+```go
+migrate.Once("prices_in_cents", ...).IsMigration("0006_prices_in_cents")
+```
+
+Where the ledger records the sixth migration the statement is recorded without running, as with `DoneBy`. Where it does not, and the database is provably older than it, the statement runs, because the work was never done there; the change's detail is `run once: the work of migration "0006_prices_in_cents", which this database is older than`. Provably older: with `Known`, the sixth migration is in `Known` and the ledger lacks it; without `Known`, every numbered migration the ledger records sorts before `0006_prices_in_cents` as bytes, so numbered names must sort in the order they ran (zero-padded). A ledger that lacks the name but records a later one is refused, naming the later ones: a misspelt name, or names that do not sort. `TestIsMigration_*` are this on Postgres 17 and 18.
 
 ## A ledger table of the module's own
 
@@ -303,7 +319,7 @@ What auto mode does not do for a module that switches, each with what to do inst
 
 - **On SQLite and MySQL it only adds.** After the switch `Auto` creates tables and adds columns there, and refuses every other difference with `migrate.ErrNotInPhase1`, naming the kind and the engine; on Postgres it makes every kind of change. The [contrib/migrate README](../contrib/migrate/README.md#on-sqlite-and-mysql-phase-2) lists what waits for phase 2 and why. Until then a module on those engines keeps writing a change other than an addition as a hand-written migration in `Contribution.Migrations`.
 - **Renames and drops wait for a release after the switch.** A `Rename` hint and a drop under `Config.AllowDrop` record breaking changes, and the release before the switch, which judges breaking rows (step 3), refuses to start on a database that has one. Where older replicas must keep starting during the deploy, make the switch with the names the database has and nothing dropped, and rename or drop in a later release, once no release from before the switch can start.
-- **`DoneBy` needs the migration it names.** A module whose `Once` statement says `DoneBy` switches only from databases whose ledger records that migration, or records none of the owner's (a fresh database); one older than the migration is refused (step 6). Bring every database to the last numbered release first.
+- **`DoneBy` needs the migration it names.** A module whose `Once` statement says `DoneBy` switches only from databases whose ledger records that migration, or records none of the owner's (a fresh database); one older than the migration is refused (step 6). Bring every database to the last numbered release first, or, when the statement is that migration's work, mark it `IsMigration` instead, which runs it on an older database.
 - **One lock key.** `Config.Ledger.Lock` names one key. Modules that each locked their own ledger under a key of their own cannot all keep their old releases excluded from the new one during the switch: an old release locking another key can apply a migration while `Auto` runs. That is harmless while no old release has a migration the switching release lacks, which holds when the switch comes from the last numbered release; name the key of the module whose old release still migrates.
 - **On MySQL a `Once` statement that is not a `Write` must be marked `.Idempotent()`.** MySQL commits DDL implicitly, so such a statement runs outside its change's transaction with its ledger row written after it, and a crash between the two runs it again; validation refuses it unmarked.
 - **Raw types on MySQL** are compared only as the catalogue prints them (`int`, `varchar(64)`); a raw spelling the catalogue prints otherwise is reported on every run, not compared, so declare it as the database prints it. On Postgres a raw type is parsed and compared by meaning.

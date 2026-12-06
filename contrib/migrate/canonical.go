@@ -79,6 +79,8 @@ import (
 // is:
 //
 //	statement "backfill_paid" once true
+//	statement "order_totals" once true
+//	statement "order_totals" is_migration ["0003_order_totals"]
 //	statement "prices_in_cents" once true
 //	statement "prices_in_cents" done_by ["0006_prices_in_cents"]
 //	statement "orders_total_fn" on_change "9f2c..."
@@ -86,7 +88,10 @@ import (
 //
 // An owner with no statements writes none of these lines, which is why
 // adding them moved no existing encoding, and a Once with no DoneBy writes no
-// done_by line, which is why adding DoneBy moved none either.
+// done_by line, which is why adding DoneBy moved none either. IsMigration
+// decides whether a Once runs on a database older than its migration, so the
+// migration it names is written as is_migration, and only when set, which is
+// why adding it moved no encoding either.
 //
 // An index or foreign key may be unnamed, because an unnamed constraint is
 // legal SQL and Describe reports one with an empty name. Unnamed objects of
@@ -388,6 +393,7 @@ func statementsEncoding(d render.Dialect, ss []Statement) (string, error) {
 			doneBy := slices.Clone(s.doneBy)
 			slices.Sort(doneBy)
 			e.list(s.path(), "done_by", slices.Compact(doneBy))
+			e.list(s.path(), "is_migration", s.migration)
 		case runOnChange:
 			script, _, err := s.render(d)
 			if err != nil {
