@@ -47,6 +47,7 @@ const (
 	myOwnSchema   = "TestCatalog_MySQLReadsATableInItsOwnSchema"
 	myFacts       = "TestCatalog_MySQLReadsColumnFactsChecksAndComments"
 	myUnmodelled  = "TestCatalog_MySQLReadsUnmodelledColumnAttributes"
+	myTableOpts   = "TestCatalog_MySQLReadsTableCharsetAndCollation"
 	myDepends     = "TestCatalog_MySQLReadsDependents"
 	ltNamed       = "TestCatalog_SQLiteReadsOnlyTheNamedTables"
 	ltNullability = "TestCatalog_SQLiteKeyNullabilityIsTheEngines"
@@ -59,6 +60,7 @@ var (
 	noValidity     = none("only Postgres has an index left invalid by a failed build or a NOT VALID constraint")
 	noExtensions   = none("only Postgres has extensions")
 	noComments     = none("SQLite keeps no comments")
+	noTableDefault = none("only MySQL has a table's default character set and collation; a Postgres column takes the database's default")
 	noKeyName      = none("only Postgres names a primary key per table; MySQL's is always PRIMARY and SQLite names none")
 	sqlitePhase2   = none("phase 2: SQLite keeps it only in the CREATE TABLE text in sqlite_master, which would have to be parsed")
 	onlyMySQLExtra = none("only MySQL restates a whole column (MODIFY COLUMN), the statement an attribute no schema.Column field holds would be lost by")
@@ -76,6 +78,8 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Table.Name":              {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.Comment":           {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": noComments},
 	"Table.EstimatedRows":     {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": by(ltNamed)},
+	"Table.Charset":           {"postgres": noTableDefault, "mysql": by(myTableOpts), "sqlite": noTableDefault},
+	"Table.Collation":         {"postgres": noTableDefault, "mysql": by(myTableOpts), "sqlite": noTableDefault},
 	"Table.Columns":           {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.PrimaryKey":        {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.PrimaryKeyName":    {"postgres": by(pgOwnSchema), "mysql": noKeyName, "sqlite": noKeyName},

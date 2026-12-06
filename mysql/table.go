@@ -453,15 +453,34 @@ func InnoDB() TableClause {
 }
 
 // DefaultCharset sets the table's character set, utf8mb4 for all of Unicode;
-// the older utf8 is three bytes and cannot store an emoji.
+// the older utf8 is three bytes and cannot store an emoji. It describes the
+// table's Charset, so a migration compares it with the live table's.
 func DefaultCharset(charset string) TableClause {
-	return tableOption(func(a *sqlb.Args) string { return kwDefaultCharset + " " + a.Dialect().QuoteIdent(charset) })
+	return describedOption{TableClause: tableOption(func(a *sqlb.Args) string { return kwDefaultCharset + " " + a.Dialect().QuoteIdent(charset) }),
+		describe: func(t *schema.Table) { t.Charset = charset }}
 }
 
-// TableCollate sets the table's default collation.
+// TableCollate sets the table's default collation, the one a column that
+// states none takes. It describes the table's Collation, so a migration
+// compares it with the live table's.
 func TableCollate(collation string) TableClause {
-	return tableOption(func(a *sqlb.Args) string { return kwTableCollate + " " + a.Dialect().QuoteIdent(collation) })
+	return describedOption{TableClause: tableOption(func(a *sqlb.Args) string { return kwTableCollate + " " + a.Dialect().QuoteIdent(collation) }),
+		describe: func(t *schema.Table) { t.Collation = collation }}
 }
+
+// describedOption is a table option that also describes the table, as
+// tableComment is: DefaultCharset's and TableCollate's clause. It states its
+// rank itself for the reason tableComment does.
+type describedOption struct {
+	TableClause
+	describe func(t *schema.Table)
+}
+
+// OptionRank is a table option's rank.
+func (describedOption) OptionRank() ddl.OptionRank { return rankTableOption }
+
+// DescribeInto sets the option's field of the table.
+func (o describedOption) DescribeInto(t *schema.Table) { o.describe(t) }
 
 // TableComment attaches a comment to the table, and describes the table's
 // Comment as text.

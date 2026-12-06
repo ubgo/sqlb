@@ -262,6 +262,17 @@ func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 	if !slices.Equal(t.desc.PrimaryKey, lt.PrimaryKey) {
 		p.refuse(tp, fmt.Sprintf("the primary key is %s in the database and %s declared; migrate never changes a primary key", cols(lt.PrimaryKey), cols(t.desc.PrimaryKey)), nil)
 	}
+	// A table's default charset and collation (MySQL's table options) are
+	// compared where the definition states them: a table adopted, or one
+	// drifted, with another default would give every column added later
+	// another collation than the definition means. No plan changes one
+	// (CONVERT TO rewrites every column), so a difference is refused.
+	if !catalog.SameCharset(t.desc.Charset, lt) {
+		p.refuse(tp, fmt.Sprintf("default charset: live %s, declared %s; a table's default charset is not changed by a plan", lt.Charset, t.desc.Charset), nil)
+	}
+	if !catalog.SameTableCollation(t.desc.Collation, lt) {
+		p.refuse(tp, fmt.Sprintf("default collation: live %s, declared %s; a table's default collation is not changed by a plan", lt.Collation, t.desc.Collation), nil)
+	}
 	p.compareColumns(t, lt)
 	p.compareIndexes(t, lt)
 	p.compareForeignKeys(t, lt)
@@ -397,7 +408,8 @@ func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) str
 // plan_default_null.go says. A change of identity, generated
 // expression or collation is refused whether or not the owner declared the
 // column before: no engine changes one in place, and dropping and adding the
-// column is not a change a plan makes.
+// column is not a change a plan makes. A collation the column has and does
+// not declare, other than the one it would take without one, is reported.
 func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
 	if p.engine == render.DialectMySQL {
 		defer p.planMySQLColumn(t, c, lc, cp)
@@ -431,8 +443,25 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 		if !catalog.SameCollation(c.Collation, lc) {
 			p.refuse(cp, fmt.Sprintf("collation: live %s, declared %s; a collation is not changed in place by a plan", lc.Collation, c.Collation), nil)
 		}
+		// A collation the column has and the definition does not state is
+		// drift a comparison of stated collations cannot see: reported on
+		// every run, never changed, since the definition may simply not
+		// say what it relies on.
+		if c.Collation == "" && catalog.HasStatedCollation(lc, lt) {
+			p.report(cp, fmt.Sprintf("collation: live %s, declared none (a column that states none has the %s); state it with ColumnCollate to have it compared, or change the column", lc.Collation, defaultCollationText(p.engine, lt)))
+		}
 	}
 	p.compareComment(t.desc, c.Name, cp, c.Comment, lc.Comment)
+}
+
+// defaultCollationText names, for a message, the collation a column that
+// states none takes: the table's default on MySQL, the database's on
+// Postgres.
+func defaultCollationText(engine string, lt catalog.Table) string {
+	if engine == render.DialectMySQL {
+		return "table's default, " + lt.Collation
+	}
+	return "database's default"
 }
 
 // declaredNullable is whether the declared column holds NULL as the engine

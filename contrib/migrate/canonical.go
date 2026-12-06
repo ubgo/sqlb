@@ -207,6 +207,8 @@ func checksumD1(encoding string) string {
 func (e *encoder) table(t schema.Table, h hints) error {
 	path := tablePath(t)
 	e.text(path, "comment", t.Comment)
+	e.text(path, "charset", t.Charset)
+	e.text(path, "collation", t.Collation)
 	e.list(path, "primary_key", t.PrimaryKey)
 	e.list(path, "renamed_from", h.renamedFrom[path])
 	if err := writeObjects(e, h, path, "column", false, t.Columns, func(c schema.Column) string { return c.Name }, writeColumn); err != nil {

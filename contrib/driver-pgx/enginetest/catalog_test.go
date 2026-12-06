@@ -305,6 +305,22 @@ func TestCatalog_PostgresComparesCollationsInOneForm(t *testing.T) {
 		if catalog.SameCollation("cat_hidden.cat_ci", cols[0]) {
 			t.Error("a qualified name matched another schema's collation of the same name")
 		}
+		// A column that states no collation has the database's default,
+		// pg_catalog.default, which is not stated; one of another type
+		// has none; both stated ones are.
+		exec(t, tx, `ALTER TABLE cat_labels ADD COLUMN plain text, ADD COLUMN n bigint`)
+		snap, err = catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_labels"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		live := snap.Tables["cat_labels"]
+		stated := map[string]bool{}
+		for _, c := range live.Columns {
+			stated[c.Name] = catalog.HasStatedCollation(c, live)
+		}
+		if want := map[string]bool{"bare": true, "qualified": true, "plain": false, "n": false}; !reflect.DeepEqual(stated, want) {
+			t.Errorf("stated collations %v, want %v", stated, want)
+		}
 	})
 }
 

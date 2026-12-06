@@ -107,3 +107,22 @@ func TestOptionRank_MySQLTableOptionsPrecedePartitioning(t *testing.T) {
 		}
 	}
 }
+
+// TestDescribe_MySQLTableCharsetAndCollation pins that the table's default
+// charset and collation options describe the table, so a migration compares
+// them with the live table's, and that a table stating neither describes
+// neither, as before the fields existed.
+func TestDescribe_MySQLTableCharsetAndCollation(t *testing.T) {
+	got, err := mysql.CreateTable(dcItems).Column(ddl.Column(dcID)).
+		Clause(mysql.PrimaryKey(dcID), mysql.DefaultCharset("utf8mb4"), mysql.TableCollate("utf8mb4_bin")).Describe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Charset != "utf8mb4" || got.Collation != "utf8mb4_bin" {
+		t.Errorf("charset %q, collation %q; want utf8mb4, utf8mb4_bin", got.Charset, got.Collation)
+	}
+	plain, err := mysql.CreateTable(dcItems).Column(ddl.Column(dcID)).Clause(mysql.PrimaryKey(dcID), mysql.InnoDB()).Describe()
+	if err != nil || plain.Charset != "" || plain.Collation != "" {
+		t.Errorf("a table stating neither: %q, %q (%v)", plain.Charset, plain.Collation, err)
+	}
+}

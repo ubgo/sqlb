@@ -31,3 +31,56 @@ func SameCollation(declared string, live Column) bool {
 	}
 	return declared == live.Collation || (live.CollationVisible && declared == liveName)
 }
+
+// pgDefaultCollation is how Postgres's catalogue names the database's default
+// collation, the one a column of a collatable type has unless it states
+// another.
+const pgDefaultCollation = "pg_catalog.default"
+
+// HasStatedCollation reports whether live's collation is one a column only
+// has when its definition, or a change since, stated it: not the one a
+// column that states none takes. That one is, on Postgres, the database's
+// default (pg_catalog.default); on MySQL the table's default collation,
+// table's Collation. A column with no collation, of a type that takes none,
+// has none stated. An engine that reads no collation (SQLite) reports none.
+func HasStatedCollation(live Column, table Table) bool {
+	switch {
+	case live.Collation == "" || live.Collation == pgDefaultCollation:
+		return false
+	case !strings.Contains(live.Collation, "."):
+		return !strings.EqualFold(mysqlCharsetAlias(live.Collation), mysqlCharsetAlias(table.Collation))
+	default:
+		return true
+	}
+}
+
+// SameCharset reports whether the character set a declaration states, a
+// schema.Table's Charset, is the live table's default one. MySQL's names are
+// not case-sensitive, and it reports utf8 as utf8mb3, its name since 8.0, so
+// both are compared in that form. An empty declared charset is always the
+// same: the definition states none.
+func SameCharset(declared string, live Table) bool {
+	return declared == "" || strings.EqualFold(mysqlCharsetAlias(declared), mysqlCharsetAlias(live.Charset))
+}
+
+// SameTableCollation reports whether the default collation a declaration
+// states, a schema.Table's Collation, is the live table's, compared as
+// SameCharset compares a charset: without case, utf8_ read as utf8mb3_. An
+// empty declared collation is always the same.
+func SameTableCollation(declared string, live Table) bool {
+	return declared == "" || strings.EqualFold(mysqlCharsetAlias(declared), mysqlCharsetAlias(live.Collation))
+}
+
+// mysqlCharsetAlias is a MySQL charset or collation name with the old utf8
+// spelled as MySQL 8.4 reports it, utf8mb3, measured: DEFAULT CHARSET=utf8
+// reads back as utf8mb3 and COLLATE utf8_bin as utf8mb3_bin.
+func mysqlCharsetAlias(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case lower == "utf8":
+		return "utf8mb3"
+	case strings.HasPrefix(lower, "utf8_"):
+		return "utf8mb3_" + lower[len("utf8_"):]
+	}
+	return lower
+}

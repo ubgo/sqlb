@@ -148,6 +148,12 @@ Both releases must also take the same lock. On Postgres and SQLite `Config.Ledge
 cfg := migrate.Config{Dialect: pg.Dialect{}, Ledger: migrate.LedgerConfig{Lock: migrate.LockConfig{Name: "acme/shop"}}}
 ```
 
+A module whose numbered releases kept a ledger table of their own usually locked it under a name of its own too, and moves onto the central ledger's lock. Name the old lock on the old ledger's entry instead (`LegacyLedger.Lock`, step 4): every run takes it beside the central ledger's, so a numbered release starting during the switch waits for the first auto-mode release, or it for that release.
+
+```go
+migrate.LegacyLedger{Table: "shop_migrations", Owner: "acme/shop", Lock: migrate.LockConfig{Name: "shop_migrate"}}
+```
+
 ## Step 4: name the old ledger once, in Config.Legacy
 
 `Config.Legacy` lists the ledgers the module's numbered migrations were recorded in; `migrate.LegacyLedger{Owner: "acme/shop"}`, with no `Table`, is the owner's own rows in the central ledger. Every call reads it there: `Auto`, `PlanDB`, `Check`, `Inspect` and `AdoptLedger`. Without it `Auto` refuses, because the module no longer lists the migrations its rows name, and a migration in the ledger that the code does not list is how a newer release is recognised:

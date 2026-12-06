@@ -96,6 +96,30 @@ type LegacyLedger struct {
 	// name two of them list has one script. A Migration's Owner is empty or
 	// Owner.
 	Known []Migration
+	// Lock is the lock the releases that wrote this ledger took around
+	// their migrations, when it is not the central ledger's own: a module's
+	// numbered releases locked under a name of their own, and one of them
+	// starting beside the first release that runs Auto would otherwise
+	// migrate the same tables at the same moment (on MySQL, whose DDL
+	// commits as it runs, one of the two then fails on a table the other
+	// just made). Every run that takes the ledger's lock (Auto, AdoptLedger)
+	// also takes this one, after the ledger's and in the order of
+	// Config.Legacy, and holds it as long, so the two releases exclude each
+	// other; taking it costs one lock per run, so keep it while a release
+	// that takes it may still start. NewLock builds it from the engine as
+	// for the ledger: on Postgres Name's advisory key, on MySQL GET_LOCK's
+	// Name, on SQLite the table Name + "_lock"; a Locker of the
+	// application's own takes a lock no Name spells (a MySQL name derived
+	// from DATABASE(), say). A zero Wait takes the ledger lock's Wait. The
+	// zero LockConfig, and LockNone, take no lock; one that builds the same
+	// lock as the ledger's, or as an earlier entry's, is taken once (on
+	// Postgres one advisory key, whatever its kind). On MySQL the ledger's
+	// default lock is its database's own, so a Name equal to the ledger
+	// table's is another lock, the server-wide one releases before v0.1.15
+	// took, and is taken. With a lock that is
+	// not a TxLocker beside a ledger lock that is one, the run holds both
+	// for the whole run on its connection, as under LockSession.
+	Lock LockConfig
 }
 
 // LegacyRow is one row of a legacy ledger, the four columns every ledger

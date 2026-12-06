@@ -503,6 +503,9 @@ func (cfg Config) ledger() (Ledger, error) {
 		m.PerDatabase = true
 		lock = m
 	}
+	if lock, err = withLegacyLocks(cfg.Dialect, lock, lc.Wait, cfg.Legacy); err != nil {
+		return Ledger{}, err
+	}
 	l, err := NewLedger(cfg.Dialect, table, lock)
 	if err != nil {
 		return Ledger{}, err

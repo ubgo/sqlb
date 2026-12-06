@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"time"
 
 	"github.com/ubgo/sqlb"
@@ -298,4 +300,119 @@ func tryOnce(ctx context.Context, q sqlb.DBTX, fn string, key int64) (bool, erro
 		err = rows.Scan(&got)
 	}
 	return got, errors.Join(err, rows.Err(), rows.Close())
+}
+
+// lockSet is the ledger's lock followed by the locks Config.Legacy names
+// (LegacyLedger.Lock), taken in that order and released in the reverse one,
+// so a run excludes the releases that took any of them. One order for every
+// run is what keeps two runs from each holding one lock and waiting for the
+// other's. It is a plain Locker; txLockSet is the same set when every member
+// is a TxLocker.
+type lockSet []Locker
+
+// Lock takes each lock in order on conn; when one fails, those already taken
+// are released before the error is returned.
+func (s lockSet) Lock(ctx context.Context, conn *sql.Conn) error {
+	for i, l := range s {
+		if err := l.Lock(ctx, conn); err != nil {
+			return errors.Join(err, s[:i].Unlock(context.WithoutCancel(ctx), conn))
+		}
+	}
+	return nil
+}
+
+// Unlock releases each lock in the reverse order, every one even when an
+// earlier release fails.
+func (s lockSet) Unlock(ctx context.Context, conn *sql.Conn) error {
+	var errs []error
+	for i := len(s) - 1; i >= 0; i-- {
+		errs = append(errs, s[i].Unlock(ctx, conn))
+	}
+	return errors.Join(errs...)
+}
+
+// txLockSet is a lockSet of TxLockers, itself a TxLocker: each attempt tries
+// every member once, in order, in the one transaction, and reports the set
+// not taken at the first one held, which the ledger's rollback then releases
+// with the rest.
+type txLockSet struct{ lockSet }
+
+// TryLockTx tries each member once in tx, in order.
+func (s txLockSet) TryLockTx(ctx context.Context, tx sqlb.DBTX) (bool, error) {
+	for _, l := range s.lockSet {
+		got, err := l.(TxLocker).TryLockTx(ctx, tx)
+		if err != nil || !got {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// TxWait is the ledger lock's, the first member's.
+func (s txLockSet) TxWait() time.Duration { return s.lockSet[0].(TxLocker).TxWait() }
+
+// withLegacyLocks is lock, the ledger's lock, waiting wait, with the lock of
+// every entry of legacy that names one after it, built for d by NewLock,
+// each waiting wait unless it sets its own. An entry with the zero
+// LockConfig or LockNone adds nothing, and one that is the same lock as the
+// ledger's or an earlier entry's (lockIdentity) is taken once: a TableLock
+// taken twice by one run would wait for itself. The ledger's lock is
+// compared as built, so on MySQL a legacy Name equal to the ledger table's
+// is the server-wide name the releases before the per-database default
+// took, not the ledger's own lock, and is taken. With no entry adding a
+// lock it is lock itself.
+func withLegacyLocks(d render.Dialect, lock Locker, wait time.Duration, legacy []LegacyLedger) (Locker, error) {
+	set := lockSet{lock}
+	seen := []any{lockIdentity(lock)}
+	for _, f := range legacy {
+		c := f.Lock
+		if c == (LockConfig{}) || (c.Kind == LockNone && c.Locker == nil) {
+			continue
+		}
+		if c.Wait == 0 {
+			c.Wait = wait
+		}
+		l, err := NewLock(d, c)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: Lock: %w", errBadLegacyLedger, f.Owner, err)
+		}
+		id := lockIdentity(l)
+		if id != nil && slices.Contains(seen, id) {
+			continue
+		}
+		seen = append(seen, id)
+		set = append(set, l)
+	}
+	if len(set) == 1 {
+		return lock, nil
+	}
+	for _, l := range set {
+		if _, ok := l.(TxLocker); !ok {
+			return set, nil
+		}
+	}
+	return txLockSet{set}, nil
+}
+
+// lockIdentity is what makes two built locks one lock, whatever they wait:
+// a Postgres advisory key (the transaction and session forms share one key
+// space), a MySQL name with whether it is qualified by the database, a lock
+// table, or any other comparable Locker itself. Nil, for a Locker that
+// cannot be compared, is never the same as another.
+func lockIdentity(l Locker) any {
+	switch x := l.(type) {
+	case PostgresXactLock:
+		return [2]any{"advisory", x.Key}
+	case PostgresAdvisoryLock:
+		return [2]any{"advisory", x.Key}
+	case MySQLNamedLock:
+		x.Wait = 0
+		return x
+	case TableLock:
+		return [2]any{"table", x.Table}
+	}
+	if reflect.TypeOf(l).Comparable() {
+		return l
+	}
+	return nil
 }
