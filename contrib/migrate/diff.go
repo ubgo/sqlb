@@ -233,7 +233,7 @@ func notMade(k ChangeKind, engine, owner, object, why string) (Finding, bool) {
 	case supportSkipped, supportRuns:
 		return Finding{}, false
 	case supportNotInPhase1:
-		f.Message, f.Err = fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables and adds columns there; change the database by hand, or declare what it has", k, why, engine), ErrNotInPhase1
+		f.Message, f.Err = fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has", k, why, engine), ErrNotInPhase1
 	default:
 		f.Message = fmt.Sprintf("%s (%s) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has", k, why)
 	}

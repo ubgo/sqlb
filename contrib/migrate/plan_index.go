@@ -12,8 +12,8 @@ import (
 	"github.com/ubgo/sqlb/schema"
 )
 
-// The index changes, made on Postgres only in phase 1 (SQLite and MySQL
-// refuse them with ErrNotInPhase1). Each is rendered from the index's own
+// The index changes, made on Postgres in phase 1; SQLite and MySQL make only
+// the add (planCarriedIndex) and refuse the others with ErrNotInPhase1. Each is rendered from the index's own
 // declaration (findPostgresIndex) and runs as one change:
 //
 //   - add: the declared CREATE INDEX, or ALTER TABLE ... ADD CONSTRAINT for a
@@ -75,6 +75,10 @@ type indexChange struct {
 func (p *planner) planIndex(c indexChange) {
 	if changeEngines[c.kind].on(p.engine) != supportRuns {
 		p.notPlanned(c.kind, c.path, c.why)
+		return
+	}
+	if p.engine != render.DialectPostgres {
+		p.planCarriedIndex(c)
 		return
 	}
 	ix, err := findPostgresIndex(c.t.def, c.name)
@@ -185,9 +189,14 @@ func duplicatesQuery(d render.Dialect, table string, ix schema.Index) string {
 	cols := make([]string, len(ix.Columns))
 	texts := make([]string, len(ix.Columns))
 	conds := make([]string, 0, len(ix.Columns)+1)
+	// MySQL's CAST has no text type; CHAR is its character string.
+	textType := "text"
+	if render.DialectName(d) == render.DialectMySQL {
+		textType = "CHAR"
+	}
 	for i, c := range ix.Columns {
 		cols[i] = d.QuoteIdent(c)
-		texts[i] = "CAST(" + cols[i] + " AS text)"
+		texts[i] = "CAST(" + cols[i] + " AS " + textType + ")"
 		conds = append(conds, cols[i]+" IS NOT NULL")
 	}
 	if ix.Where != "" {

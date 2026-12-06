@@ -149,7 +149,8 @@ func sqliteFixture(t *testing.T) fixture {
 // TestDiff_AnUnnamedKeyIsMatchedByItsColumns plans an unnamed key on SQLite
 // against the database: the engine's sqlite_autoindex on the same columns is
 // the key, so nothing is planned or reported; with none, the key is missing
-// under its columns' path, and adding it to the table is phase 2's; with a
+// under its columns' path, and adding a constraint to the table is phase 2's,
+// refused with the advice to carry it as a unique CREATE INDEX; with a
 // named unique index of the same shape instead, the key is refused as a
 // second copy and told to declare that index by its name.
 func TestDiff_AnUnnamedKeyIsMatchedByItsColumns(t *testing.T) {
@@ -169,8 +170,9 @@ func TestDiff_AnUnnamedKeyIsMatchedByItsColumns(t *testing.T) {
 	missing := lt
 	missing.Indexes = nil
 	changes, findings = diff(ownedOf(t, c), snapshot(f, missing), noCanon, recordedState{}, Config{Dialect: f.d})
-	if len(changes) != 0 || len(findings) != 1 || findings[0].Object != path || !errors.Is(findings[0].Err, ErrNotInPhase1) {
-		t.Errorf("a missing key: changes %v, findings %v; want one ErrNotInPhase1 at %s", changes, findings, path)
+	if len(changes) != 0 || len(findings) != 1 || findings[0].Object != path || !errors.Is(findings[0].Err, ErrNotInPhase1) ||
+		!strings.Contains(findings[0].Message, "carry it as a unique CREATE INDEX") {
+		t.Errorf("a missing key: changes %v, findings %v; want one ErrNotInPhase1 at %s, advising a carried unique index", changes, findings, path)
 	}
 
 	named := lt

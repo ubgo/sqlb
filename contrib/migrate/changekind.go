@@ -240,9 +240,10 @@ func (s engineSupport) on(engine string) support {
 }
 
 // changeEngines is what every engine does with every kind. Phase 1 makes
-// every kind on Postgres, and only CREATE TABLE and ADD COLUMN on SQLite and
-// MySQL; every supportNotInPhase1 entry below is phase 2's list, for one of
-// three reasons:
+// every kind on Postgres, and only CREATE TABLE, ADD COLUMN and an added
+// index (its carried CREATE INDEX, planCarriedIndex) on SQLite and MySQL;
+// every supportNotInPhase1 entry below is phase 2's list, for one of three
+// reasons:
 //
 //   - the engine needs a statement phase 1 does not write: SQLite changes a
 //     default, nullability, type, foreign key or check, and drops or renames
@@ -250,7 +251,7 @@ func (s engineSupport) on(engine string) support {
 //     a type or a column's comment only by MODIFY COLUMN, which restates the
 //     whole column and so must be rendered from the catalogue's column, and
 //     renames a constraint only by dropping and adding it;
-//   - the engine has a plain statement for it (an index built, dropped or
+//   - the engine has a plain statement for it (an index replaced, dropped or
 //     renamed, on SQLite by dropping and building it again; a table or
 //     column renamed or dropped; on MySQL a default set or dropped, a
 //     foreign key or check added or dropped), but phase 1 neither renders
@@ -266,7 +267,7 @@ func (s engineSupport) on(engine string) support {
 var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateTable:        {supportRuns, supportRuns, supportRuns},
 	ChangeAddColumn:          {supportRuns, supportRuns, supportRuns},
-	ChangeAddIndex:           {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeAddIndex:           {supportRuns, supportRuns, supportRuns},
 	ChangeRebuildIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeReplaceIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
 	ChangeSetDefault:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
