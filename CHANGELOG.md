@@ -4,6 +4,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-07
+
+`v0.1.10` and `contrib/migrate/v0.1.16`, released together: `contrib/migrate` requires `v0.1.10` for the root code these changes use (`render.ExpressionDefaults`, `schema.Table.Charset` and `Collation`, the catalogue's table charset and collation and its comparers).
+
 ### Added
 
 - **`contrib/migrate`: a key written inside a MySQL `CREATE TABLE` is added to a table that exists.** A module whose new release adds a `UNIQUE` column (`mysql.Unique`, or an inline `UNIQUE` column declared with `mysql.UnnamedUnique`) or a `mysql.TableIndex` to a MySQL table its older releases made was refused with `ErrNotInPhase1` and told to restate the key as a separate unique `CREATE INDEX`, which a key older installs already hold under MySQL's own name cannot be; now `Auto` adds it by `ALTER TABLE … ADD` of the table's own declaration of the key. A unique key is checked for duplicate keys first, and the refusal (`ErrDuplicateKeys`) names the table, the columns and one duplicated value before MySQL's own error (1062) could arise; a named key gets its declared name, and an unnamed one the name MySQL gives it on that table, its first column, or with `_2`, `_3` when that is taken, as every older install got it, matched by its columns afterwards. `TestChangeAddIndex_MySQLKeysOfCreateTable` on MySQL 8.4.
