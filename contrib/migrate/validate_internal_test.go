@@ -497,6 +497,30 @@ func TestValidateContributions_StopsWhereNothingCanBeRead(t *testing.T) {
 	if got := refusals(err); len(got) != 1 || got[0].rule != "renders" || got[0].owner != "acme/orders" || got[0].object != `statement "broken"` || !strings.Contains(got[0].reason, "script 1: boom") {
 		t.Fatalf("refusals = %v, want the statement that does not render, nothing else", got)
 	}
+	if !errors.Is(err, errBoom) || !errors.Is(err, ErrInvalid) {
+		t.Errorf("a statement that does not render: %v, want it wrapping the builder's error and ErrInvalid", err)
+	}
+}
+
+// TestValidateContributions_RefusalWrapsTheBuildersError pins that a refusal
+// written from a builder's error wraps it, so errors.Is finds the builder's
+// sentinel from Auto as it does from Install: a CREATE TABLE holding another
+// table's column is ddl.ErrForeignColumn, and still ErrInvalid.
+func TestValidateContributions_RefusalWrapsTheBuildersError(t *testing.T) {
+	widgets, other := sqlb.Table{Name: "widgets"}, sqlb.Table{Name: "gadgets"}
+	bad := pg.CreateTable(widgets).Column(ddl.Column(sqlb.Col[int64](widgets, "id")), ddl.Column(sqlb.Col[int64](other, "id")))
+	_, err := validateContributions(pgRun, []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{bad}}})
+	if !errors.Is(err, ddl.ErrForeignColumn) || !errors.Is(err, ErrInvalid) || !errors.Is(err, errInvalidContribution) {
+		t.Fatalf("a table holding another table's column: %v, want ddl.ErrForeignColumn, ErrInvalid and errInvalidContribution", err)
+	}
+	if got := refusals(err); len(got) != 1 || got[0].rule != "describes" || got[0].object != "table 0" {
+		t.Fatalf("refusals = %v, want the one table", got)
+	}
+	cs := validSet()
+	cs[0].Tables = append(cs[0].Tables, described{err: errBoom})
+	if _, err := validateContributions(pgRun, cs); !errors.Is(err, errBoom) {
+		t.Errorf("a Describe that fails: %v, want it wrapped", err)
+	}
 }
 
 // TestValidateContributions_IdentifierLimitIsPerEngine pins decision A17's

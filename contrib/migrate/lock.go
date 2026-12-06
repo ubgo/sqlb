@@ -80,7 +80,9 @@ type LockConfig struct {
 	Locker Locker
 	// Name names the lock: two ledgers with the same name serialize, and
 	// ones with different names do not. On Postgres it becomes the advisory
-	// key through AdvisoryKey, on MySQL it is GET_LOCK's name, and on SQLite
+	// key through AdvisoryKey, on MySQL it is GET_LOCK's name, which is the
+	// server's rather than a database's (LedgerConfig's default qualifies
+	// it by the database, MySQLNamedLock.PerDatabase), and on SQLite
 	// TableLock's table is Name + "_lock". Required unless Kind is LockNone
 	// or Locker is set.
 	Name string

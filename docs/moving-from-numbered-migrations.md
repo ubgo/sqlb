@@ -142,7 +142,7 @@ table "widgets" column "price": adopting it, the database's differs: default: li
 
 During a rolling deploy the release that still runs `Ledger.Apply` starts beside the one that runs `Auto`, and reads rows `Auto` wrote: a state row, and later change rows. A `Ledger` from a `contrib/migrate` release before the ledger's row kinds reads every row as a migration, so with `RefuseUnknown` it refuses to start on the first state row. Release the module once on a `contrib/migrate` that has the row kinds, still calling `Ledger.Apply`, before the release that switches: that `Ledger` judges only migration rows and breaking changes, and a baseline row is neither, so it keeps starting.
 
-Both releases must also take the same lock. `Config.Ledger.Lock.Name` defaults to the ledger table's name, which is the key `EngineLock` was given in the example; a module that locked its ledger under another key sets that key:
+Both releases must also take the same lock. On Postgres and SQLite `Config.Ledger.Lock.Name` defaults to the ledger table's name, which is the key `EngineLock` was given in the example; a module that locked its ledger under another key sets that key. On MySQL the default is the connection's database's own name (`MySQLNamedLock.PerDatabase`), never the plain key a `Ledger` took, so a MySQL module always sets the key its `Ledger` was locked by:
 
 ```go
 cfg := migrate.Config{Dialect: pg.Dialect{}, Ledger: migrate.LedgerConfig{Lock: migrate.LockConfig{Name: "acme/shop"}}}

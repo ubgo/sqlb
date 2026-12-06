@@ -343,8 +343,8 @@ func collectAuto(t *testing.T, done chan autoResult) autoResult {
 
 // holdMigrationLock takes the migration lock of the ledger table on conn, as
 // another process's run would, and returns what releases it: Postgres's
-// transaction-level advisory lock in a transaction left open, the engine's
-// lock otherwise.
+// transaction-level advisory lock in a transaction left open, the named lock
+// of conn's database on MySQL, the engine's lock otherwise.
 func holdMigrationLock(t *testing.T, e autoEngine, conn *sql.Conn, table string) func() error {
 	t.Helper()
 	ctx := context.Background()
@@ -361,6 +361,10 @@ func holdMigrationLock(t *testing.T, e autoEngine, conn *sql.Conn, table string)
 		return tx.Commit
 	}
 	lock := migrate.EngineLock(e.d, table)
+	if e.name == render.DialectMySQL {
+		// Auto's default lock on MySQL is the database's own.
+		lock = migrate.MySQLNamedLock{Name: table, PerDatabase: true}
+	}
 	if err := lock.Lock(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
