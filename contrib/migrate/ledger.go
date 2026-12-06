@@ -599,19 +599,74 @@ func (p PostgresAdvisoryLock) Unlock(ctx context.Context, conn *sql.Conn) error 
 // run, as it always was. MySQL takes its wait in whole seconds, so the wait
 // is Wait, or ctx's remaining time, rounded up, or DefaultLockWait when
 // neither is set.
+//
+// GET_LOCK's names are the server's, not a database's: two databases on one
+// server that take the same name exclude each other. PerDatabase makes the
+// name the connection's database's own, which is what Auto's default lock is
+// when the ledger has no LedgerConfig.Schema and so lives in whatever
+// database the connection is in.
 type MySQLNamedLock struct {
 	Name string
 	// Wait is how long Lock waits for another holder: zero uses ctx's
 	// deadline or DefaultLockWait, a positive duration waits that long (or
 	// until ctx's earlier deadline), and LockNoWait tries once.
 	Wait time.Duration
+	// PerDatabase qualifies Name by the connection's database, read with
+	// DATABASE() each time the lock is taken or released, so runs in two
+	// databases of one server take two locks and runs in one database
+	// still take one. The name taken is Name's first 47 characters, "@" and
+	// the first 16 hex digits of SHA-256(Name, a zero byte, the database),
+	// 64 characters at most, the longest GET_LOCK takes; in SQL,
+	// CONCAT(LEFT(name, 47), '@', LEFT(SHA2(CONCAT(name, CHAR(0),
+	// DATABASE()), 256), 16)). A connection with no database hashes an
+	// empty name. A migration that changes the connection's database with
+	// USE would release another name than it took, and the unqualified
+	// ledger table would move with it, so it must not.
+	PerDatabase bool
 }
 
 // DefaultLockWait is how long a lock waits when ctx has no deadline.
 const DefaultLockWait = 60 * time.Second
 
+// mysqlLockNameMax is the longest name GET_LOCK takes, in characters: MySQL
+// 8.4 refuses a longer one with error 4163 when the lock is taken.
+const mysqlLockNameMax = 64
+
+// mysqlLockHash is how many hex digits of the hash a PerDatabase name keeps:
+// 64 bits, so two databases of one server meet on one name only by a
+// collision no server holds enough databases to make likely.
+const mysqlLockHash = 16
+
+// perDatabaseLockName is the GET_LOCK name of name in database db, as
+// MySQLNamedLock.PerDatabase describes it.
+func perDatabaseLockName(name, db string) string {
+	sum := sha256.Sum256([]byte(name + "\x00" + db))
+	prefix := []rune(name)
+	if keep := mysqlLockNameMax - 1 - mysqlLockHash; len(prefix) > keep {
+		prefix = prefix[:keep]
+	}
+	return string(prefix) + "@" + hex.EncodeToString(sum[:])[:mysqlLockHash]
+}
+
+// name is the GET_LOCK name the lock takes on conn: Name, or under
+// PerDatabase Name qualified by the connection's database.
+func (m MySQLNamedLock) name(ctx context.Context, conn *sql.Conn) (string, error) {
+	if !m.PerDatabase {
+		return m.Name, nil
+	}
+	var db sql.NullString
+	if err := conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&db); err != nil {
+		return "", fmt.Errorf("migrate: lock %s: the connection's database: %w", m.Name, err)
+	}
+	return perDatabaseLockName(m.Name, db.String), nil
+}
+
 // Lock waits for the lock and fails with ErrLocked when the wait runs out.
 func (m MySQLNamedLock) Lock(ctx context.Context, conn *sql.Conn) error {
+	name, err := m.name(ctx, conn)
+	if err != nil {
+		return err
+	}
 	wait := DefaultLockWait
 	if m.Wait != 0 {
 		wait = max(m.Wait, 0)
@@ -622,18 +677,22 @@ func (m MySQLNamedLock) Lock(ctx context.Context, conn *sql.Conn) error {
 	secs := int64((wait + time.Second - 1) / time.Second)
 	secs = max(secs, 0)
 	var got sql.NullInt64
-	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", m.Name, secs).Scan(&got); err != nil {
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", name, secs).Scan(&got); err != nil {
 		return err
 	}
 	if !got.Valid || got.Int64 != 1 {
-		return fmt.Errorf("%w: %s", ErrLocked, m.Name)
+		return fmt.Errorf("%w: %s", ErrLocked, name)
 	}
 	return nil
 }
 
 // Unlock releases it.
 func (m MySQLNamedLock) Unlock(ctx context.Context, conn *sql.Conn) error {
-	_, err := conn.ExecContext(ctx, "SELECT RELEASE_LOCK(?)", m.Name)
+	name, err := m.name(ctx, conn)
+	if err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, "SELECT RELEASE_LOCK(?)", name)
 	return err
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/render"
 )
 
 // Moving onto the central ledger. An application whose tables were made by
@@ -523,9 +524,34 @@ func (f LegacyLedger) adoptable(row LegacyRow) (AdoptedRow, bool, error) {
 }
 
 // legacyRows reads every row of the ledger table l names through its four
-// original columns, as text, in no particular order.
+// original columns, as text, in no particular order. On SQLite it first
+// checks the table has the four and refuses one that lacks any, naming them:
+// SQLite takes a double-quoted name that is no column as a string literal, so
+// SELECT "owner" from a table with no owner column returns the text owner on
+// every row instead of failing, and the rows would be adopted under an owner
+// called owner. Postgres and MySQL refuse an unknown column themselves.
 func (l Ledger) legacyRows(ctx context.Context, q execQuerier) ([]LegacyRow, error) {
 	d := l.dialect
+	if render.DialectName(d) == render.DialectSQLite {
+		present, err := l.presentColumns(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		// SQLite matches a column name in any case, so the check does too.
+		folded := map[string]bool{}
+		for c := range present {
+			folded[strings.ToLower(c)] = true
+		}
+		var missing []string
+		for _, c := range []string{colOwner, colName, colChecksum, colAppliedAt} {
+			if !folded[c] {
+				missing = append(missing, c)
+			}
+		}
+		if len(missing) > 0 {
+			return nil, fmt.Errorf("migrate: reading the ledger %s: it has no column %s; a legacy ledger has the four columns owner, name, checksum and applied_at", l.label(), strings.Join(missing, ", "))
+		}
+	}
 	rows, err := q.QueryContext(ctx, "SELECT "+strings.Join([]string{d.QuoteIdent(colOwner), d.QuoteIdent(colName), d.QuoteIdent(colChecksum), d.QuoteIdent(colAppliedAt)}, ", ")+
 		" FROM "+l.table.Qualified(d))
 	if err != nil {

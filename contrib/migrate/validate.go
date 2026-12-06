@@ -39,6 +39,11 @@ type refusal struct {
 	object string
 	// reason says what is wrong and, where there is one, what to do.
 	reason string
+	// cause is the error reason was written from, when a builder refused
+	// (a table's Describe or Build, a statement's render): the refusal
+	// wraps it, so errors.Is finds the builder's own sentinel
+	// (ddl.ErrForeignColumn, say) from Auto as it does from Install.
+	cause error
 }
 
 // Error names the owner and the object, then the reason.
@@ -49,8 +54,20 @@ func (r refusal) Error() string {
 	return "migrate: refused " + r.owner + ": " + r.object + ": " + r.reason
 }
 
-// Unwrap makes every refusal an errInvalidContribution.
-func (r refusal) Unwrap() error { return errInvalidContribution }
+// Unwrap makes every refusal an errInvalidContribution, and also the error
+// it was written from when it has one.
+func (r refusal) Unwrap() []error {
+	if r.cause == nil {
+		return []error{errInvalidContribution}
+	}
+	return []error{errInvalidContribution, r.cause}
+}
+
+// refusedBy is the refusal of object for the builder error err: its reason is
+// err's text, and it wraps err.
+func refusedBy(rule, owner, object string, err error) refusal {
+	return refusal{rule: rule, owner: owner, object: object, reason: err.Error(), cause: err}
+}
 
 // identifierLimit is the longest name an engine keeps, decision A17: Postgres
 // 63 bytes, MySQL 64 characters, SQLite none. Postgres truncates a longer name
@@ -193,7 +210,7 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 			}
 			desc, err := t.Describe()
 			if err != nil {
-				errs = append(errs, refusal{rule: "describes", owner: o.label, object: fmt.Sprintf("table %d", j), reason: err.Error()})
+				errs = append(errs, refusedBy("describes", o.label, fmt.Sprintf("table %d", j), err))
 				continue
 			}
 			o.tables = append(o.tables, ownedTable{def: t, desc: desc})
@@ -201,7 +218,7 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 		for _, x := range c.Extend {
 			t, err := extensionTable(engine, x)
 			if err != nil {
-				errs = append(errs, refusal{rule: "describes", owner: o.label, object: tablePath(schema.Table{Schema: x.Table.Schema, Name: x.Table.Name}), reason: err.Error()})
+				errs = append(errs, refusedBy("describes", o.label, tablePath(schema.Table{Schema: x.Table.Schema, Name: x.Table.Name}), err))
 				continue
 			}
 			o.extends = append(o.extends, t)
@@ -209,7 +226,7 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 		for _, st := range c.Statements {
 			script, rows, err := st.render(cfg.Dialect)
 			if err != nil {
-				errs = append(errs, refusal{rule: "renders", owner: o.label, object: st.path(), reason: err.Error()})
+				errs = append(errs, refusedBy("renders", o.label, st.path(), err))
 				continue
 			}
 			o.statements = append(o.statements, ownedStatement{s: st, script: script, rows: rows})
@@ -689,7 +706,7 @@ func checkConcurrentIfNotExists(v *validation) []refusal {
 		for _, t := range o.tables {
 			script, err := t.def.Build()
 			if err != nil {
-				out = append(out, refusal{owner: o.label, object: tablePath(t.desc), reason: err.Error()})
+				out = append(out, refusedBy("", o.label, tablePath(t.desc), err))
 				continue
 			}
 			for _, st := range script {
@@ -703,7 +720,7 @@ func checkConcurrentIfNotExists(v *validation) []refusal {
 				ip := tablePath(x.desc) + " index " + quote(ix.IndexName())
 				script, err := ix.BuildIndex(false)
 				if err != nil {
-					out = append(out, refusal{owner: o.label, object: ip, reason: err.Error()})
+					out = append(out, refusedBy("", o.label, ip, err))
 					continue
 				}
 				for _, st := range script {

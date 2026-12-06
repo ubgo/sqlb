@@ -151,7 +151,8 @@ func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
 // of its own brings a lock of the same name; a ledger in a schema is that
 // schema's table under a lock named "<schema>.<table>", so it never waits on
 // a ledger of the same name in another schema; a lock name set for an
-// application's old key is kept; and the clock reaches the rows.
+// application's old key is kept; on MySQL the default of a ledger with no
+// schema is its database's own; and the clock reaches the rows.
 func TestConfigLedger_LockIsNamedAfterTheTable(t *testing.T) {
 	for _, c := range []struct {
 		ledger    LedgerConfig
@@ -174,9 +175,27 @@ func TestConfigLedger_LockIsNamedAfterTheTable(t *testing.T) {
 			t.Errorf("%+v: table %+v, lock %#v, clock %v; want %s.%s under PostgresXactLock named %s", c.ledger, l.table, l.lock, l.now(), c.schema, c.table, c.lockNamed)
 		}
 	}
-	l, err := Config{Dialect: mysql.Dialect{}, Ledger: LedgerConfig{Schema: "shop"}}.ledger()
-	if err != nil || l.table != (sqlb.Table{Schema: "shop", Name: DefaultLedgerTable}) || l.lock != (MySQLNamedLock{Name: "shop." + DefaultLedgerTable}) {
-		t.Errorf("a MySQL ledger in database shop: %+v under %#v (%v)", l.table, l.lock, err)
+	// On MySQL, whose lock names are the server's, a ledger with no schema
+	// is in the connection's database and its default lock is that
+	// database's own; a named database, or a name the application gave, is
+	// taken as it is.
+	for _, c := range []struct {
+		ledger LedgerConfig
+		lock   MySQLNamedLock
+	}{
+		{LedgerConfig{}, MySQLNamedLock{Name: DefaultLedgerTable, PerDatabase: true}},
+		{LedgerConfig{Table: "widgets_ledger", Lock: LockConfig{Wait: LockNoWait}}, MySQLNamedLock{Name: "widgets_ledger", Wait: LockNoWait, PerDatabase: true}},
+		{LedgerConfig{Lock: LockConfig{Name: DefaultLedgerTable}}, MySQLNamedLock{Name: DefaultLedgerTable}},
+		{LedgerConfig{Schema: "shop"}, MySQLNamedLock{Name: "shop." + DefaultLedgerTable}},
+		{LedgerConfig{Schema: "shop", Lock: LockConfig{Name: "widgets_migrations"}}, MySQLNamedLock{Name: "widgets_migrations"}},
+	} {
+		l, err := Config{Dialect: mysql.Dialect{}, Ledger: c.ledger}.ledger()
+		if err != nil || l.lock != c.lock {
+			t.Errorf("MySQL %+v: lock %#v (%v), want %#v", c.ledger, l.lock, err, c.lock)
+		}
+	}
+	if l, err := (Config{Dialect: mysql.Dialect{}, Ledger: LedgerConfig{Lock: LockConfig{Kind: LockNone}}}).ledger(); err != nil || l.lock != (noLock{}) {
+		t.Errorf("MySQL with LockNone: %#v (%v)", l.lock, err)
 	}
 	if _, err := (Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Lock: LockConfig{Kind: LockKind(9)}}}).ledger(); !errors.Is(err, ErrBadLock) {
 		t.Errorf("a lock kind outside the three: %v", err)

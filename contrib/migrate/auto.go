@@ -64,7 +64,8 @@ import (
 
 // Config is how a run reaches the database and what it may do there. Its
 // zero value is the default apart from Dialect, which a run needs: the
-// ledger sqlb_migrations under a lock of the same name, no direct connection,
+// ledger sqlb_migrations under a lock of the same name (on MySQL, the
+// connection's database's own), no direct connection,
 // a lock_timeout of DefaultLockTimeout, NewerRefuseBreaking, changes applied,
 // nothing reported and time.Now as the clock. Auto, PlanDB, Check and Inspect
 // take the same Config, so a plan is made exactly as the run would make it.
@@ -165,7 +166,11 @@ type Config struct {
 // library never chooses a ledger of its own, it only returns its
 // contribution. The lock's name defaults to the table's, schema-qualified
 // when Schema is set, so two runs on one ledger exclude each other and runs
-// on different ledgers do not; an application moving from its own Ledger
+// on different ledgers do not. On MySQL, whose lock names are the server's,
+// a ledger with no Schema is in the connection's database, and the default
+// lock is that database's own (MySQLNamedLock.PerDatabase), so two
+// databases on one server never wait on each other. An application moving
+// from its own Ledger
 // sets Lock.Name to the key that Ledger was locked by, so the release that
 // still runs Ledger.Apply and the one that runs Auto exclude each other
 // during the switch.
@@ -186,7 +191,9 @@ type LedgerConfig struct {
 	// on SQLite is refused before anything is read.
 	Schema string
 	// Lock is the ledger's lock, as NewLock builds it; a zero Name is the
-	// table's name, and a zero Kind is LockTransaction.
+	// table's name (on MySQL with no Schema, qualified by the connection's
+	// database as MySQLNamedLock.PerDatabase says), and a zero Kind is
+	// LockTransaction. A Name given is taken as it is.
 	Lock LockConfig
 }
 
@@ -480,12 +487,21 @@ func (cfg Config) ledger() (Ledger, error) {
 		return Ledger{}, fmt.Errorf("%w: %q", errLedgerSchemaSQLite, schemaName)
 	}
 	lc := cfg.Ledger.Lock
-	if lc.Name == "" {
+	named := lc.Name != ""
+	if !named {
 		lc.Name = ddl.RefTableName(schemaName, table)
 	}
 	lock, err := NewLock(cfg.Dialect, lc)
 	if err != nil {
 		return Ledger{}, err
+	}
+	// A ledger with no schema is in the connection's database, and MySQL's
+	// lock names are the server's, so the default name is that database's
+	// own: two databases on one server never wait on each other's runs. A
+	// name the application gave is taken as it is.
+	if m, ok := lock.(MySQLNamedLock); ok && !named && schemaName == "" {
+		m.PerDatabase = true
+		lock = m
 	}
 	l, err := NewLedger(cfg.Dialect, table, lock)
 	if err != nil {
