@@ -148,7 +148,7 @@ type planner struct {
 func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, cfg Config) ([]change, []Finding) {
 	p := &planner{engine: render.DialectName(cfg.Dialect), cfg: cfg, o: o, live: live, canon: canon, prev: prev}
 	p.reads = catalogReads[p.engine]
-	h, err := newHints(descriptions(o.tables), o.c.Renames, o.c.Retired)
+	h, err := newHints(o.hintTables(), o.c.Renames, o.c.Retired)
 	if err != nil {
 		p.refuse("", err.Error(), nil)
 		return nil, p.findings
@@ -163,6 +163,9 @@ func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, c
 			create = append(create, t)
 		}
 	}
+	// An extended table is never created by its extension: the owner's view
+	// holds it, empty when its owner has not created it yet (claims.view).
+	existing = append(existing, o.extends...)
 	for _, t := range creationOrder(create) {
 		p.createTable(t)
 	}
@@ -181,12 +184,12 @@ func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, c
 }
 
 // liveNames is every table name an owner's plan reads from the catalogue:
-// each declared table, each name a rename hint says one had, and each
-// retired table, as catalog.Key writes them, sorted and without repeats.
+// each declared or extended table, each name a rename hint says one had, and
+// each retired table, as catalog.Key writes them, sorted and without repeats.
 // Nothing else is read, so a table no definition names is never judged.
 func liveNames(o owned, h hints) []string {
 	var names []string
-	for _, t := range o.tables {
+	for _, t := range slices.Concat(o.tables, o.extends) {
 		names = append(names, catalog.Key(t.desc.Schema, t.desc.Name))
 		for _, old := range h.renamedFrom[tablePath(t.desc)] {
 			names = append(names, catalog.Key(t.desc.Schema, old))

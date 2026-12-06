@@ -34,10 +34,14 @@ type Table interface {
 // panic, since a Tables slice built conditionally is where one comes from.
 // No contributions give an empty Script.
 //
-// It reads each contribution's Owner and Tables only. Generation, Engines,
-// Requires, Migrations, Renames and Retired describe a database that already
-// exists and its history, which a fresh install has none of, so they are
-// ignored here rather than refused.
+// It reads each contribution's Owner, Tables and Extend: after every table,
+// each extension's columns are added with the engine's ADD COLUMN and its
+// indexes created, owners by name, so a plugin's columns on its library's
+// table are part of a fresh install; an extension of a table no contribution
+// creates is schema.ErrMissingTable. Generation, Engines, Requires,
+// Migrations, Renames and Retired describe a database that already exists
+// and its history, which a fresh install has none of, so they are ignored
+// here rather than refused.
 func Install(contribs ...Contribution) (ddl.Script, error) {
 	byKey := map[string]Table{}
 	set, err := schema.New("")
@@ -71,7 +75,11 @@ func Install(contribs ...Contribution) (ddl.Script, error) {
 		}
 		out = append(out, s...)
 	}
-	return out, nil
+	ext, err := installExtensions(contribs, byKey)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, ext...), nil
 }
 
 // ErrNilTable is returned by Install for a nil entry in a Contribution's

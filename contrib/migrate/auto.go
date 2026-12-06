@@ -370,6 +370,9 @@ type session struct {
 	ledger Ledger
 	owners []owned
 	refs   references
+	// claims is which owner each column and index of an extended table is
+	// (claimsOf), what each owner's view of the catalogue is cut by.
+	claims claims
 	conn   *sql.Conn
 	runner runner
 	report reporter
@@ -411,7 +414,8 @@ func open(ctx context.Context, db *sql.DB, cfg Config, cs []Contribution) (*sess
 	if err != nil {
 		return nil, fmt.Errorf("migrate: a connection for the run: %w", err)
 	}
-	return &session{cfg: cfg, ledger: l, owners: owners, refs: referencesOf(owners), conn: conn, runner: newRunner(l, conn, cfg), report: reporter{cfg.Report}}, nil
+	cl, _ := claimsOf(owners)
+	return &session{cfg: cfg, ledger: l, owners: owners, refs: referencesOf(owners), claims: cl, conn: conn, runner: newRunner(l, conn, cfg), report: reporter{cfg.Report}}, nil
 }
 
 // validLegacy refuses an entry of Config.Legacy AdoptLedger would refuse,
@@ -825,7 +829,7 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("migrate: %s: %w", owner, err)
 	}
-	h, err := newHints(descriptions(o.tables), o.c.Renames, o.c.Retired)
+	h, err := newHints(o.hintTables(), o.c.Renames, o.c.Retired)
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("%w (owner %s)", err, owner)
 	}
@@ -834,6 +838,9 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 		return ownerPlan{}, fmt.Errorf("migrate: %s: reading the catalogue: %w", owner, err)
 	}
 	renames := planRenames(o, live, h, s.refs, s.cfg)
+	// The owner compares only what is its own on a table another owner
+	// extends, or on one it extends (claims.view).
+	renames.after = s.claims.view(o, renames.after)
 	canon, err := canonicalise(ctx, q, d, o, renames.after)
 	if err != nil {
 		return ownerPlan{}, err

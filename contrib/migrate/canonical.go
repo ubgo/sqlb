@@ -86,6 +86,20 @@ import (
 //	statement "orders_total_fn" on_change "9f2c..."
 //	step "index_labels" version "2"
 //
+// A table the owner extends (Contribution.Extend) is written among its
+// tables, sorted with them, as a line `extends true` at the table's path and
+// then the extension's columns and indexes as a declared table's; it has no
+// key, comment, foreign key or check of its own, so it writes none, and its
+// renamed and retired columns and indexes are hints at their paths as for a
+// declared table:
+//
+//	table "users" extends true
+//	table "users" column "two_factor_enabled" type "boolean"
+//	table "users" column "two_factor_enabled" default "false"
+//
+// An owner that extends nothing writes no such line, which is why adding
+// extensions moved no existing encoding.
+//
 // An owner with no statements writes none of these lines, which is why
 // adding them moved no existing encoding, and a Once with no DoneBy writes no
 // done_by line, which is why adding DoneBy moved none either. IsMigration
@@ -124,9 +138,11 @@ var errAmbiguousDefinition = errors.New("migrate: two objects of one kind share 
 var errBadHint = errors.New("migrate: a rename or retirement hint names no object the owner declares")
 
 // canonicalEncoding is the version 1 encoding of tables as the dialect's
-// engine defines them, with an owner's hints at their objects' paths. The
-// same tables and hints in any order give the same bytes.
-func canonicalEncoding(d render.Dialect, tables []schema.Table, h hints) (string, error) {
+// engine defines them, with an owner's hints at their objects' paths, and the
+// tables the owner extends, each holding only the extension's columns and
+// indexes. The same tables, extensions and hints in any order give the same
+// bytes.
+func canonicalEncoding(d render.Dialect, tables []schema.Table, h hints, extends ...schema.Table) (string, error) {
 	engine := render.DialectName(d)
 	if engine == render.DialectUnknown {
 		return "", errNoEngineName
@@ -136,10 +152,15 @@ func canonicalEncoding(d render.Dialect, tables []schema.Table, h hints) (string
 	type entry struct {
 		t       schema.Table
 		retired bool
+		// extends is a table the owner extends rather than declares.
+		extends bool
 	}
-	sorted := make([]entry, 0, len(tables)+len(h.retiredTables))
+	sorted := make([]entry, 0, len(tables)+len(h.retiredTables)+len(extends))
 	for _, t := range tables {
 		sorted = append(sorted, entry{t: t})
+	}
+	for _, t := range extends {
+		sorted = append(sorted, entry{t: t, extends: true})
 	}
 	for _, t := range h.retiredTables {
 		sorted = append(sorted, entry{t: schema.Table{Schema: t.Schema, Name: t.Name}, retired: true})
@@ -157,6 +178,9 @@ func canonicalEncoding(d render.Dialect, tables []schema.Table, h hints) (string
 		if en.retired {
 			e.line(tablePath(en.t), "retired", "true")
 			continue
+		}
+		if en.extends {
+			e.line(tablePath(en.t), "extends", "true")
 		}
 		if err := e.table(en.t, h); err != nil {
 			return "", err

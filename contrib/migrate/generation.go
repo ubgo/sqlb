@@ -3,6 +3,7 @@ package migrate
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ubgo/sqlb/render"
@@ -229,11 +230,15 @@ func ownerState(d render.Dialect, c Contribution) (string, error) {
 		}
 		tables = append(tables, desc)
 	}
-	h, err := newHints(tables, c.Renames, c.Retired)
+	extends, err := extensionDescriptions(d, c)
+	if err != nil {
+		return "", fmt.Errorf("migrate: %w", err)
+	}
+	h, err := newHints(append(slices.Clone(tables), descriptions(extends)...), c.Renames, c.Retired)
 	if err != nil {
 		return "", fmt.Errorf("%w (owner %s)", err, c.Owner)
 	}
-	state, err := canonicalEncoding(d, tables, h)
+	state, err := canonicalEncoding(d, tables, h, descriptions(extends)...)
 	if err != nil {
 		return "", fmt.Errorf("%w (owner %s)", err, c.Owner)
 	}
@@ -255,6 +260,9 @@ func stateChange(d render.Dialect, c Contribution) (change, error) {
 		return change{}, err
 	}
 	detail := fmt.Sprintf("%d tables", len(c.Tables))
+	if len(c.Extend) > 0 {
+		detail += fmt.Sprintf(", %d extended", len(c.Extend))
+	}
 	if len(c.Statements) > 0 {
 		detail += fmt.Sprintf(", %d statements", len(c.Statements))
 	}

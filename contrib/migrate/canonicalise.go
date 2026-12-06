@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/render"
@@ -117,7 +118,7 @@ func canonicalise(ctx context.Context, q execQuerier, d render.Dialect, o owned,
 // live one's, each declared check's with each live check's, on every declared
 // table the database has.
 func comparePredicates(out canonical, cmp catalog.PredicateComparer, o owned, live catalog.Snapshot) {
-	for _, t := range o.tables {
+	for _, t := range slices.Concat(o.tables, o.extends) {
 		key := catalog.Key(t.desc.Schema, t.desc.Name)
 		lt, ok := live.Tables[key]
 		if !ok {
@@ -166,7 +167,7 @@ type columnToAdd struct {
 // database has lacks, in the order declared.
 func columnsToAdd(o owned, live catalog.Snapshot) []columnToAdd {
 	var out []columnToAdd
-	for _, t := range o.tables {
+	for _, t := range slices.Concat(o.tables, o.extends) {
 		key := catalog.Key(t.desc.Schema, t.desc.Name)
 		lt, ok := live.Tables[key]
 		if !ok {

@@ -63,8 +63,10 @@ func ordersDef() definedTable {
 }
 
 // validSet is two owners every rule accepts, using every field validation
-// reads: engines, a migration, a hint of every kind, and a statement of every
-// kind and script, each covering the engines its owner runs on.
+// reads: engines, a migration, a hint of every kind, a statement of every
+// kind and script, each covering the engines its owner runs on, and an
+// extension of the first owner's table by the second, with an index that
+// names a column of the table besides its own and a column it retired.
 func validSet() []Contribution {
 	return []Contribution{
 		{
@@ -83,9 +85,10 @@ func validSet() []Contribution {
 		},
 		{
 			Owner: "acme/orders", Generation: 1, Tables: []Table{ordersDef()},
+			Extend:     []TableExtension{orderCountExtension()},
 			Migrations: []Migration{{Name: "0001_seed"}, {Owner: "acme/orders", Name: "0002_backfill"}},
 			Renames:    []Rename{RenameConstraint(ddl.TableConstraint{Table: ordersT, Name: "orders_id_ok"}, "orders_id_check")},
-			Retired:    []Retirement{RetireIndex(ordersT, "orders_by_day"), RetireConstraint(ddl.TableConstraint{Table: ordersT, Name: "orders_old_ck"})},
+			Retired:    []Retirement{RetireIndex(ordersT, "orders_by_day"), RetireConstraint(ddl.TableConstraint{Table: ordersT, Name: "orders_old_ck"}), RetireColumn(widgetsT, "orders_legacy")},
 			Statements: []Statement{
 				Once("seed_orders", Raw(EnginePostgres, "INSERT PG"), Raw(EngineSQLite, "INSERT LITE"), Raw(EngineMySQL, "INSERT MY")).Idempotent(),
 				Once("backfill_orders", backfillTitles()),
@@ -93,6 +96,22 @@ func validSet() []Contribution {
 			},
 		},
 	}
+}
+
+// orderCountExtension is acme/orders' column on acme/widgets' table, with an
+// index on it and the table's own title column.
+func orderCountExtension() TableExtension {
+	count := sqlb.Col[int64](widgetsT, "order_count")
+	return TableExtension{
+		Table:   widgetsT,
+		Columns: []ddl.ColumnSpec{ddl.Column(count).Default(0)},
+		Indexes: []ExtensionIndex{pg.CreateIndex(pg.Index{Name: "widgets_by_order_count"}, widgetsT).OnColumns(count, sqlb.Col[string](widgetsT, "title"))},
+	}
+}
+
+// withExtension replaces acme/orders' extension by the one f makes from it.
+func withExtension(f func(x *TableExtension)) func([]Contribution) []Contribution {
+	return set(1, func(c *Contribution) { f(&c.Extend[0]) })
 }
 
 // pgRun is a Postgres run.
@@ -147,7 +166,7 @@ func refusalCases() []refusalCase {
 	return []refusalCase{
 		{name: "no owner", rule: "owner name", change: set(0, func(c *Contribution) { c.Owner = "" }), owner: "contribution 1 (no owner)"},
 		{name: "owner app", rule: "owner name", change: set(1, func(c *Contribution) { c.Owner = "app"; c.Migrations = nil }), owner: "refused app:"},
-		{name: "owner twice", rule: "owner unique", change: set(1, func(c *Contribution) { c.Owner = "acme/widgets"; c.Migrations = nil }), owner: "acme/widgets"},
+		{name: "owner twice", rule: "owner unique", change: set(1, func(c *Contribution) { c.Owner = "acme/widgets"; c.Migrations, c.Extend, c.Retired = nil, nil, nil }), owner: "acme/widgets"},
 		{name: "generation zero", rule: "generation", change: set(0, func(c *Contribution) { c.Generation = 0 }), owner: "acme/widgets"},
 		{name: "unknown engine", rule: "engines", change: set(0, func(c *Contribution) { c.Engines = append(c.Engines, "postgresql") }), owner: "acme/widgets", object: `"postgresql"`},
 		{name: "engine left out", rule: "engines", change: set(0, func(c *Contribution) { c.Engines = []Engine{EngineSQLite} }), owner: "acme/widgets", object: "sqlite only"},
@@ -194,8 +213,41 @@ func refusalCases() []refusalCase {
 		{name: "a column retired concurrently", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "legacy").Concurrently()) }), owner: "acme/widgets", object: `table "widgets" column "legacy": retires column "legacy" concurrently, which only an index's drop can be`},
 		{name: "retired column still declared", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "title")) }), owner: "acme/widgets", object: `table "widgets" column "title": retires column "title", which table "widgets" still declares`},
 		{name: "retired constraint on an undeclared table", rule: "retired", change: set(1, func(c *Contribution) {
-			c.Retired = append(c.Retired, RetireConstraint(ddl.TableConstraint{Table: widgetsT, Name: "widgets_ck"}))
-		}), owner: "acme/orders", object: `retires constraint "widgets_ck" of table "widgets", which the owner does not declare`},
+			c.Retired = append(c.Retired, RetireConstraint(ddl.TableConstraint{Table: sqlb.Table{Name: "catalogue"}, Name: "catalogue_ck"}))
+		}), owner: "acme/orders", object: `retires constraint "catalogue_ck" of table "catalogue", which the owner does not declare`},
+		{name: "retired extension column still declared", rule: "retired", change: set(1, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "order_count")) }),
+			owner: "acme/orders", object: `table "widgets" column "order_count": retires column "order_count", which table "widgets" still declares`},
+		{name: "an extended table retired", rule: "retired", change: set(1, func(c *Contribution) { c.Retired = append(c.Retired, RetireTable(widgetsT)) }),
+			owner: "acme/orders", object: `table "widgets": retired, but acme/widgets still declares it`},
+		{name: "an extension of a table no contribution declares", rule: "extend", change: set(1, func(c *Contribution) {
+			c.Extend = append(c.Extend, TableExtension{Table: sqlb.Table{Name: "accounts"}, Columns: []ddl.ColumnSpec{ddl.Column(sqlb.Col[bool](sqlb.Table{Name: "accounts"}, "verified")).Default(false)}})
+		}), owner: "acme/orders", object: `table "accounts": extended, and no contribution of the run declares the table`},
+		{name: "an extension of the owner's own table", rule: "extend", change: set(0, func(c *Contribution) {
+			c.Extend = []TableExtension{{Table: widgetsT, Columns: []ddl.ColumnSpec{ddl.Column(sqlb.Col[bool](widgetsT, "hidden")).Default(false)}}}
+		}), owner: "acme/widgets", object: `table "widgets": extended by the owner that declares it`},
+		{name: "one table extended twice by one owner", rule: "extend", change: set(1, func(c *Contribution) {
+			c.Extend = append(c.Extend, TableExtension{Table: widgetsT, Columns: []ddl.ColumnSpec{ddl.Column(sqlb.Col[bool](widgetsT, "on_order")).Default(false)}})
+		}), owner: "acme/orders", object: `table "widgets": extended twice`},
+		{name: "an extension index naming a column nobody declares", rule: "extend", change: withExtension(func(x *TableExtension) {
+			x.Indexes = []ExtensionIndex{pg.CreateIndex(pg.Index{Name: "widgets_by_colour"}, widgetsT).OnColumns(sqlb.Col[string](widgetsT, "colour"))}
+		}), owner: "acme/orders", object: `table "widgets" index "widgets_by_colour": names column "colour", which neither acme/widgets nor an extension of the table declares`},
+		{name: "a column the table's owner declares too", rule: "extend", change: withExtension(func(x *TableExtension) {
+			x.Columns = append(x.Columns, ddl.Column(sqlb.Col[string](widgetsT, "title")))
+		}), owner: "acme/orders", object: `table "widgets" column "title": declares it, and acme/widgets declares it`},
+		{name: "a column the table's owner retires", rule: "extend", change: withExtension(func(x *TableExtension) {
+			x.Columns = append(x.Columns, ddl.Column(sqlb.Col[string](widgetsT, "legacy")).Nullable())
+		}), owner: "acme/orders", object: `table "widgets" column "legacy": declares it, and acme/widgets retires it`},
+		{name: "an extension column the table's owner renames from", rule: "extend", change: withExtension(func(x *TableExtension) {
+			x.Columns = append(x.Columns, ddl.Column(sqlb.Col[string](widgetsT, "name")).Nullable())
+		}), owner: "acme/orders", object: `table "widgets" column "name": declares it, and acme/widgets renames from it`},
+		{name: "a column two extensions declare", rule: "extend", change: func(cs []Contribution) []Contribution {
+			return append(cs, Contribution{Owner: "acme/reviews", Generation: 1, Extend: []TableExtension{{Table: widgetsT, Columns: []ddl.ColumnSpec{ddl.Column(sqlb.Col[int64](widgetsT, "order_count")).Default(0)}}}})
+		}, owner: "acme/reviews", object: `table "widgets" column "order_count": declares it, and acme/orders declares it`},
+		{name: "a rename of a table the owner only extends", rule: "extend", change: set(1, func(c *Contribution) { c.Renames = append(c.Renames, RenameTable(widgetsT, "gizmos")) }),
+			owner: "acme/orders", object: `table "widgets": renames a table the owner only extends`},
+		{name: "a retired constraint on a table the owner only extends", rule: "extend", change: set(1, func(c *Contribution) {
+			c.Retired = append(c.Retired, RetireConstraint(ddl.TableConstraint{Table: widgetsT, Name: "widgets_count_ck"}))
+		}), owner: "acme/orders", object: `table "widgets" constraint "widgets_count_ck": retires a constraint of a table the owner only extends`},
 		{name: "zero retirement", rule: "retired", change: set(1, func(c *Contribution) { c.Retired = append(c.Retired, Retirement{}) }), owner: "acme/orders", object: "a Retirement not made by"},
 		{name: "rename target not declared", rule: "renamed", change: set(0, func(c *Contribution) {
 			c.Renames = append(c.Renames, RenameColumn(sqlb.Col[string](widgetsT, "label"), "caption"))
@@ -209,7 +261,7 @@ func refusalCases() []refusalCase {
 			c.Tables[0] = d
 			c.Renames = append(c.Renames, RenameIndex(pg.CreateIndex(pg.Index{Name: "widgets_by_title"}, widgetsT).OnColumns(sqlb.Col[string](widgetsT, "title")), "widgets_by_id"))
 		}), owner: "acme/widgets", object: `table "widgets" index "widgets_by_title": renames index "widgets_by_title" from "widgets_by_id"`},
-		{name: "table renamed from another owner's table", rule: "renamed", change: set(1, func(c *Contribution) { c.Renames = append(c.Renames, RenameTable(ordersT, "widgets")) }), owner: "acme/orders", object: `table "orders": renamed from "widgets", which acme/widgets still declares`},
+		{name: "table renamed from another owner's table", rule: "renamed", change: set(0, func(c *Contribution) { c.Renames = append(c.Renames, RenameTable(widgetsT, "orders")) }), owner: "acme/widgets", object: `table "widgets": renamed from "orders", which acme/orders still declares`},
 		{name: "rename to its own name", rule: "renamed", change: set(0, func(c *Contribution) { c.Renames = append(c.Renames, RenameTable(widgetsT, "widgets")) }), owner: "acme/widgets", object: `renames table "widgets" to its own name`},
 		{name: "zero rename", rule: "renamed", change: set(0, func(c *Contribution) { c.Renames = append(c.Renames, RenameIndex(nil, "x")) }), owner: "acme/widgets", object: "a Rename not made by"},
 		{name: "migration of another owner", rule: "migration owner", change: set(1, func(c *Contribution) {
@@ -422,8 +474,8 @@ func TestRenameIndex_ANilIndexIsTheZeroRename(t *testing.T) {
 	}
 }
 
-// TestInstall_IgnoresTheRunFields pins that Install reads Owner and Tables
-// only: a contribution with hints, engines and migrations that validation
+// TestInstall_IgnoresTheRunFields pins that Install reads Owner, Tables and
+// Extend only: a contribution with hints, engines and migrations that validation
 // would refuse still installs.
 func TestInstall_IgnoresTheRunFields(t *testing.T) {
 	c := Contribution{
