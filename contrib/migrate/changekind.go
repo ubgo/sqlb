@@ -241,7 +241,10 @@ func (s engineSupport) on(engine string) support {
 
 // changeEngines is what every engine does with every kind. Phase 1 makes
 // every kind on Postgres, and only CREATE TABLE and ADD COLUMN on SQLite and
-// MySQL; every supportNotInPhase1 entry below is phase 2's list, for one of
+// MySQL; phase 2 makes every SQLite kind but adding an index (plain
+// statements, or the table rebuild of plan_sqlite.go), and SQLite skips
+// rebuild index and validate constraint, which never arise there. Every
+// supportNotInPhase1 entry below is what phase 2 still has to do, for one of
 // three reasons:
 //
 //   - the engine needs a statement phase 1 does not write: SQLite changes a
@@ -267,25 +270,25 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateTable:        {supportRuns, supportRuns, supportRuns},
 	ChangeAddColumn:          {supportRuns, supportRuns, supportRuns},
 	ChangeAddIndex:           {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeRebuildIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeReplaceIndex:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeSetDefault:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropDefault:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeSetNotNull:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropNotNull:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeAlterType:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeAddForeignKey:      {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeAddCheck:           {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeReplaceCheck:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeValidateConstraint: {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeRenameTable:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeRenameColumn:       {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeRenameIndex:        {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeRenameConstraint:   {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropTable:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropColumn:         {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropIndex:          {supportRuns, supportNotInPhase1, supportNotInPhase1},
-	ChangeDropConstraint:     {supportRuns, supportNotInPhase1, supportNotInPhase1},
+	ChangeRebuildIndex:       {supportRuns, supportSkipped, supportNotInPhase1},
+	ChangeReplaceIndex:       {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeSetDefault:         {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeDropDefault:        {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeSetNotNull:         {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeDropNotNull:        {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeAlterType:          {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeAddForeignKey:      {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeAddCheck:           {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeReplaceCheck:       {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeValidateConstraint: {supportRuns, supportSkipped, supportNotInPhase1},
+	ChangeRenameTable:        {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeRenameColumn:       {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeRenameIndex:        {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeRenameConstraint:   {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeDropTable:          {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeDropColumn:         {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeDropIndex:          {supportRuns, supportRuns, supportNotInPhase1},
+	ChangeDropConstraint:     {supportRuns, supportRuns, supportNotInPhase1},
 	ChangeComment:            {supportRuns, supportSkipped, supportNotInPhase1},
 	ChangeCreateExtension:    {supportRuns, supportSkipped, supportSkipped},
 }

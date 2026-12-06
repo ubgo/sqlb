@@ -33,7 +33,9 @@ import (
 // Every difference is either a change, a refusal or a finding:
 //
 //   - A change is a kind the engine makes (changeEngines): creating a table
-//     and adding a column on every engine, and on Postgres adding,
+//     and adding a column on every engine, on SQLite every other kind but
+//     adding an index, most of them folded into one rebuild of the table
+//     (plan_sqlite.go), and on Postgres adding,
 //     rebuilding and replacing an index (plan_index.go), changing a type
 //     (plan_type.go), a default or a nullability (plan_default_null.go),
 //     setting a comment (plan_pg.go), and adding and validating a foreign
@@ -108,7 +110,7 @@ type engineReads struct {
 var catalogReads = map[string]engineReads{
 	render.DialectPostgres: {columnFacts: true, checks: true, comments: true},
 	render.DialectMySQL:    {columnFacts: true, checks: true, comments: true},
-	render.DialectSQLite:   {},
+	render.DialectSQLite:   {checks: true},
 }
 
 // planner holds one owner's diff as it is made.
@@ -126,6 +128,11 @@ type planner struct {
 	// after every other change of the owner (diff says why).
 	constraintChanges []change
 	findings          []Finding
+	// rebuild is every difference of the SQLite table being compared that
+	// only a rebuild makes (plan_sqlite.go).
+	rebuild []rebuildDifference
+	// tableBeingCompared is the declared table compareTable is comparing.
+	tableBeingCompared schema.Table
 }
 
 // diff plans one owner: o's tables against live, the catalogue's snapshot of
@@ -244,6 +251,11 @@ func notMade(k ChangeKind, engine, owner, object, why string) (Finding, bool) {
 // shape.
 func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 	tp := tablePath(t.desc)
+	p.tableBeingCompared = t.desc
+	if p.engine == render.DialectSQLite {
+		changesAt, constraintsAt := len(p.changes), len(p.constraintChanges)
+		defer p.planSQLiteRebuild(t, lt, changesAt, constraintsAt)
+	}
 	if !slices.Equal(t.desc.PrimaryKey, lt.PrimaryKey) {
 		p.refuse(tp, fmt.Sprintf("the primary key is %s in the database and %s declared; migrate never changes a primary key", cols(lt.PrimaryKey), cols(t.desc.PrimaryKey)), nil)
 	}
@@ -784,6 +796,21 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 	}
 }
 
+// sqliteRenamedCheck is the old name a rename hint gives the declared check
+// at path, when the run is on SQLite and the live table has a check of that
+// name, and whether it does.
+func (p *planner) sqliteRenamedCheck(path string, live map[string]schema.Check) (string, bool) {
+	if p.engine != render.DialectSQLite {
+		return "", false
+	}
+	for _, old := range p.h.renamedFrom[path] {
+		if _, ok := live[old]; ok {
+			return old, true
+		}
+	}
+	return "", false
+}
+
 // foreignKeyDifference says how a declared foreign key differs from the live
 // one, and whether it does.
 func foreignKeyDifference(fk, g schema.ForeignKey, defaultSchema string) (string, bool) {
@@ -827,6 +854,15 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 		cp := tp + " check " + quote(c.Name)
 		lc, ok := liveByName[c.Name]
 		if !ok {
+			if old, renamed := p.sqliteRenamedCheck(cp, liveByName); renamed {
+				// SQLite renames a check only by rebuilding the table, so
+				// the rename is the rebuild's, not a change of the rename
+				// phase (plan_rename.go).
+				matched[old] = true
+				p.needRebuild(ChangeRenameConstraint, cp, fmt.Sprintf("from %q; breaking: a release from before it still uses %q", old, old), EffectBreaking,
+					violationsCheck(p.cfg.Dialect, tableRef(t).Qualified(p.cfg.Dialect), t.PrimaryKey, c))
+				continue
+			}
 			p.planConstraint(constraintChange{kind: ChangeAddCheck, t: ot, name: c.Name, path: cp, why: "the database does not have it", check: &c})
 			continue
 		}

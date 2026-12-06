@@ -675,6 +675,7 @@ Generated from the source by `task docs:reference`. Every exported name in `sqli
 | `sqlite.CopyAs` | CopyAs fills a column of the new table with e, an expression of the new column's own Go type over the old table, so a type change is only writable with a conversion that produces the new type: text to integer needs a cast returning int64 |
 | `sqlite.RebuildQuery` | a table rebuild with no new definition yet |
 | `sqlite.Rebuild` | Rebuild starts the table rebuild SQLite's documentation gives for every change ALTER TABLE cannot make: a column's type, a constraint, a key |
+| `sqlite.ErrRebuildOtherTable` | returned by a rebuild IntoDeclared whose definition declares another table than the one rebuilt |
 | `sqlite.RebuildStatement` | a rebuild with its new definition |
 
 ### rtree
@@ -849,6 +850,6 @@ Generated from the source by `task docs:reference`. Every exported name in `sqli
 | `sqlite.OnConflict` | OnConflict targets the given columns, which must be a unique index |
 | `sqlite.Excluded` | Excluded references the row that would have been inserted, inside a DO UPDATE |
 
-304 exported names.
+305 exported names.
 
 <!-- END GENERATED REFERENCE -->

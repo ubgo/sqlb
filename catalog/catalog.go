@@ -45,8 +45,10 @@
 // on MySQL, a table's dependents (information_schema.view_table_usage and
 // the foreign keys other tables point at it), which phase 1 does not need
 // because it refuses every drop on MySQL; on SQLite, identity, generated
-// columns, collations and checks, which exist only in the CREATE TABLE text
-// in sqlite_master and would have to be parsed. SQLite names its expression
+// columns and collations, which exist only in the CREATE TABLE text in
+// sqlite_master and would have to be parsed. SQLite's checks are read from
+// that text: every CHECK of the element list, named by its CONSTRAINT or
+// unnamed, with its predicate as written. SQLite names its expression
 // indexes and keeps no comments, row estimates or anything Postgres-only. A
 // SQLite generated column is not listed at all: pragma_table_info leaves it
 // out.

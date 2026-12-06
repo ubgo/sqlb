@@ -117,6 +117,9 @@ func (r runner) hold(ctx context.Context, fn func() error) (err error) {
 // apply applies c when the ledger still stands at planned, and reports
 // replan, having changed nothing, when it does not. It runs inside hold.
 func (r runner) apply(ctx context.Context, c change, planned fingerprint) (outcome, error) {
+	if c.rebuild != nil {
+		return r.applyRebuild(ctx, c, planned)
+	}
 	if !c.script.Transactional() || (render.DialectName(r.ledger.dialect) == render.DialectMySQL && !c.rows) {
 		return r.applyAlone(ctx, c, planned)
 	}
