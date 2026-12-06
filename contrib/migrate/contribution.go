@@ -17,11 +17,12 @@ import (
 // Contribution is one package's tables and their history, under the owner name
 // every ledger row, refusal and duplicate is reported against.
 //
-// Install reads Owner and Tables and nothing else: it orders CREATE TABLE
-// statements for a fresh database, where there is no ledger, no history and
-// no engine to choose. Every other field is for the run that compares the
-// definitions with a live database, and validation checks them all before
-// that run uses a connection.
+// Install reads Owner, Tables and Extend and nothing else: it orders CREATE
+// TABLE statements for a fresh database, where there is no ledger, no
+// history and no engine to choose, and adds the extensions after them. Every
+// other field is for the run that compares the definitions with a live
+// database, and validation checks them all before that run uses a
+// connection.
 type Contribution struct {
 	// Owner names the contribution: "ubgo/auth", "acme/orders". A library
 	// that supports a prefix or a schema writes it into the owner as
@@ -98,6 +99,15 @@ type Contribution struct {
 	// and a foreign key of any owner that references a retired table. Like
 	// Renames, the list is part of the owner's state.
 	Retired []Retirement
+	// Extend is the owner's columns and indexes on tables other
+	// contributions of the run declare: a plugin's column on its library's
+	// users table. The run applies them after the table's owner, records
+	// them under this owner, and compares them as this owner's on every run,
+	// while the table's owner never reports them as undeclared (see
+	// TableExtension). They are part of the owner's state, so adding,
+	// changing or retiring one needs a new Generation of this owner and none
+	// of the table's owner. Install adds them after every table.
+	Extend []TableExtension
 }
 
 // Engine names a database engine a contribution's tables can be written for.

@@ -102,6 +102,10 @@ type owned struct {
 	// label names the contribution in a refusal.
 	label  string
 	tables []ownedTable
+	// extends are the tables the contribution extends, each described as
+	// holding only the extension's columns and indexes (extensionTable), in
+	// the order written.
+	extends []ownedTable
 	// statements are the contribution's statements, rendered for the run's
 	// engine, in the order written.
 	statements []ownedStatement
@@ -146,6 +150,7 @@ var rules = []struct {
 	{"names unique", checkNamesUnique},
 	{"retired", checkRetired},
 	{"renamed", checkRenamed},
+	{"extend", checkExtend},
 	{"migration owner", checkMigrationOwner},
 	{"concurrent if not exists", checkConcurrentIfNotExists},
 	{"statements", checkStatements},
@@ -192,6 +197,14 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 				continue
 			}
 			o.tables = append(o.tables, ownedTable{def: t, desc: desc})
+		}
+		for _, x := range c.Extend {
+			t, err := extensionTable(engine, x)
+			if err != nil {
+				errs = append(errs, refusal{rule: "describes", owner: o.label, object: tablePath(schema.Table{Schema: x.Table.Schema, Name: x.Table.Name}), reason: err.Error()})
+				continue
+			}
+			o.extends = append(o.extends, t)
 		}
 		for _, st := range c.Statements {
 			script, rows, err := st.render(cfg.Dialect)
@@ -368,7 +381,7 @@ func declaredNames(t schema.Table) []declaredName {
 func checkLowerCase(v *validation) []refusal {
 	var out []refusal
 	for _, o := range v.owners {
-		for _, t := range o.tables {
+		for _, t := range slices.Concat(o.tables, o.extends) {
 			for _, n := range declaredNames(t.desc) {
 				if n.name != strings.ToLower(n.name) {
 					out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("the name %q must be lower case", n.name)})
@@ -387,7 +400,7 @@ func checkNameLength(v *validation) []refusal {
 	}
 	var out []refusal
 	for _, o := range v.owners {
-		for _, t := range o.tables {
+		for _, t := range slices.Concat(o.tables, o.extends) {
 			for _, n := range declaredNames(t.desc) {
 				if l := v.limit.length(n.name); l > v.limit.max {
 					out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("the name %q is %d %s; %s keeps %d", n.name, l, v.limit.unit(), v.engine, v.limit.max)})
@@ -422,7 +435,7 @@ func checkNameLength(v *validation) []refusal {
 func checkNamed(v *validation) []refusal {
 	var out []refusal
 	for _, o := range v.owners {
-		for _, t := range o.tables {
+		for _, t := range slices.Concat(o.tables, o.extends) {
 			tp := tablePath(t.desc)
 			keys := map[string]bool{}
 			for _, ix := range t.desc.Indexes {
@@ -496,9 +509,12 @@ func checkNamesUnique(v *validation) []refusal {
 		return t.Schema + "\x00" + name
 	}
 	for _, o := range v.owners {
-		for _, t := range o.tables {
+		for i, t := range slices.Concat(o.tables, o.extends) {
 			tp := tablePath(t.desc)
-			claim(o, t.desc.Schema+"\x00"+t.desc.Name, t.desc.Name, tp)
+			if i < len(o.tables) {
+				// An extended table's name is its owner's to claim.
+				claim(o, t.desc.Schema+"\x00"+t.desc.Name, t.desc.Name, tp)
+			}
 			for _, ix := range t.desc.Indexes {
 				if ix.Name != "" {
 					claim(o, indexKey(t.desc, ix.Name), ix.Name, tp+" index "+quote(ix.Name))
@@ -526,7 +542,7 @@ func checkRetired(v *validation) []refusal {
 	}
 	retiredBy := map[string]string{}
 	for _, o := range v.owners {
-		byName := ownerTables(descriptions(o.tables))
+		byName := ownerTables(o.hintTables())
 		for _, r := range o.c.Retired {
 			if _, problem := resolveRetirement(byName, r); problem != "" {
 				out = append(out, refusal{owner: o.label, object: retirementPath(r), reason: problem})
@@ -575,7 +591,7 @@ func checkRenamed(v *validation) []refusal {
 		}
 	}
 	for _, o := range v.owners {
-		byName := ownerTables(descriptions(o.tables))
+		byName := ownerTables(o.hintTables())
 		for _, r := range o.c.Renames {
 			if _, problem := resolveRename(byName, r); problem != "" {
 				out = append(out, refusal{owner: o.label, object: renamePath(r), reason: problem})
@@ -645,6 +661,21 @@ func checkConcurrentIfNotExists(v *validation) []refusal {
 			for _, st := range script {
 				if concurrentIfNotExists(st.SQL) {
 					out = append(out, refusal{owner: o.label, object: tablePath(t.desc), reason: "builds an index CONCURRENTLY with IF NOT EXISTS, which skips the invalid index a failed build leaves: " + st.SQL})
+				}
+			}
+		}
+		for i, x := range o.extends {
+			for _, ix := range o.c.Extend[i].Indexes {
+				ip := tablePath(x.desc) + " index " + quote(ix.IndexName())
+				script, err := ix.BuildIndex(false)
+				if err != nil {
+					out = append(out, refusal{owner: o.label, object: ip, reason: err.Error()})
+					continue
+				}
+				for _, st := range script {
+					if concurrentIfNotExists(st.SQL) {
+						out = append(out, refusal{owner: o.label, object: ip, reason: "builds an index CONCURRENTLY with IF NOT EXISTS, which skips the invalid index a failed build leaves: " + st.SQL})
+					}
 				}
 			}
 		}

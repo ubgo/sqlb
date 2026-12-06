@@ -222,7 +222,8 @@ func refKey(s, ref string) string {
 var ErrOwnerCycle = errors.New("migrate: owners' foreign keys reference each other both ways")
 
 // ownerOrder is the owners in the order a run plans them: each after every
-// owner whose tables its foreign keys reference, ties by owner name, so the
+// owner whose tables its foreign keys reference or its extensions extend,
+// ties by owner name, so the
 // order never depends on how the application listed its contributions. Two
 // owners that need each other first are ErrOwnerCycle, naming them.
 func ownerOrder(owners []owned) ([]owned, error) {
@@ -241,7 +242,7 @@ func ownerOrder(owners []owned) ([]owned, error) {
 				}
 			}
 		}
-		return deps
+		return append(deps, extensionDeps(owners, byTable, i)...)
 	})
 	if len(order.cycle) > 0 {
 		names := make([]string, len(order.cycle))
