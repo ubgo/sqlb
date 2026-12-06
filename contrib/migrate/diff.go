@@ -134,6 +134,11 @@ type planner struct {
 	rebuild []rebuildDifference
 	// tableBeingCompared is the declared table compareTable is comparing.
 	tableBeingCompared schema.Table
+	// modify is every difference of the MySQL column being compared that
+	// only MODIFY COLUMN makes, and defaultDiff its default's difference,
+	// both folded into the column's one change (plan_mysql.go).
+	modify      []columnDifference
+	defaultDiff *columnDifference
 }
 
 // diff plans one owner: o's tables against live, the catalogue's snapshot of
@@ -224,8 +229,7 @@ func (p *planner) retiredLeft(object string) {
 
 // notPlanned handles a difference of kind k the planner does not write as a
 // change: nothing when the engine has no such object, otherwise a refusal
-// naming the kind, wrapping ErrNotInPhase1 when the engine does not make it
-// in phase 1. A kind the engine runs never reaches it.
+// naming the kind as not built yet. A kind the engine runs never reaches it.
 func (p *planner) notPlanned(k ChangeKind, object, why string) {
 	if f, ok := notMade(k, p.engine, p.o.c.Owner, object, why); ok {
 		p.findings = append(p.findings, f)
@@ -240,8 +244,6 @@ func notMade(k ChangeKind, engine, owner, object, why string) (Finding, bool) {
 	switch changeEngines[k].on(engine) {
 	case supportSkipped, supportRuns:
 		return Finding{}, false
-	case supportNotInPhase1:
-		f.Message, f.Err = fmt.Sprintf("%s (%s) is not made on %s in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has", k, why, engine), ErrNotInPhase1
 	default:
 		f.Message = fmt.Sprintf("%s (%s) is not built yet in this version of contrib/migrate; change the database by hand, or declare what it has", k, why)
 	}
@@ -288,8 +290,15 @@ func (p *planner) compareComment(t schema.Table, column, path, declared, live st
 		return
 	}
 	what := fmt.Sprintf("comment: live %q, declared %q", live, declared)
-	if changeEngines[ChangeComment].on(p.engine) != supportRuns {
+	switch {
+	case changeEngines[ChangeComment].on(p.engine) != supportRuns:
 		p.notPlanned(ChangeComment, path, what)
+		return
+	case p.engine == render.DialectMySQL && column != "":
+		p.needModify(columnDifference{kind: ChangeComment, what: what, effect: EffectAdditive})
+		return
+	case p.engine == render.DialectMySQL:
+		p.mysqlTableComment(t, path, declared, what)
 		return
 	}
 	script, err := postgresComment(t, column, declared)
@@ -390,6 +399,9 @@ func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) str
 // column before: no engine changes one in place, and dropping and adding the
 // column is not a change a plan makes.
 func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
+	if p.engine == render.DialectMySQL {
+		defer p.planMySQLColumn(t, c, lc, cp)
+	}
 	switch catalog.CompareType(p.engine, c, lc) {
 	case catalog.TypeDiffers:
 		what := fmt.Sprintf("type: live %s, declared %s", liveType(lc), declaredType(p.engine, c))
@@ -535,7 +547,7 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	// judged undeclared, only dropped by the index's own change.
 	leftover := func(name string) string {
 		tmp := temporaryIndexName(name)
-		if !exists(tmp) || p.engine != render.DialectPostgres {
+		if !exists(tmp) || p.engine == render.DialectSQLite {
 			return ""
 		}
 		matched[tmp] = true

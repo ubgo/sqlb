@@ -185,6 +185,7 @@ func TestForms_BuildersDoNotWriteToTheirReceiver(t *testing.T) {
 		"With":      func(x *mysql.CreateIndexReady) *mysql.CreateIndexReady { return x.With(mysql.IndexComment("c")) },
 		"Algorithm": func(x *mysql.CreateIndexReady) *mysql.CreateIndexReady { return x.Algorithm(mysql.AlgorithmInplace) },
 		"Lock":      func(x *mysql.CreateIndexReady) *mysql.CreateIndexReady { return x.Lock(mysql.LockNone) },
+		"Named":     func(x *mysql.CreateIndexReady) *mysql.CreateIndexReady { return x.Named(mysql.Index{Name: "j"}) },
 	} {
 		if d := m(ready); scriptOf(t, ready) != readyBefore || scriptOf(t, d) == readyBefore {
 			t.Errorf("CreateIndexReady.%s wrote to its receiver or changed nothing", name)

@@ -15,8 +15,9 @@ import (
 	"github.com/ubgo/sqlb/schema"
 )
 
-// A column's type is changed on Postgres, and on SQLite by the table's
-// rebuild (alterSQLiteType), in one of two ways (spec 7.4). A widening keeps every value, so it runs without asking:
+// A column's type is changed on Postgres, on SQLite by the table's rebuild
+// (alterSQLiteType) and on MySQL by the column's MODIFY COLUMN
+// (alterMySQLType), in one of two ways (spec 7.4). A widening keeps every value, so it runs without asking:
 // catalog.Widening's closed table says which changes are one and whether the
 // server rewrites the table for it, integer to bigint, or changes only its
 // catalogue, a longer varchar. Any other change can lose or alter a value, so
@@ -45,8 +46,12 @@ func (p *planner) alterType(t ownedTable, c schema.Column, lc catalog.Column, lt
 		p.refuse(cp, what+"; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change", nil)
 		return
 	}
-	if p.engine == render.DialectSQLite {
+	switch p.engine {
+	case render.DialectSQLite:
 		p.alterSQLiteType(c, lc, cp, what, widening)
+		return
+	case render.DialectMySQL:
+		p.alterMySQLType(c, cp, what, widening)
 		return
 	}
 	if c.Collation == "" && lc.Collation != "" && lc.Collation != pgDefaultCollation {

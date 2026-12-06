@@ -146,8 +146,12 @@ func (p *planner) compareDefault(t schema.Table, c schema.Column, lc catalog.Col
 // text the table's CREATE TABLE writes after DEFAULT, so a table that is not
 // pg.CreateTable's builder gets the change too.
 func (p *planner) setDefault(t schema.Table, c schema.Column, cp string, k ChangeKind, what string) {
-	if p.engine == render.DialectSQLite {
+	switch p.engine {
+	case render.DialectSQLite:
 		p.needRebuild(k, cp, what, EffectAdditive, nil)
+		return
+	case render.DialectMySQL:
+		p.defaultDiff = &columnDifference{kind: k, what: what, effect: EffectAdditive}
 		return
 	}
 	col := sqlb.Col[any](tableRef(t), c.Name)
@@ -188,6 +192,14 @@ func (p *planner) compareNullability(t schema.Table, lt catalog.Table, c schema.
 		return
 	}
 	n := notNull{t: t, column: c.Name, check: notNullCheckName(t.Name, c.Name), d: p.cfg.Dialect}
+	if p.engine == render.DialectMySQL {
+		if nullable {
+			p.needModify(columnDifference{kind: k, what: what, effect: EffectAdditive, rewrites: true})
+		} else {
+			p.needModify(columnDifference{kind: k, what: what, effect: EffectBreaking, check: n.nullsCheck(), rewrites: true})
+		}
+		return
+	}
 	if p.engine == render.DialectSQLite {
 		if nullable {
 			p.needRebuild(k, cp, what, EffectAdditive, nil)
@@ -303,7 +315,8 @@ func (n notNull) dropNotNull(notNull, leftover bool) (ddl.Script, error) {
 
 // nullsCheck is the data check of SET NOT NULL, run in the change's
 // transaction before its statements: it reads one row whose column is NULL,
-// by its primary key, or by ctid when the table has none, and refuses the
+// by its primary key, or by ctid or rowid when the table has none (on MySQL,
+// which has neither, by nothing, so the row is not named), and refuses the
 // change with ErrColumnHoldsNull naming it. It takes no lock beyond reading,
 // so writes go on while it reads.
 func (n notNull) nullsCheck() func(context.Context, sqlb.DBTX) error {
@@ -314,7 +327,10 @@ func (n notNull) nullsCheck() func(context.Context, sqlb.DBTX) error {
 	}
 	texts := make([]string, len(keys))
 	for i, k := range keys {
-		texts[i] = "CAST(" + n.d.QuoteIdent(k) + " AS text)"
+		texts[i] = textOf(n.d, k)
+		if k != physicalRowID(n.d) {
+			texts[i] = textOf(n.d, n.d.QuoteIdent(k))
+		}
 	}
 	query := "SELECT " + strings.Join(texts, ", ") + " FROM " + table + " WHERE " + n.d.QuoteIdent(n.column) + " IS NULL LIMIT 1"
 	return func(ctx context.Context, q sqlb.DBTX) error {

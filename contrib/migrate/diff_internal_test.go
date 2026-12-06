@@ -1002,13 +1002,12 @@ func TestDiff_RefusesADuplicateOfAnUndeclaredIndex(t *testing.T) {
 	}
 }
 
-// TestDiff_NotInPhase1OnSQLiteAndMySQL pins decision A21: on SQLite and
-// MySQL every kind but creating a table, adding a column and adding an index
-// is refused with ErrNotInPhase1, naming the engine, while Postgres makes it:
-// a missing index is planned on all three, and an index the owner declared
-// before and the database has with other columns is replaced on Postgres and
-// SQLite (phase 2) and refused on MySQL.
-func TestDiff_NotInPhase1OnSQLiteAndMySQL(t *testing.T) {
+// TestDiff_IndexChangesOnEveryEngine pins that every engine adds and
+// replaces an index (phase 2): a missing index is planned on all three, and
+// an index the owner declared before and the database has with other
+// columns is replaced, on MySQL by the declared index built under its
+// temporary name and one ALTER TABLE dropping the old and renaming the new.
+func TestDiff_IndexChangesOnEveryEngine(t *testing.T) {
 	for _, f := range fixtures {
 		c := widgetsOwner(f.widgets(nil))
 		lt := liveOf(t, f, c.Tables[0])
@@ -1023,18 +1022,15 @@ func TestDiff_NotInPhase1OnSQLiteAndMySQL(t *testing.T) {
 		at := slices.IndexFunc(changed.Indexes, func(ix schema.Index) bool { return ix.Name == byName })
 		changed.Indexes[at].Columns = []string{"id"}
 		changes, findings = diff(ownedOf(t, c), snapshot(f, changed), noCanon, recordedOf(t, f.d, c), Config{Dialect: f.d})
-		if f.engine != render.DialectMySQL {
-			if len(findings) != 0 || len(changes) != 1 || changes[0].changeKind != ChangeReplaceIndex {
-				t.Errorf("%s: the changed index is not replaced alone: %v %v", f.engine, changes, findings)
-			}
+		if len(findings) != 0 || len(changes) != 1 || changes[0].changeKind != ChangeReplaceIndex {
+			t.Errorf("%s: the changed index is not replaced alone: %v %v", f.engine, changes, findings)
 			continue
 		}
-		i := slices.IndexFunc(findings, func(fi Finding) bool { return fi.Refused && strings.Contains(fi.Object, byName) })
-		if i < 0 {
-			t.Fatalf("%s: the changed index was not refused: %v", f.engine, findings)
-		}
-		if !errors.Is(findings[i].Err, ErrNotInPhase1) || !strings.Contains(findings[i].Message, f.engine) {
-			t.Errorf("%s: the refusal is not ErrNotInPhase1 naming the engine: %s", f.engine, findings[i])
+		if f.engine == render.DialectMySQL {
+			want := "CREATE INDEX `widgets_by_name_sqlb_new` ON `widgets` (`name`); ALTER TABLE `widgets` DROP INDEX `widgets_by_name`, RENAME INDEX `widgets_by_name_sqlb_new` TO `widgets_by_name`"
+			if got := strings.Join(changes[0].script.SQL(), "; "); got != want {
+				t.Errorf("mysql: the replace is\n%s\nwant\n%s", got, want)
+			}
 		}
 	}
 }

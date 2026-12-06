@@ -129,7 +129,7 @@ finding: refused acme/widgets: table "widgets" column "id": type: live text, dec
 finding: refused acme/widgets: table "widgets" column "id": type: live text, declared integer; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change
 
 == a recorded column whose type changed (mysql)
-finding: refused acme/widgets: table "widgets" column "id": alter type (type: live text, declared bigint) is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+finding: refused acme/widgets: table "widgets" column "id": type: live text, declared bigint; not a widening (a longer varchar, varchar to text, a wider integer, a numeric of greater precision), so it can lose or change a value: it needs Config.AllowTypeChange, which checks every value converts before the change
 
 == a raw type adopted: compared by meaning, an integer over a bigint refused (postgres)
 finding: refused acme/widgets: table "widgets" column "qty": adopting it, the database's differs: type: live bigint, declared integer; declare it as the database has it, or change the database first
@@ -187,8 +187,8 @@ change: set not null table "widgets" [breaking, rewrites] "rebuilds the table fr
     PRAGMA foreign_keys = ON
 
 == a recorded column whose nullability and default changed (mysql)
-finding: refused acme/widgets: table "widgets" column "sku": set not null (nullability: live NULL, declared NOT NULL) is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
-finding: refused acme/widgets: table "widgets" column "sku": set default (default: live none, declared '') is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: set not null table "widgets" column "sku" [breaking, rewrites] "modify column, restating it from its declaration: set not null (nullability: live NULL, declared NOT NULL); set default (default: live none, declared '')" locks `widgets` (data check)
+    ALTER TABLE `widgets` MODIFY COLUMN `sku` VARCHAR(255) NOT NULL DEFAULT ''
 
 == a recorded literal default dropped (postgres)
 change: drop default table "widgets" column "sku" [additive] "drop default; default: live 'x', declared none" locks "widgets"
@@ -206,7 +206,8 @@ change: drop default table "widgets" column "sku" [additive, rewrites] "rebuilds
     PRAGMA foreign_keys = ON
 
 == a recorded literal default dropped (mysql)
-finding: refused acme/widgets: table "widgets" column "sku": drop default (default: live 'x', declared none) is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: drop default table "widgets" column "sku" [additive] "drop default; default: live 'x', declared none" locks `widgets`
+    ALTER TABLE `widgets` ALTER COLUMN `sku` DROP DEFAULT
 
 == a recorded column made nullable (postgres)
 change: drop not null table "widgets" column "color" [additive] "drop not null; nullability: live NOT NULL, declared NULL" locks "widgets"
@@ -224,7 +225,8 @@ change: drop not null table "widgets" column "color" [additive, rewrites] "rebui
     PRAGMA foreign_keys = ON
 
 == a recorded column made nullable (mysql)
-finding: refused acme/widgets: table "widgets" column "color": drop not null (nullability: live NOT NULL, declared NULL) is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: drop not null table "widgets" column "color" [additive, rewrites] "modify column, restating it from its declaration: drop not null (nullability: live NOT NULL, declared NULL)" locks `widgets`
+    ALTER TABLE `widgets` MODIFY COLUMN `color` VARCHAR(255)
 
 == adopting a column whose nullability differs: refused (postgres)
 finding: refused acme/widgets: table "widgets" column "sku": adopting it, the database's differs: nullability: live NULL, declared NOT NULL; declare it as the database has it, or change the database first
@@ -368,7 +370,8 @@ change: rename column table "widgets" column "color" [breaking] "rename column f
     ALTER TABLE "widgets" RENAME COLUMN "colour" TO "color"
 
 == a renamed column whose old name the database has (mysql)
-finding: refused acme/widgets: table "widgets" column "color": rename column (the database has it as "colour") is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: rename column table "widgets" column "color" [breaking] "rename column from \"colour\"; breaking: a release from before it still uses \"colour\"" locks `widgets`
+    ALTER TABLE `widgets` RENAME COLUMN `colour` TO `color`
 
 == a column dropped and one of its type added, no hint: added, the hint suggested (postgres)
 change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
@@ -498,7 +501,8 @@ change: add foreign key table "orders" foreign_key "orders_widget_fk" [breaking,
     PRAGMA foreign_keys = ON
 
 == a missing foreign key: added NOT VALID, then validated, both checked for orphans (mysql)
-finding: refused acme/widgets: table "orders" foreign_key "orders_widget_fk": add foreign key (the database does not have it) is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: add foreign key table "orders" foreign_key "orders_widget_fk" [breaking] "add foreign key: the database does not have it" locks `orders` (data check)
+    ALTER TABLE `orders` ADD CONSTRAINT `orders_widget_fk` FOREIGN KEY (`widget_id`) REFERENCES `widgets` (`id`)
 
 == a missing foreign key beside a column another table gains: the constraint runs after it (postgres)
 change: add column table "widgets" column "color" [additive] "add column, nullable" locks "widgets"
@@ -525,7 +529,8 @@ change: validate constraint table "widgets" check "widgets_sku_known" [additive]
     ALTER TABLE "widgets" VALIDATE CONSTRAINT "widgets_sku_known"
 
 == a missing check on MySQL: not in phase 1 (mysql)
-finding: refused acme/widgets: table "widgets" check "widgets_qty_positive": add check (the database does not have it) is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: add check table "widgets" check "widgets_qty_positive" [breaking] "add check: the database does not have it" locks `widgets` (data check)
+    ALTER TABLE `widgets` ADD CONSTRAINT `widgets_qty_positive` CHECK (`qty` > 0)
 
 == a recorded check whose predicate changed: dropped and added NOT VALID, then validated (postgres)
 change: replace check table "widgets" check "widgets_qty_positive" [breaking] "replace check, NOT VALID, validated by the next change: predicate: live (qty > 1), declared \"qty\" > 0" locks "widgets" (data check)
@@ -579,8 +584,10 @@ change: comment table "widgets" [additive] "comment: live \"old\", declared \"th
 (nothing to do)
 
 == a recorded table whose comments changed: set (mysql)
-finding: refused acme/widgets: table "widgets" column "name": comment (comment: live "it's old", declared "shown on the label") is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
-finding: refused acme/widgets: table "widgets": comment (comment: live "old", declared "things for sale") is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: comment table "widgets" column "name" [additive] "modify column, restating it from its declaration: comment (comment: live \"it's old\", declared \"shown on the label\")" locks `widgets`
+    ALTER TABLE `widgets` MODIFY COLUMN `name` VARCHAR(100) NOT NULL COMMENT 'shown on the label'
+change: comment table "widgets" [additive] "comment: live \"old\", declared \"things for sale\"" locks `widgets`
+    ALTER TABLE `widgets` COMMENT = 'things for sale'
 
 == adopting a table without the comments it declares: set, not refused (postgres)
 change: comment table "widgets" column "name" [additive] "comment: live \"\", declared \"shown on the label\"" locks "widgets"
@@ -592,8 +599,10 @@ change: comment table "widgets" [additive] "comment: live \"\", declared \"thing
 (nothing to do)
 
 == adopting a table without the comments it declares: set, not refused (mysql)
-finding: refused acme/widgets: table "widgets" column "name": comment (comment: live "", declared "shown on the label") is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
-finding: refused acme/widgets: table "widgets": comment (comment: live "", declared "things for sale") is not made on mysql in phase 1, which only creates tables, adds columns and adds indexes there; change the database by hand, or declare what it has [migrate: this change is not made on this engine in phase 1]
+change: comment table "widgets" column "name" [additive] "modify column, restating it from its declaration: comment (comment: live \"\", declared \"shown on the label\")" locks `widgets`
+    ALTER TABLE `widgets` MODIFY COLUMN `name` VARCHAR(100) NOT NULL COMMENT 'shown on the label'
+change: comment table "widgets" [additive] "comment: live \"\", declared \"things for sale\"" locks `widgets`
+    ALTER TABLE `widgets` COMMENT = 'things for sale'
 
 == comments the database has and no definition declares: reported, left in place (postgres)
 finding: acme/widgets: table "widgets" column "name": the database has the comment "also by hand" and no definition declares one; left in place
