@@ -234,3 +234,13 @@ func jsonLiteral(a *render.Args, v any) string {
 	}
 	return "(" + a.Literal(string(text)) + ")"
 }
+
+// isNil reports whether v is nil or a nil pointer, the values a dialect writes
+// as NULL.
+func isNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
+}

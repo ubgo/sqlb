@@ -311,12 +311,20 @@ func TestChangeSetDefault_MySQL(t *testing.T) {
 	}
 }
 
-// TestChangeDropDefault_MySQL drops sku's default.
+// TestChangeDropDefault_MySQL drops sku's default. sku is nullable, so the
+// default is set to NULL rather than dropped: DROP DEFAULT would leave the
+// column with no default at all and an INSERT leaving it out would fail
+// (1364), unlike the declaration on a new install, which is DEFAULT NULL, and
+// the catalogue reads the two alike, so only the insert tells them apart.
 func TestChangeDropDefault_MySQL(t *testing.T) {
 	db, cfg := myStart(t, "mx", myShop{skuDefault: ptr("none")})
 	myApply(t, db, cfg, "mx", "", myShop{}.at("mx", 2), migrate.ChangeDropDefault)
 	if got := myColumn(t, db, "mx_widgets", "sku"); got != "varchar(40) YES - utf8mb4_0900_ai_ci" {
 		t.Errorf("sku is %q", got)
+	}
+	myExec(t, db, "INSERT INTO `mx_widgets` (id, name) VALUES (3, 'gear')")
+	if create := myCreate(t, db, "mx_widgets"); !strings.Contains(create, "`sku` varchar(40) DEFAULT NULL") {
+		t.Errorf("sku is not DEFAULT NULL:\n%s", create)
 	}
 }
 

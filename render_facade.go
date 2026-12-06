@@ -62,6 +62,10 @@ type CombinedAlter = render.CombinedAlter
 // column. See render.UnrestrictedAddColumn.
 type UnrestrictedAddColumn = render.UnrestrictedAddColumn
 
+// ExpressionDefaults is satisfied by dialects that take some column types'
+// literal default only in parentheses. See render.ExpressionDefaults.
+type ExpressionDefaults = render.ExpressionDefaults
+
 // UntypedParameters is satisfied by a dialect that must be told a bound
 // parameter's type in a function taking any. See render.UntypedParameters.
 type UntypedParameters = render.UntypedParameters

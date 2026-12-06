@@ -53,3 +53,36 @@ func TestSetDefaultFrom_ExecutesAsDeclared(t *testing.T) {
 		}
 	}
 }
+
+// TestExpressionDefaults_ExecuteOnBlobTypes creates a table whose TEXT,
+// MEDIUMTEXT and BLOB columns have literal defaults, which MySQL takes only
+// in the expression form ('x') ddl writes for them (render.ExpressionDefaults;
+// DEFAULT 'x' is refused with 1101, measured on 8.4), adds a TEXT column with
+// a default to it while it holds a row, and reads every default back through
+// a row inserted without the columns.
+func TestExpressionDefaults_ExecuteOnBlobTypes(t *testing.T) {
+	ctx := context.Background()
+	db := openOrSkip(t)
+	tbl := sqlb.Table{Name: "d_blob_defaults"}
+	id := sqlb.Col[int64](tbl, "id")
+	body, long, raw, note := sqlb.Col[string](tbl, "body"), sqlb.Col[string](tbl, "long_body"), sqlb.Col[[]byte](tbl, "raw"), sqlb.Col[string](tbl, "note")
+	cleanup(t, db, "DROP TABLE IF EXISTS d_blob_defaults")
+	runDDL(t, db, mysql.CreateTable(tbl).Column(ddl.Column(id),
+		ddl.Column(body).As(ddl.RawType[string]("TEXT")).Default("it's"),
+		ddl.Column(long).As(ddl.RawType[string]("MEDIUMTEXT")).Default("long"),
+		ddl.Column(raw).As(ddl.RawType[[]byte]("BLOB")).Default([]byte{1, 2})).Clause(mysql.PrimaryKey(id)))
+	if _, err := db.ExecContext(ctx, "INSERT INTO d_blob_defaults (id) VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	runDDL(t, db, mysql.AlterTable(tbl).Action(ddl.AddColumn(ddl.Column(note).As(ddl.RawType[string]("TEXT")).Default("none"))))
+	if _, err := db.ExecContext(ctx, "INSERT INTO d_blob_defaults (id) VALUES (2)"); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := db.QueryRowContext(ctx, "SELECT GROUP_CONCAT(CONCAT_WS('|', id, body, long_body, HEX(raw), note) ORDER BY id SEPARATOR ';') FROM d_blob_defaults").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "1|it's|long|0102|none;2|it's|long|0102|none"; got != want {
+		t.Errorf("rows %q, want %q", got, want)
+	}
+}

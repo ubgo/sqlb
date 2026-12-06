@@ -22,7 +22,7 @@ Each ships as its own package, importing [`render`](../render/README.md) and not
 |---|---|---|---|
 | `dialect/postgres` | `$1`, `$2` | `"ident"` | `Returning`, `InsertAliasing` |
 | `dialect/sqlite` | `?` | `"ident"` | `Returning` |
-| `dialect/mysql` | `?` | `` `ident` `` | none of those two; `LikeEscaping`, `LiteralQuoting`, `NumericParameters` |
+| `dialect/mysql` | `?` | `` `ident` `` | none of those two; `LikeEscaping`, `LiteralQuoting`, `NumericParameters`, `ExpressionDefaults` |
 | `dialect/clickhouse` | `?` | `` `ident` `` | none |
 
 A fourth capability, `LikeEscaping`, says whether the engine accepts an `ESCAPE` clause on `LIKE`. Postgres, SQLite and MySQL implement it; ClickHouse is not known to accept the clause and declines. See [searching for text a person typed](../expr/README.md#searching-for-text-a-person-typed) for why a predicate asks.
@@ -30,6 +30,8 @@ A fourth capability, `LikeEscaping`, says whether the engine accepts an `ESCAPE`
 `CaseInsensitiveLike` says whether the engine has `ILIKE`. Only Postgres implements it, and it is the engine that needs it, because its `LIKE` is case-sensitive where SQLite's is not for ASCII. The fold predicates, `ContainsFold` and its siblings, write `ILIKE` for a dialect that declares it and `lower(e) LIKE lower(pattern)` for every other, so an outside dialect that declines it gets the portable form rather than an error. See [ignoring case, the same on every engine](../expr/README.md#ignoring-case-the-same-on-every-engine).
 
 `NumericParameters` is MySQL's and nobody else's. In a prepared statement MySQL widens a bare integer parameter that meets a `DECIMAL` to `DECIMAL(65,30)`, and `sum()` of an integer column is a `DECIMAL` there, so `COALESCE(sum(x), ?)` and `sum(x) + ?` returned `40.000000000000000000000000000000` for 40, which does not scan into the `int64` an `Expr[int64]` promises. `Coalesce` and the arithmetic operators ask for the capability and write `CAST(? AS SIGNED)` (or `UNSIGNED`) for a bare integer parameter; a column, a float, a string, a NULL, `CASE` and `NULLIF` were each measured not to widen and render as before.
+
+`ExpressionDefaults` is MySQL's too. MySQL refuses a plain literal as the default of a `TEXT`, `BLOB`, JSON or spatial column (error 1101) and takes the same value in parentheses, `DEFAULT ('x')`, since 8.0.13; `DefaultNeedsExpression(spelling)` names those types by the spelling the column's type gives, case, length and character set aside, and `ddl`'s `ColumnDef.Default` writes a literal default in parentheses where it says so. Postgres and SQLite take a literal default on every type and decline it.
 
 Each also exports `Name`, the engine name an unsupported-construct error prints and an engine package guards on.
 
