@@ -411,7 +411,7 @@ func (t Table) Validate() error {
 func (t Table) checkValueSource(c Column) []error {
 	var errs []error
 	switch c.Identity {
-	case IdentityNone, IdentityByDefault, IdentityAlways:
+	case IdentityNone, IdentityByDefault, IdentityAlways, IdentitySerial:
 	default:
 		errs = append(errs, fmt.Errorf("column %s.%s has an unknown identity kind %q", t.Name, c.Name, c.Identity))
 	}
