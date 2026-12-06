@@ -42,7 +42,11 @@ type hints struct {
 func ownerTables(tables []schema.Table) map[string]*schema.Table {
 	byName := make(map[string]*schema.Table, len(tables))
 	for i := range tables {
-		byName[ddl.RefTableName(tables[i].Schema, tables[i].Name)] = &tables[i]
+		// The first of two tables of one name is kept: an owner's own
+		// table before an extension of it, which validation refuses.
+		if k := ddl.RefTableName(tables[i].Schema, tables[i].Name); byName[k] == nil {
+			byName[k] = &tables[i]
+		}
 	}
 	return byName
 }

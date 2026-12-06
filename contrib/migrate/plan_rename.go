@@ -73,7 +73,7 @@ func planRenames(o owned, live catalog.Snapshot, h hints, refs references, cfg C
 	p.reads = catalogReads[p.engine]
 	after := live
 	after.Tables = maps.Clone(live.Tables)
-	tables := slices.Clone(o.tables)
+	tables := slices.Concat(o.tables, o.extends)
 	slices.SortFunc(tables, func(a, b ownedTable) int {
 		return cmp.Or(strings.Compare(a.desc.Schema, b.desc.Schema), strings.Compare(a.desc.Name, b.desc.Name))
 	})

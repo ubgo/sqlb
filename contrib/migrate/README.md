@@ -29,6 +29,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Statements and steps](#statements-and-steps)
 - [What auto mode changes and refuses](#what-auto-mode-changes-and-refuses)
 - [Retiring and dropping](#retiring-and-dropping)
+- [Extending another owner's table](#extending-another-owners-table)
 - [Extensions](#extensions)
 - [Why this is a separate module](#why-this-is-a-separate-module)
 
@@ -326,7 +327,7 @@ script, err := migrate.Install(
 )
 ```
 
-A `migrate.Table` is anything with `Build` and `Describe`, which `pg.CreateTable(...)`, `sqlite.CreateTable(...)` and `mysql.CreateTable(...)` all are once they have a column. Each `Contribution` names its owner. The order is `schema.Set.Sorted` over the descriptions, so it is deterministic and cycle-checked. A table two contributors both create is refused with `schema.ErrDuplicateTable`, naming both owners. A foreign key to a table no contribution creates is refused with `schema.ErrMissingTable`, because `Install` is for a whole database installed together. A nil entry in `Tables` is `migrate.ErrNilTable` naming its owner, not a panic, and a statement whose `Build` fails cannot be described, so it fails `Install` with `Build`'s error. A foreign key to a table in a schema, `auth.users`, resolves to exactly that table. The same contributions in any order give the same script. `Install` reads each contribution's `Owner` and `Tables` only; the other fields ([Contributions](#contributions)) describe a database that already exists and its history, which a fresh install has none of, so they are ignored rather than refused.
+A `migrate.Table` is anything with `Build` and `Describe`, which `pg.CreateTable(...)`, `sqlite.CreateTable(...)` and `mysql.CreateTable(...)` all are once they have a column. Each `Contribution` names its owner. The order is `schema.Set.Sorted` over the descriptions, so it is deterministic and cycle-checked. A table two contributors both create is refused with `schema.ErrDuplicateTable`, naming both owners. A foreign key to a table no contribution creates is refused with `schema.ErrMissingTable`, because `Install` is for a whole database installed together. A nil entry in `Tables` is `migrate.ErrNilTable` naming its owner, not a panic, and a statement whose `Build` fails cannot be described, so it fails `Install` with `Build`'s error. A foreign key to a table in a schema, `auth.users`, resolves to exactly that table. The same contributions in any order give the same script. `Install` reads each contribution's `Owner`, `Tables` and `Extend`: after every table, each extension's columns are added with the engine's `ADD COLUMN` and its indexes created ([Extending another owner's table](#extending-another-owners-table)), and an extension of a table no contribution creates is `schema.ErrMissingTable`. The other fields ([Contributions](#contributions)) describe a database that already exists and its history, which a fresh install has none of, so they are ignored rather than refused.
 
 This is the converged form: the table is declared once, as DDL, and the description that orders it is derived from that DDL rather than written beside it. `Plan`, below, is the older form that starts from a hand-written `schema.Set`. [Declare a table once](../../docs/declare-once.md) walks a whole library through it, with a run-time table prefix, numbered migrations on the ledger and adopting databases that hand-written `CREATE TABLE IF NOT EXISTS` strings created.
 
@@ -764,9 +765,10 @@ func Contribution() migrate.Contribution {
 - `Migrations` are the owner's hand-written migrations, run by `Auto` before its definitions and recorded in the same ledger as `Ledger.Apply` records them ([Auto mode](#auto-mode)). A migration's `Owner` is empty, meaning the contribution's, or equal to it.
 - `Statements` are the owner's statements and Go steps, run after its definitions in the order written ([Statements and steps](#statements-and-steps)): the home of a backfill, which needs the tables to exist.
 - `Renames` say which declared object had another name, since a plan never guesses one: `RenameTable(to, from)`, `RenameColumn(to, from)`, `RenameIndex(to, from)` and `RenameConstraint(to, from)`. Each takes the declared object itself, the `sqlb.Table`, the `Col[T]` the queries use, the index builder the table carries (any `NamedIndex`: a value with `IndexName` and `ClauseTable`, as every engine's `CREATE INDEX` builder is) or the `ddl.TableConstraint`, so the new name cannot be misspelt; the old name is a string because nothing declares it any more.
+- `Extend` adds the owner's columns and indexes to a table another contribution declares, a plugin's column on its library's table, recorded and compared as this owner's ([Extending another owner's table](#extending-another-owners-table)).
 - `Retired` names objects the owner declared once and no longer declares: `RetireTable(t)`, `RetireColumn(t, name)`, `RetireIndex(t, name)` (with `.Concurrently()` for an index dropped `CONCURRENTLY`) and `RetireConstraint(c)`. A retired object is dropped only when the application sets `Config.AllowDrop`; one that is simply missing from the definitions is never dropped ([Retiring and dropping](#retiring-and-dropping)).
 
-Renames, retirements and statements are part of the owner's state ([Checksums](#checksums)), so adding one is a change of definitions and needs a new generation, which `migratetest.Generations` enforces.
+Renames, retirements, extensions and statements are part of the owner's state ([Checksums](#checksums)), so adding one is a change of definitions and needs a new generation, which `migratetest.Generations` enforces.
 
 **Validation.** Before a run uses a connection it checks every contribution against the run's `Config.Dialect` and reports every refusal at once, each naming the owner and the object (`migrate: refused acme/widgets: table "widgets" column "Note": the name "Note" must be lower case`). It refuses:
 
@@ -781,6 +783,7 @@ Renames, retirements and statements are part of the owner's state ([Checksums](#
 - a table or index name another table or index in the same schema has, in any contribution;
 - a retirement of an object still declared, or on a table the owner does not declare, one marked `Concurrently` that is not an index's, and a foreign key of any owner to a retired table;
 - a rename whose new name the owner does not declare, whose old name it still declares, or that renames an object to its own name;
+- an extension (`Extend`) of a table no contribution of the run declares, of a table the owner declares itself, or of one table twice by one owner; an extension column or index on another table, an index written for another engine, and an index naming a column neither the extension nor the extended table declares; a column or index name two owners say something about on one table (one declares it and another declares, renames from or retires it), naming both; a rename of a table the owner only extends, and a rename or retirement of a constraint on it;
 - a migration whose `Owner` is another owner;
 - a table that builds an index `CONCURRENTLY` with `IF NOT EXISTS`, which would skip the invalid index a failed concurrent build leaves, on every later run. It reads the statements the table builds, so it holds for any `Table`;
 - a statement not made by `Once`, `OnChange` or `Step`; one with no name, a name holding `/`, or a name another statement of the owner has, since its ledger row is named by it; a statement with no script or a script made from a nil builder or empty `Raw` text; a step with a version below 1 or no function;
@@ -1026,6 +1029,45 @@ The case it exists for: a database still at an older release keeps a unique inde
 The safe way to ship a drop is two releases: the first stops using the object, the second retires it. `PlanDB`, `Check`, `Inspect` and a dry run include the drops under `AllowDrop`.
 
 **Tests.** The planner is pure and tested without a database: every kind's order and statement (no `CASCADE`), a refusal per kind of dependent, dependents an earlier drop removes, retired objects the database does not have, a concurrent drop and the refusal on SQLite. `enginetest` runs each kind through `Auto` on Postgres 17 and 18 on tables holding rows, reading the result back with SQL of its own: a retired unique index left in place and refusing a write without `AllowDrop`, then dropped, after which the write goes in; a concurrent drop refused without `Direct` and run on it; a retired column refused by a view and by an index nobody retired, nothing dropped, then dropped with its index once the view is gone and the index retired; a foreign key and a check dropped; two retired tables refused while a table made by hand references the parent, left alone by an older release, then dropped child first. The `AllowDrop` guard, the dependents check and its readings, the excusal of earlier drops, stopping every drop on a refusal, the reverse foreign-key order, an older release dropping nothing, the concurrent drop's refusal without `Direct`, `Concurrently` only on an index, the report without `AllowDrop` and the absence of `CASCADE` were each broken with the packages compiling, and each failed a named test.
+
+## Extending another owner's table
+
+A library's plugin is an owner of its own, with its own generation and ledger rows, and it sometimes needs a column on the library's table: a two-factor plugin adds `two_factor_enabled` to its library's users table. The table stays the library's; the plugin declares only what it adds, with `Contribution.Extend`:
+
+```go
+// in the plugin: its own owner, extending the library's users table
+users := sqlb.Table{Name: "users"}
+enabled := sqlb.Col[bool](users, "two_factor_enabled")
+
+func Contribution() migrate.Contribution {
+	return migrate.Contribution{
+		Owner:      "acme/auth/plugin/twofactor",
+		Generation: 1,
+		Tables:     []migrate.Table{twoFactorSecretsTable},
+		Extend: []migrate.TableExtension{{
+			Table:   users,
+			Columns: []ddl.ColumnSpec{ddl.Column(enabled).Default(false)},
+			Indexes: []migrate.ExtensionIndex{pg.CreateIndex(pg.Index{Name: "users_by_two_factor"}, users).OnColumns(enabled)},
+		}},
+	}
+}
+
+// in the application: the library and the plugin in the one call
+res, err := migrate.Auto(ctx, db, cfg, auth.Contribution(), twofactor.Contribution())
+```
+
+`Columns` are the same specs `CreateTable.Column` takes, over the other owner's table; `Indexes` are the values `CreateTable.Index` takes (any `ExtensionIndex`: every engine's `CREATE INDEX` builder is one), written for the run's engine, and may name the table's own columns besides the extension's.
+
+- **One owner per column.** Every column and index of the table belongs to exactly one owner: the table's owner for what its definition declares, the extending owner for what its extension declares. The table's owner compares the table without the extensions' columns and indexes, so it never reports one as undeclared, and the extending owner compares only its own, so it never reports the table's.
+- **After the table.** An owner that extends a table runs after the table's owner, whatever their names and the order they are passed in, so on a new database the table is created by its owner and the column added by the plugin, each recorded under its own owner. `PlanDB` on a database that does not have the table yet lists the plugin's additions after the table's creation.
+- **The extender's changes, the extender's rows.** Every change to an extension runs under the extending owner, as for a table it owns and through the same change kinds: a column added, its default or nullability changed, its type changed, renamed (`RenameColumn(sqlb.Col[T](users, "new"), "old")`), its index added, rebuilt or replaced, and retired and dropped (`RetireColumn(users, "old")`, `RetireIndex(users, "old")` under `AllowDrop`). A column declared for the first time whose live shape differs is refused as adopting it, as for an owned column.
+- **Generations.** The extension is part of the extending owner's state (a `table "users" extends true` line and its columns and indexes), so changing it needs a new generation of the plugin and never of the table's owner; an owner with no `Extend` encodes as before.
+- **Removing a plugin's column.** Keep the extension with no columns (`TableExtension{Table: users}`) and retire the column and its index; under `AllowDrop` they are dropped by the plugin, breaking, at the end of the run. A plugin taken out of the list altogether drops nothing: its columns stay, and the table's owner reports them as undeclared, left in place, as a removed contribution leaves its tables.
+- **Refused, naming both owners:** a column or index the table's owner and an extension both declare (or one declares and the other renames from or retires), and one two extensions declare. Also refused: an extension of a table no contribution of the run declares, a table that a hand-written migration or another application made included, since there is no declaration to tell the extension's columns from (declare the table in its owner's `Tables` first, which adopts it); an extension of the owner's own table; one table extended twice by one owner; a column or index on another table; an index naming a column neither the extension nor the table declares; and a rename of the extended table, or a rename or retirement of a constraint on it, by the extending owner. An extension has no key, foreign key or check of its own.
+- **Engines.** Postgres makes every change kind. SQLite and MySQL add the extension's columns, as phase 1 adds a column to an owned table; an index added to a table that already exists, and every other kind, is refused there with `ErrNotInPhase1`, as for an owned table, so an extension's index on SQLite or MySQL waits for phase 2.
+- **Install** adds every extension after the tables, each column with the engine's `ADD COLUMN` and each index with its `CREATE INDEX`.
+
+**Tests.** Unit tests, without a database: validation's refusal per rule (one case or more each), the run order, each owner's view of the shared table, a fresh table and a table the plugin is added to later, a default the plugin changes and the same difference refused when adopting, a retired extension column reported and handed to the drop phase under the plugin, the state encoding (only the extending owner's moves), the refusals when an extension does not describe, `Install`, and SQLite adding the column and refusing the index. `enginetest` runs through `Auto` on Postgres 17 and 18, SQLite and MySQL 8.4: the plugin listed first on a new database (table by the core, column and index by the plugin, the second start silent, the core alone reporting the column left in place), a plugin added to a table holding rows, a plugin's column and index retired and dropped under `AllowDrop` with the core's rows intact (refused with `ErrNotInPhase1` on SQLite), and a plugin renaming its column and changing its default under its own rows. The split of the live table, the run order, the diff's handling of an extension, the encoding line, every validation refusal and `Install` were each broken with the package compiling, and each failed a named test.
 
 ## Extensions
 
