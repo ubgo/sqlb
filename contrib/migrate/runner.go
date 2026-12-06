@@ -294,14 +294,14 @@ func (r runner) fingerprint(ctx context.Context, q execQuerier) (fingerprint, er
 	d := r.ledger.dialect
 	rows, err := q.QueryContext(ctx, "SELECT coalesce(max("+d.QuoteIdent(colSeq)+"), 0), count(*) FROM "+r.ledger.table.Qualified(d))
 	if err != nil {
-		return fingerprint{}, fmt.Errorf("reading the ledger %s: %w", r.ledger.table.Name, err)
+		return fingerprint{}, fmt.Errorf("reading the ledger %s: %w", r.ledger.label(), err)
 	}
 	var fp fingerprint
 	if rows.Next() {
 		err = rows.Scan(&fp.seq, &fp.count)
 	}
 	if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
-		return fingerprint{}, fmt.Errorf("reading the ledger %s: %w", r.ledger.table.Name, err)
+		return fingerprint{}, fmt.Errorf("reading the ledger %s: %w", r.ledger.label(), err)
 	}
 	return fp, nil
 }

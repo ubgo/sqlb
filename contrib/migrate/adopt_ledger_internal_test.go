@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
+	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
 // AdoptLedger without a database: what it refuses before a connection is
@@ -20,7 +22,10 @@ import (
 // database that fails any statement with a sentinel no case may return, so a
 // refusal that reached the database fails the case.
 func TestAdoptLedger_RefusesBeforeReadingAnything(t *testing.T) {
-	ctx := context.Background()
+	// A deadline, so a refusal that is not made fails here rather than
+	// leaving the adoption retrying the database until the binary's timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	db := (&faultDB{}).open()
 	cfg := Config{Dialect: pg.Dialect{}}
 	translate := func(r LegacyRow) (LegacyRow, error) { return r, nil }
@@ -36,6 +41,10 @@ func TestAdoptLedger_RefusesBeforeReadingAnything(t *testing.T) {
 		{"the ledger as its own source", cfg, LegacyLedger{Table: DefaultLedgerTable, Owner: "acme/widgets"}, errBadLegacyLedger, "leave Table empty"},
 		{"a ledger of its own as the source", Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Table: "acme_ledger"}}, LegacyLedger{Table: "acme_ledger", Owner: "acme/widgets"}, errBadLegacyLedger, `"acme_ledger" is the ledger itself`},
 		{"an engine with no ledger", Config{Dialect: render.Dialect(nil)}, LegacyLedger{Owner: "acme/widgets"}, ErrNoLedgerDialect, ""},
+		{"a ledger schema on sqlite", Config{Dialect: sqliteddl.Dialect{}, Ledger: LedgerConfig{Schema: "aux"}}, LegacyLedger{Owner: "acme/widgets"}, errLedgerSchemaSQLite, "SQLite has no schemas"},
+		{"a legacy schema with no table", cfg, LegacyLedger{Schema: "shop", Owner: "acme/widgets"}, errBadLegacyLedger, `Schema "shop" names no Table`},
+		{"a legacy schema on sqlite", Config{Dialect: sqliteddl.Dialect{}}, LegacyLedger{Schema: "aux", Table: "old_migrations", Owner: "acme/widgets"}, errBadLegacyLedger, `Schema "aux": SQLite has no schemas`},
+		{"the ledger in its schema as its own source", Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Schema: "shop", Table: "wf_sqlb_migrations"}}, LegacyLedger{Schema: "shop", Table: "wf_sqlb_migrations", Owner: "acme/widgets"}, errBadLegacyLedger, `"shop.wf_sqlb_migrations" is the ledger itself`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := c.cfg
@@ -48,6 +57,22 @@ func TestAdoptLedger_RefusesBeforeReadingAnything(t *testing.T) {
 	}
 	if _, err := AdoptLedger(ctx, nil, cfg); !errors.Is(err, errNoDatabase) {
 		t.Errorf("AdoptLedger with no database: %v", err)
+	}
+	// A ledger in a schema is another table than the unqualified name of the
+	// same spelling, which is how an application moving its ledger into a
+	// schema names the one it leaves behind.
+	inSchema := Ledger{dialect: pg.Dialect{}, table: sqlb.Table{Schema: "shop", Name: DefaultLedgerTable}}
+	if err := validLegacyLedgers([]LegacyLedger{{Table: DefaultLedgerTable, Owner: "acme/widgets"}}, inSchema); err != nil {
+		t.Errorf("the unqualified %s beside a ledger in schema shop: %v", DefaultLedgerTable, err)
+	}
+	// So is an old ledger of the same name in another schema, and the
+	// unqualified central ledger beside an old one in a schema.
+	if err := validLegacyLedgers([]LegacyLedger{{Schema: "old", Table: DefaultLedgerTable, Owner: "acme/widgets"}}, inSchema); err != nil {
+		t.Errorf("%s in schema old beside a ledger in schema shop: %v", DefaultLedgerTable, err)
+	}
+	plain := Ledger{dialect: pg.Dialect{}, table: sqlb.Table{Name: DefaultLedgerTable}}
+	if err := validLegacyLedgers([]LegacyLedger{{Schema: "shop", Table: DefaultLedgerTable, Owner: "acme/widgets"}}, plain); err != nil {
+		t.Errorf("%s in schema shop beside the unqualified ledger: %v", DefaultLedgerTable, err)
 	}
 }
 

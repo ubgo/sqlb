@@ -140,6 +140,16 @@ func (l Ledger) RefuseUnknown() Ledger {
 	return l
 }
 
+// label is the ledger table's name in a message, schema-qualified when the
+// ledger has a schema.
+func (l Ledger) label() string { return ddl.RefTableName(l.table.Schema, l.table.Name) }
+
+// mysqlLedgerSchema is the MySQL catalogue's table_schema for the ledger,
+// taking the ledger's schema as a parameter: the empty string, the ledger
+// with no schema, reads as the connection's database, where its unqualified
+// name resolves.
+const mysqlLedgerSchema = "COALESCE(NULLIF(?, ''), DATABASE())"
+
 // isSQLite reports whether the ledger runs on SQLite, whose file-wide write
 // lock is why its transactions and connections are handled differently.
 func (l Ledger) isSQLite() bool {
@@ -260,20 +270,22 @@ func (l Ledger) AppliedDB(ctx context.Context, db *sql.DB) ([]AppliedMigration, 
 
 // exists reports whether the ledger table is there, asked of each engine's
 // catalogue on q, a connection or a transaction. Postgres resolves the quoted
-// name through the search path, as every other ledger statement does; MySQL
-// looks in the current database; SQLite in the main schema.
+// name, schema-qualified when the ledger has a schema, as every other ledger
+// statement does; MySQL looks in the ledger's schema, else the current
+// database; SQLite in the main schema.
 func (l Ledger) exists(ctx context.Context, q execQuerier) (bool, error) {
-	var query, arg string
+	var query string
+	var args []any
 	switch render.DialectName(l.dialect) {
 	case render.DialectPostgres:
-		query, arg = "SELECT to_regclass($1) IS NOT NULL", l.table.Qualified(l.dialect)
+		query, args = "SELECT to_regclass($1) IS NOT NULL", []any{l.table.Qualified(l.dialect)}
 	case render.DialectMySQL:
-		query, arg = "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?)", l.table.Name
+		query, args = "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = "+mysqlLedgerSchema+" AND table_name = ?)", []any{l.table.Schema, l.table.Name}
 	default:
-		query, arg = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", l.table.Name
+		query, args = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)", []any{l.table.Name}
 	}
 	var found bool
-	rows, err := q.QueryContext(ctx, query, arg)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err == nil {
 		if rows.Next() {
 			err = rows.Scan(&found)
@@ -281,7 +293,7 @@ func (l Ledger) exists(ctx context.Context, q execQuerier) (bool, error) {
 		err = errors.Join(err, rows.Err(), rows.Close())
 	}
 	if err != nil {
-		return false, fmt.Errorf("migrate: does the ledger %s exist: %w", l.table.Name, err)
+		return false, fmt.Errorf("migrate: does the ledger %s exist: %w", l.label(), err)
 	}
 	return found, nil
 }

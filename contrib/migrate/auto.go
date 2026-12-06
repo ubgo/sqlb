@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/render"
 )
 
@@ -162,14 +163,28 @@ type Config struct {
 // LedgerConfig is the ledger table a run records into and the lock that
 // serialises runs on it. An application has one, set once in Config; a
 // library never chooses a ledger of its own, it only returns its
-// contribution. The lock's name defaults to the table's, so two runs on one
-// ledger exclude each other and runs on different ledgers do not; an
-// application moving from its own Ledger sets Lock.Name to the key that
-// Ledger was locked by, so the release that still runs Ledger.Apply and the
-// one that runs Auto exclude each other during the switch.
+// contribution. The lock's name defaults to the table's, schema-qualified
+// when Schema is set, so two runs on one ledger exclude each other and runs
+// on different ledgers do not; an application moving from its own Ledger
+// sets Lock.Name to the key that Ledger was locked by, so the release that
+// still runs Ledger.Apply and the one that runs Auto exclude each other
+// during the switch.
 type LedgerConfig struct {
-	// Table is the ledger table's name; empty is DefaultLedgerTable.
+	// Table is the ledger table's name, a bare name; empty is
+	// DefaultLedgerTable.
 	Table string
+	// Schema is the schema the ledger table lives in: on Postgres a schema,
+	// on MySQL a database. Empty is where an unqualified name resolves, the
+	// search path on Postgres and the connection's database on MySQL. It is
+	// what lets an application whose tables live in a schema of their own
+	// keep the ledger beside them, so the run's role needs CREATE on that
+	// schema only. The schema must exist; a run creates the table in it, not
+	// the schema. Set, the default lock name is "<Schema>.<Table>", so a
+	// ledger in one schema never waits on a ledger of the same name in
+	// another. SQLite has no schemas (an attached database is a property of
+	// one connection, and a run opens connections of its own), so a Schema
+	// on SQLite is refused before anything is read.
+	Schema string
 	// Lock is the ledger's lock, as NewLock builds it; a zero Name is the
 	// table's name, and a zero Kind is LockTransaction.
 	Lock LockConfig
@@ -208,6 +223,10 @@ func (e invalid) Error() string { return string(e) }
 
 // Unwrap makes the sentinel ErrInvalid.
 func (invalid) Unwrap() error { return ErrInvalid }
+
+// errLedgerSchemaSQLite is a LedgerConfig.Schema on SQLite, which has no
+// schemas a run could keep its ledger in.
+var errLedgerSchemaSQLite error = invalid("migrate: LedgerConfig.Schema is for Postgres and MySQL; SQLite has no schemas, so leave it empty there")
 
 // errNoDatabase is a run given a nil *sql.DB.
 var errNoDatabase error = invalid("migrate: a run needs a database, and the *sql.DB is nil")
@@ -425,7 +444,7 @@ func validLegacy(legacy []LegacyLedger, l Ledger, owners []owned) error {
 	for _, o := range owners {
 		contributed[o.c.Owner] = true
 	}
-	if err := validLegacyLedgers(legacy, l.table.Name); err != nil {
+	if err := validLegacyLedgers(legacy, l); err != nil {
 		return err
 	}
 	for _, f := range legacy {
@@ -446,9 +465,13 @@ func (cfg Config) ledger() (Ledger, error) {
 	if table == "" {
 		table = DefaultLedgerTable
 	}
+	schemaName := cfg.Ledger.Schema
+	if schemaName != "" && render.DialectName(cfg.Dialect) == render.DialectSQLite {
+		return Ledger{}, fmt.Errorf("%w: %q", errLedgerSchemaSQLite, schemaName)
+	}
 	lc := cfg.Ledger.Lock
 	if lc.Name == "" {
-		lc.Name = table
+		lc.Name = ddl.RefTableName(schemaName, table)
 	}
 	lock, err := NewLock(cfg.Dialect, lc)
 	if err != nil {
@@ -458,6 +481,7 @@ func (cfg Config) ledger() (Ledger, error) {
 	if err != nil {
 		return Ledger{}, err
 	}
+	l.table.Schema = schemaName
 	if cfg.Clock != nil {
 		l = l.WithClock(cfg.Clock)
 	}

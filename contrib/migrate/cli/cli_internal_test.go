@@ -207,19 +207,19 @@ func TestMain_URLFromTheEnvironment(t *testing.T) {
 func TestParse_FlagsChangeACopyOfTheConfig(t *testing.T) {
 	var h harness
 	cfg := h.config()
-	cfg.Migrate.Ledger = migrate.LedgerConfig{Table: "shop_ledger", Lock: migrate.LockConfig{Wait: time.Minute}}
+	cfg.Migrate.Ledger = migrate.LedgerConfig{Table: "shop_ledger", Schema: "shop", Lock: migrate.LockConfig{Wait: time.Minute}}
 	cfg.Migrate.LockTimeout = 3 * time.Second
 	apply, _ := commandNamed("apply")
 
-	inv, err := parse(apply, []string{"--url", "x", "--allow-drop", "--allow-type-change", "--ledger-table", "other_ledger", "--lock-wait", "5s", "--lock-timeout", "1s", "--format", "json"}, cfg)
+	inv, err := parse(apply, []string{"--url", "x", "--allow-drop", "--allow-type-change", "--ledger-table", "other_ledger", "--ledger-schema", "other", "--lock-wait", "5s", "--lock-timeout", "1s", "--format", "json"}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := inv.runConfig
-	if !r.AllowDrop || !r.AllowTypeChange || r.Ledger.Table != "other_ledger" || r.Ledger.Lock.Wait != 5*time.Second || r.LockTimeout != time.Second || !inv.json {
+	if !r.AllowDrop || !r.AllowTypeChange || r.Ledger.Table != "other_ledger" || r.Ledger.Schema != "other" || r.Ledger.Lock.Wait != 5*time.Second || r.LockTimeout != time.Second || !inv.json {
 		t.Errorf("the flags gave %+v, json %v", r, inv.json)
 	}
-	if cfg.Migrate.AllowDrop || cfg.Migrate.Ledger.Table != "shop_ledger" || cfg.Migrate.LockTimeout != 3*time.Second {
+	if cfg.Migrate.AllowDrop || cfg.Migrate.Ledger.Table != "shop_ledger" || cfg.Migrate.Ledger.Schema != "shop" || cfg.Migrate.LockTimeout != 3*time.Second {
 		t.Errorf("the application's Config changed: %+v", cfg.Migrate)
 	}
 
@@ -227,7 +227,7 @@ func TestParse_FlagsChangeACopyOfTheConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := inv.runConfig; r.AllowDrop || r.Ledger.Table != "shop_ledger" || r.Ledger.Lock.Wait != time.Minute || r.LockTimeout != 3*time.Second || inv.json {
+	if r := inv.runConfig; r.AllowDrop || r.Ledger.Table != "shop_ledger" || r.Ledger.Schema != "shop" || r.Ledger.Lock.Wait != time.Minute || r.LockTimeout != 3*time.Second || inv.json {
 		t.Errorf("no flags gave %+v", r)
 	}
 

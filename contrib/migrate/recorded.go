@@ -224,7 +224,7 @@ func (l Ledger) lastState(ctx context.Context, q execQuerier, owner string) (tex
 		err = errors.Join(err, rows.Err(), rows.Close())
 	}
 	if err != nil {
-		return "", 0, false, fmt.Errorf("migrate: reading %s's last state from the ledger %s: %w", owner, l.table.Name, err)
+		return "", 0, false, fmt.Errorf("migrate: reading %s's last state from the ledger %s: %w", owner, l.label(), err)
 	}
 	return state.String, gen.Int64, found, nil
 }

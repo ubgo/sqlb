@@ -259,6 +259,18 @@ config := migrate.Config{Dialect: pg.Dialect{}, Legacy: []migrate.LegacyLedger{{
 
 A row `Translate` gives another owner is not adopted under this `LegacyLedger`, so a table that holds several owners' rows is adopted with one `LegacyLedger` per owner, the same table and translator in each. An error from `Translate` is a refusal of the owner, as a changed checksum is (below). `Translate` runs on every plan while an entry has rows to adopt, so it must give the same row each time it is handed one.
 
+A library whose tables, and old ledger, live in a schema of their own (a store with a table prefix under a schema, say) names the schema twice: `LegacyLedger.Schema` for the old ledger it copies from, and `LedgerConfig.Schema` for the central ledger, so the role needs `CREATE` on that schema alone and the lock keeps the key every earlier release took:
+
+```go
+config := migrate.Config{
+	Dialect: pg.Dialect{},
+	Ledger:  migrate.LedgerConfig{Schema: "app", Table: "wf_sqlb_migrations", Lock: migrate.LockConfig{Name: "app.wf_migrate"}},
+	Legacy:  []migrate.LegacyLedger{{Schema: "app", Table: "wf_migrations", Owner: "acme/wf", Known: wf.NumberedMigrations()}},
+}
+```
+
+Each baseline row then records `adopted from app.wf_migrations`. `Schema` works on Postgres (a schema) and MySQL (a database) and is refused on SQLite.
+
 The table's rows count as applied in every status call too: a migration the module still lists, and that the table records, is not pending before the adoption, where without the entry it would read as pending and `Auto` would run it a second time.
 
 ## What adoption does to the ledger
