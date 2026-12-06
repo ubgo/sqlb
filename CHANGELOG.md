@@ -4,6 +4,14 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-06
+
+`v0.1.8` and `contrib/migrate/v0.1.11`, released together: `contrib/migrate` requires `v0.1.8`.
+
+### Fixed
+
+- **`schema.Table.Validate` accepts `schema.IdentitySerial`, so `migrate.Install` renders a table whose key is `pg.Serial` or `pg.BigSerial`.** v0.1.7 added the serial identity kind for adopting the keys older releases made with `serial` and `bigserial`, but `Validate` still listed only `None`, `BY DEFAULT` and `ALWAYS` and refused it as an unknown kind. Planning and adopting worked, because they do not validate the description the same way, so the gap showed only when a module (ubgo/workflow's `sqlstore`) rendered its install script for Postgres. `TestInstall_ASerialKey` in `contrib/migrate` fails with the old list.
+
 ## [0.1.7] - 2026-12-06
 
 `v0.1.7` and `contrib/migrate/v0.1.10`, released together: `contrib/migrate` requires `v0.1.7`, because adopting a `serial` key reads it through the root's `catalog`.

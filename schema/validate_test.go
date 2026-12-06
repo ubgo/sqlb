@@ -223,6 +223,7 @@ func TestTable_ValidateChecksTheValueSourcesAndChecks(t *testing.T) {
 		Columns: []schema.Column{
 			{Name: "id", Type: schema.TypeBigInt, Identity: schema.IdentityAlways},
 			{Name: "n", Type: schema.TypeBigInt, Identity: schema.IdentityByDefault},
+			{Name: "seq", Type: schema.TypeBigInt, Identity: schema.IdentitySerial},
 			{Name: "twice", Type: schema.TypeBigInt, Nullable: true, Generated: schema.Generated{Expr: `"n" * 2`, Stored: true}},
 			{Name: "thrice", Type: schema.TypeBigInt, Nullable: true, Generated: schema.Generated{Expr: `"n" * 3`}},
 			{Name: "name", Type: schema.TypeText, Collation: "C"},
