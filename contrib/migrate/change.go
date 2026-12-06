@@ -101,6 +101,16 @@ type change struct {
 	rows bool
 }
 
+// recordOnly reports whether the change writes only its ledger row: a Once
+// statement whose work a hand-written migration already did (doneBy), which
+// the run records without running. Such a change leaves the schema and the
+// data as they are, so like the state row and an adoption it is ledger
+// bookkeeping rather than something the database lacks: Auto writes it and
+// lists it in Result.Applied, but no read-only answer counts it as pending
+// (ownerPlan.pending, OwnerStatus.Recording). The runner checksums its row
+// by the same test, so the two cannot disagree on which change it is.
+func (c change) recordOnly() bool { return c.doneBy != "" }
+
 // rowDetail is the change in one line for the ledger's detail column, which
 // starts with the object's path.
 func (c change) rowDetail() string {

@@ -173,9 +173,21 @@ type OwnerStatus struct {
 	// ran; Auto reports each and leaves it as it ran.
 	Changed []string
 	// Pending is what Auto would apply for the owner, its hand-written
-	// migrations first and its statements and steps last; empty when Newer. When Refusal is set Auto applies
-	// none of it.
+	// migrations first and its statements and steps last; empty when Newer.
+	// When Refusal is set Auto applies none of it. A statement Auto would
+	// record without running is not here but in Recording, since it changes
+	// nothing but the ledger, so a status gate that refuses on Pending passes
+	// on a database that needs only rows written.
 	Pending Changes
+	// Recording is every Once statement Auto would record for the owner
+	// without running it, in the order it would: a statement whose DoneBy or
+	// IsMigration names a hand-written migration the ledger records, the
+	// rows Adopting would make counted. Each change has the detail "done by
+	// migration ..., recorded without running" and no script. It is the
+	// statements' dry run, as Adopting is the adoption's: Auto writes each
+	// one's row and lists it in Result.Applied, and nothing else changes.
+	// Empty once recorded, and when Newer.
+	Recording Changes
 	// Findings is what the plan found besides its changes, refusals
 	// included.
 	Findings []Finding

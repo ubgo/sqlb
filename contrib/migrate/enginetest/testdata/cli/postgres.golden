@@ -127,6 +127,7 @@ exit 0
       ],
       "adopting": [],
       "changed": [],
+      "recording": [],
       "pending": [],
       "findings": []
     },
@@ -160,6 +161,7 @@ exit 0
       ],
       "adopting": [],
       "changed": [],
+      "recording": [],
       "pending": [],
       "findings": []
     }

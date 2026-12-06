@@ -31,7 +31,11 @@ import "errors"
 //     Config.Legacy would copy from another table (OwnerStatus.Adopting with
 //     a From), which the status already counts as a baseline row. A row
 //     converted in place is in Applied once, as the ledger holds it.
-//   - Pending is what Auto would apply, as "owner: object", in its order.
+//   - Pending is what Auto would apply, as "owner: object", in its order:
+//     OwnerStatus.Pending, so neither a row to adopt nor a statement Auto
+//     would record without running (OwnerStatus.Recording) is pending, and a
+//     gate on Status.Current passes before the first Auto on the database the
+//     last numbered release migrated.
 //   - Changed is every changed migration and Once statement as
 //     "owner/name" (a statement as "owner/statement/<name>").
 //

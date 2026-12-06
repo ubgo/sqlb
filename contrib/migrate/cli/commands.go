@@ -95,9 +95,11 @@ func planSQL(changes migrate.Changes) string {
 
 // runStatus prints how each owner stands. It returns ExitOK whenever it
 // could read the database; under --strict, ExitRefused when migrate.Auto
-// would refuse at an owner and ExitDifference when an owner is behind (a
-// pending change, a legacy row to adopt) or the database is newer than this
-// release for it.
+// would refuse at an owner and ExitDifference when an owner has a pending
+// change or the database is newer than this release for it. A legacy row to
+// adopt and a statement to record without running are printed and do not
+// fail it: apply writes only their ledger rows, and --strict is a start-up
+// gate that answers as migrate.Check does.
 func runStatus(ctx context.Context, db *sql.DB, inv invocation, out io.Writer) (int, error) {
 	all, err := migrate.Inspect(ctx, db, inv.runConfig, inv.cfg.Contributions...)
 	if err != nil {
@@ -114,16 +116,26 @@ func runStatus(ctx context.Context, db *sql.DB, inv invocation, out io.Writer) (
 	if err != nil || !inv.strict {
 		return ExitOK, err
 	}
+	return strictCode(statuses), nil
+}
+
+// strictCode is status --strict's exit code for statuses: ExitRefused when
+// migrate.Auto would refuse at an owner, ExitDifference when an owner has a
+// pending change or the database is newer than this release for it, and
+// ExitOK otherwise, whatever rows there are to adopt (Adopting) or
+// statements to record without running (Recording): apply writes only their
+// ledger rows, so the database is not behind, as migrate.Check judges it.
+func strictCode(statuses []migrate.OwnerStatus) int {
 	code := ExitOK
 	for _, st := range statuses {
 		switch {
 		case st.Refusal != nil:
-			return ExitRefused, nil
-		case st.Newer || len(st.Pending) > 0 || len(st.Adopting) > 0:
+			return ExitRefused
+		case st.Newer || len(st.Pending) > 0:
 			code = ExitDifference
 		}
 	}
-	return code, nil
+	return code
 }
 
 // statusText is each owner's status as a person reads it: a line with its
@@ -158,6 +170,9 @@ func statusText(statuses []migrate.OwnerStatus) string {
 		}
 		for _, name := range st.Changed {
 			fmt.Fprintf(&b, "  changed since it ran: %s\n", name)
+		}
+		for _, c := range st.Recording {
+			fmt.Fprintf(&b, "  recording: %s\n", changeLine(c))
 		}
 		for _, c := range st.Pending {
 			fmt.Fprintf(&b, "  pending: %s\n", changeLine(c))

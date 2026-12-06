@@ -74,6 +74,7 @@ type jsonStatus struct {
 	Applied    []jsonRow        `json:"applied"`
 	Adopting   []jsonAdoptedRow `json:"adopting"`
 	Changed    []string         `json:"changed"`
+	Recording  []jsonChange     `json:"recording"`
 	Pending    []jsonChange     `json:"pending"`
 	Findings   []jsonFinding    `json:"findings"`
 	Refusal    string           `json:"refusal,omitempty"`
@@ -157,7 +158,7 @@ func jsonStatuses(statuses []migrate.OwnerStatus) []jsonStatus {
 			Owner: st.Owner, Generation: st.Generation, Recorded: st.Recorded, Newer: st.Newer,
 			Breaking: jsonRows(st.Breaking), Unknown: jsonRows(st.Unknown), Applied: jsonRows(st.Applied),
 			Adopting: jsonAdopted(st.Adopting), Changed: append([]string{}, st.Changed...),
-			Pending: jsonChanges(st.Pending), Findings: jsonFindings(st.Findings),
+			Recording: jsonChanges(st.Recording), Pending: jsonChanges(st.Pending), Findings: jsonFindings(st.Findings),
 		}
 		if st.Refusal != nil {
 			js.Refusal = st.Refusal.Error()
