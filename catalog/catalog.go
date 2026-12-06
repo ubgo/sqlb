@@ -208,9 +208,11 @@ const (
 // comment, empty for none.
 //
 // Identity is the engine supplying the value: a Postgres identity's kind,
-// and schema.IdentityByDefault for a MySQL AUTO_INCREMENT. Generated is a
-// generated column's expression as the engine prints it and whether it is
-// stored; an identity or generated column has no Default.
+// schema.IdentitySerial for a Postgres serial (a default drawn from a
+// sequence the column owns), and schema.IdentityByDefault for a MySQL
+// AUTO_INCREMENT. Generated is a generated column's expression as the engine
+// prints it and whether it is stored; an identity, serial or generated column
+// has no Default.
 //
 // Collation is the collation the column has, empty for a type that takes
 // none: on Postgres always qualified, "schema.name", the database default

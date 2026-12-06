@@ -100,6 +100,8 @@ func main() {
 	_ = pg.Sequence[string]{Name: "s"}                                                                                                      // a sequence of text
 	_ = ddl.Column(name).DefaultExpr(pg.NextVal(pg.Sequence[int64]{Name: "s"}))                                                             // a bigint sequence as a text default
 	_ = pg.AlterSequence(pg.Sequence[int64]{Name: "s"}).OwnedBy(name)                                                                       // a sequence owned by a text column
+	_ = ddl.Column(name).As(pg.BigSerial[int64]())                                                                                          // a bigserial type on a text column
+	_ = pg.Serial[int64]()                                                                                                                  // serial is an integer, which an int64 column does not hold
 	_ = pg.CreateView(pg.View{Name: "v"}).As(sqlite.Select(name).From(t))                                                                   // a SQLite body for a Postgres view
 	_, _ = pg.CreateView(pg.View{Name: "v"}).Build()                                                                                        // CREATE VIEW with no body
 	_, _ = pg.AlterSequence(pg.Sequence[int64]{Name: "s"}).Build()                                                                          // ALTER SEQUENCE with no action

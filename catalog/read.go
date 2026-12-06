@@ -43,6 +43,7 @@ type engineQueries struct {
 // format_type(atttypid, atttypmod), where data_type says only "character
 // varying" or "ARRAY"; attidentity ('a' ALWAYS, 'd' BY DEFAULT), attgenerated ('s'
 // stored, 'v' virtual on Postgres 18) with the expression from pg_attrdef,
+// the serial columns (identity 'S', no default; see postgresSerial),
 // the collation by attcollation, qualified, with pg_collation_is_visible,
 // and the comments. information_schema's collation_name is NULL for a column
 // on its type's default and its column_default NULL for a generated column,
@@ -57,8 +58,9 @@ var postgresQueries = engineQueries{
 		FROM information_schema.columns
 		WHERE table_schema <> 'information_schema' AND left(table_schema, 3) <> 'pg_'
 		ORDER BY 1, 2`,
-	columns: `SELECT c.table_schema, c.table_name, c.column_name, lower(c.data_type), c.is_nullable = 'YES', c.column_default, '', format_type(a.atttypid, a.atttypmod),
-			COALESCE(col_description(t.oid, a.attnum), ''), a.attidentity::text, a.attgenerated::text,
+	columns: `SELECT c.table_schema, c.table_name, c.column_name, lower(c.data_type), c.is_nullable = 'YES',
+			CASE WHEN sr.serial THEN NULL ELSE c.column_default END, '', format_type(a.atttypid, a.atttypmod),
+			COALESCE(col_description(t.oid, a.attnum), ''), CASE WHEN sr.serial THEN 'S' ELSE a.attidentity::text END, a.attgenerated::text,
 			CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) END,
 			COALESCE(cn.nspname::text, ''), COALESCE(co.collname::text, ''), COALESCE(pg_collation_is_visible(co.oid), false),
 			COALESCE(obj_description(t.oid, 'pg_class'), ''), t.reltuples::bigint
@@ -67,6 +69,7 @@ var postgresQueries = engineQueries{
 		JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name::name
 		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = c.column_name::name
 		LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+		LEFT JOIN LATERAL (` + postgresSerial + `) sr ON true
 		LEFT JOIN pg_collation co ON co.oid = a.attcollation
 		LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace
 		WHERE c.table_schema <> 'information_schema' AND left(c.table_schema, 3) <> 'pg_' AND %s
@@ -74,6 +77,25 @@ var postgresQueries = engineQueries{
 	columnsFilter: [2]string{"c.table_schema::text", "c.table_name::text"},
 	objects:       readPostgresObjects,
 }
+
+// postgresSerial answers whether the column a is a serial: no identity, not
+// generated, and its default exactly nextval() of a sequence the column owns
+// (pg_depend 'a', what serial and ALTER SEQUENCE ... OWNED BY record). It
+// goes by ownership, never by the sequence's name, which follows the table's
+// name when the column was made, cut to fit 63 bytes, keeps it when the table
+// is renamed and is schema-qualified when the schema is not on the
+// search_path; measured on Postgres 17 and 18. A nextval() default on a
+// sequence the column does not own is an ordinary default. The default text
+// and the sequence's name are both printed under the connection's
+// search_path, so they agree. It is part of the columns template, which goes
+// through fmt.Sprintf, so its format's %L is written %%L.
+const postgresSerial = `SELECT true AS serial FROM pg_depend own
+			JOIN pg_class s ON s.oid = own.objid AND s.relkind = 'S'
+			WHERE own.classid = 'pg_class'::regclass AND own.refclassid = 'pg_class'::regclass
+				AND own.refobjid = a.attrelid AND own.refobjsubid = a.attnum AND own.deptype = 'a'
+				AND a.attidentity = '' AND a.attgenerated = ''
+				AND pg_get_expr(ad.adbin, ad.adrelid) = format('nextval(%%L::regclass)', s.oid::regclass::text)
+			LIMIT 1`
 
 // The MySQL queries, over every schema but the server's own. The columns
 // query states identity and generated in Postgres's letters, from extra, so
@@ -105,7 +127,7 @@ var mysqlQueries = engineQueries{
 
 // identityKinds maps the columns query's identity letter to schema's kind.
 var identityKinds = map[string]schema.IdentityKind{
-	"": schema.IdentityNone, "a": schema.IdentityAlways, "d": schema.IdentityByDefault,
+	"": schema.IdentityNone, "a": schema.IdentityAlways, "d": schema.IdentityByDefault, "S": schema.IdentitySerial,
 }
 
 // The columns query's generated letters: stored, virtual, or not generated.
