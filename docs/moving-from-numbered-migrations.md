@@ -345,7 +345,7 @@ What auto mode does not do for a module that switches, each with what to do inst
 - **One lock key.** `Config.Ledger.Lock` names one key. Modules that each locked their own ledger under a key of their own cannot all keep their old releases excluded from the new one during the switch: an old release locking another key can apply a migration while `Auto` runs. That is harmless while no old release has a migration the switching release lacks, which holds when the switch comes from the last numbered release; name the key of the module whose old release still migrates.
 - **On MySQL a `Once` statement that is not a `Write` must be marked `.Idempotent()`.** MySQL commits DDL implicitly, so such a statement runs outside its change's transaction with its ledger row written after it, and a crash between the two runs it again; validation refuses it unmarked.
 - **Raw types on MySQL** are compared only as the catalogue prints them (`int`, `varchar(64)`); a raw spelling the catalogue prints otherwise is reported on every run, not compared, so declare it as the database prints it. On Postgres a raw type is parsed and compared by meaning.
-- **Index names near the limit.** On Postgres validation counts an index's temporary name, `<name>_sqlb_new`, against the 63-byte limit, so a module under a long table prefix may need shorter index names.
+- **Index names near the limit.** An index named up to the engine's limit (63 bytes on Postgres, 64 characters on MySQL), which a module under a long table prefix makes, is adopted and changed like any other: the temporary name a changed index is built under is cut to fit with a hash of the whole name. Before contrib/migrate 0.1.17 validation counted `<name>_sqlb_new` against the limit and refused such a table.
 
 ## Tests
 

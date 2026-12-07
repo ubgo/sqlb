@@ -62,7 +62,7 @@ What the five had to declare by the name or shape the engine gave it:
 | What the old DDL wrote | What to declare |
 |---|---|
 | `id BIGSERIAL` on Postgres | `pg.BigSerial` (or `pg.Serial`): a `RawType("BIGSERIAL")` creates a table but is refused at adoption, the live column having a `nextval` default |
-| an unnamed `UNIQUE` on Postgres | the name Postgres gave it, `<table>_<columns>_key`, cut to 63 bytes; an unnamed `CHECK` likewise, `<table>_<column>_check` |
+| an unnamed `UNIQUE` on Postgres | the name Postgres gave it, `<table>_<columns>_key`, the table and the columns cut until the whole fits 63 bytes, the longer first (validation's refusal of the unnamed key names it); an unnamed `CHECK` likewise, `<table>_<column>_check` |
 | an unnamed `UNIQUE` on SQLite | a named unique index of the same columns; the plan matches it to `sqlite_autoindex_<table>_<n>` by its columns |
 | an inline `UNIQUE` column on MySQL | `mysql.UnnamedUnique`, matched by its columns: MySQL names it after its first column, with `_2`, `_3` in the order an install's statements ran, which differs between installs |
 | MySQL table options, column collations | what the library relies on, declared ([Collations](#collations)) |

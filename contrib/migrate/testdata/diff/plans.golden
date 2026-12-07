@@ -361,6 +361,13 @@ change: replace index table "widgets" index "widgets_by_sku" [breaking] "replace
     DROP INDEX CONCURRENTLY "widgets_by_sku"
     ALTER INDEX "widgets_by_sku_sqlb_new" RENAME TO "widgets_by_sku"
 
+== a recorded 63-byte index whose columns changed, its interrupted replace left behind: built under a cut temporary name (postgres)
+change: replace index table "widgets" index "widgets_by_sku_and_color_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" [additive] "replace index, dropping \"widgets_by_sku_and_color_xxxxxxxxxxxxxxxxxxxx_98e42817_sqlb_new\", left by an interrupted replace: columns: live (sku), declared (sku, color)" locks "widgets"
+    DROP INDEX "widgets_by_sku_and_color_xxxxxxxxxxxxxxxxxxxx_98e42817_sqlb_new"
+    CREATE INDEX "widgets_by_sku_and_color_xxxxxxxxxxxxxxxxxxxx_98e42817_sqlb_new" ON "widgets" ("sku", "color")
+    DROP INDEX "widgets_by_sku_and_color_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ALTER INDEX "widgets_by_sku_and_color_xxxxxxxxxxxxxxxxxxxx_98e42817_sqlb_new" RENAME TO "widgets_by_sku_and_color_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
 == engine indexes: one missing, one invalid (postgres)
 change: add index table "widgets" engine_index "widgets_lower_name" [additive] "add index, engine index: the database does not have it" locks "widgets"
     CREATE INDEX "widgets_lower_name" ON "widgets" ((lower("name")))
