@@ -126,6 +126,7 @@ exit 0
         }
       ],
       "adopting": [],
+      "completing": [],
       "changed": [],
       "recording": [],
       "pending": [],
@@ -160,6 +161,7 @@ exit 0
         }
       ],
       "adopting": [],
+      "completing": [],
       "changed": [],
       "recording": [],
       "pending": [],
@@ -215,6 +217,7 @@ exit 0
     }
   ],
   "adopted": [],
+  "completed": [],
   "findings": [],
   "older": []
 }

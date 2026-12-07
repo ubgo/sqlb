@@ -122,9 +122,10 @@ func runStatus(ctx context.Context, db *sql.DB, inv invocation, out io.Writer) (
 // strictCode is status --strict's exit code for statuses: ExitRefused when
 // migrate.Auto would refuse at an owner, ExitDifference when an owner has a
 // pending change or the database is newer than this release for it, and
-// ExitOK otherwise, whatever rows there are to adopt (Adopting) or
-// statements to record without running (Recording): apply writes only their
-// ledger rows, so the database is not behind, as migrate.Check judges it.
+// ExitOK otherwise, whatever rows there are to adopt (Adopting), to record
+// in legacy ledgers (Completing) or statements to record without running
+// (Recording): apply writes only their ledger rows, so the database is not
+// behind, as migrate.Check judges it.
 func strictCode(statuses []migrate.OwnerStatus) int {
 	code := ExitOK
 	for _, st := range statuses {
@@ -161,6 +162,9 @@ func statusText(statuses []migrate.OwnerStatus) string {
 		fmt.Fprintf(&b, "  applied: %d rows\n", len(st.Applied))
 		for _, a := range st.Adopting {
 			fmt.Fprintf(&b, "  adopting: %s from %s\n", a.Name, adoptedFrom(a))
+		}
+		for _, c := range st.Completing {
+			fmt.Fprintf(&b, "  completing: %s into %s\n", c.Name, completedInto(c))
 		}
 		for _, r := range st.Unknown {
 			fmt.Fprintf(&b, "  unknown: migration %q, which this release does not list\n", r.Name)
@@ -255,7 +259,7 @@ func runApply(ctx context.Context, db *sql.DB, inv invocation, out io.Writer) (i
 	var err error
 	if inv.json {
 		err = writeJSON(out, jsonResult{
-			Applied: jsonChanges(res.Applied), Adopted: jsonAdopted(res.Adopted),
+			Applied: jsonChanges(res.Applied), Adopted: jsonAdopted(res.Adopted), Completed: jsonCompleted(res.Completed),
 			Findings: jsonFindings(res.Findings), Older: jsonOlder(res.Older),
 		})
 	} else {
@@ -274,6 +278,9 @@ func resultText(res migrate.Result) string {
 	var b strings.Builder
 	for _, a := range res.Adopted {
 		fmt.Fprintf(&b, "adopted %s %s from %s\n", a.Owner, a.Name, adoptedFrom(a))
+	}
+	for _, c := range res.Completed {
+		fmt.Fprintf(&b, "recorded %s %s into %s for the numbered releases\n", c.Owner, c.Name, completedInto(c))
 	}
 	if len(res.Applied) == 0 {
 		b.WriteString("applied nothing\n")
@@ -337,6 +344,15 @@ func findingLine(f migrate.Finding) string {
 		return head + f.Message
 	}
 	return head + f.Object + ": " + f.Message
+}
+
+// completedInto is where a completed row is written: its legacy table, or
+// the ledger itself for a legacy ledger in place.
+func completedInto(c migrate.CompletedRow) string {
+	if c.Into == "" {
+		return "the ledger, in place"
+	}
+	return c.Into
 }
 
 // adoptedFrom is where an adopted row comes from: its table, or "in place"

@@ -65,19 +65,20 @@ type jsonAdoptedRow struct {
 // jsonStatus is a migrate.OwnerStatus; Refusal is the error's text, empty
 // when apply would run.
 type jsonStatus struct {
-	Owner      string           `json:"owner"`
-	Generation int              `json:"generation"`
-	Recorded   int64            `json:"recorded"`
-	Newer      bool             `json:"newer"`
-	Breaking   []jsonRow        `json:"breaking"`
-	Unknown    []jsonRow        `json:"unknown"`
-	Applied    []jsonRow        `json:"applied"`
-	Adopting   []jsonAdoptedRow `json:"adopting"`
-	Changed    []string         `json:"changed"`
-	Recording  []jsonChange     `json:"recording"`
-	Pending    []jsonChange     `json:"pending"`
-	Findings   []jsonFinding    `json:"findings"`
-	Refusal    string           `json:"refusal,omitempty"`
+	Owner      string             `json:"owner"`
+	Generation int                `json:"generation"`
+	Recorded   int64              `json:"recorded"`
+	Newer      bool               `json:"newer"`
+	Breaking   []jsonRow          `json:"breaking"`
+	Unknown    []jsonRow          `json:"unknown"`
+	Applied    []jsonRow          `json:"applied"`
+	Adopting   []jsonAdoptedRow   `json:"adopting"`
+	Completing []jsonCompletedRow `json:"completing"`
+	Changed    []string           `json:"changed"`
+	Recording  []jsonChange       `json:"recording"`
+	Pending    []jsonChange       `json:"pending"`
+	Findings   []jsonFinding      `json:"findings"`
+	Refusal    string             `json:"refusal,omitempty"`
 }
 
 // jsonBehind is a migrate.OwnerBehind.
@@ -89,13 +90,22 @@ type jsonBehind struct {
 	Unknown    []jsonRow `json:"unknown"`
 }
 
+// jsonCompletedRow is a migrate.CompletedRow; Into is empty for a row of a
+// legacy ledger in place, a baseline row of the ledger itself.
+type jsonCompletedRow struct {
+	Owner string `json:"owner"`
+	Name  string `json:"name"`
+	Into  string `json:"into"`
+}
+
 // jsonResult is a migrate.Result. The error Auto stopped with is not in it:
 // it goes to Stderr, and the exit code says what kind it was.
 type jsonResult struct {
-	Applied  []jsonChange     `json:"applied"`
-	Adopted  []jsonAdoptedRow `json:"adopted"`
-	Findings []jsonFinding    `json:"findings"`
-	Older    []jsonBehind     `json:"older"`
+	Applied   []jsonChange       `json:"applied"`
+	Adopted   []jsonAdoptedRow   `json:"adopted"`
+	Completed []jsonCompletedRow `json:"completed"`
+	Findings  []jsonFinding      `json:"findings"`
+	Older     []jsonBehind       `json:"older"`
 }
 
 // jsonChanges is changes in their JSON form.
@@ -141,6 +151,15 @@ func jsonRows(rows []migrate.AppliedMigration) []jsonRow {
 	return out
 }
 
+// jsonCompleted is completed rows in their JSON form.
+func jsonCompleted(rows []migrate.CompletedRow) []jsonCompletedRow {
+	out := make([]jsonCompletedRow, 0, len(rows))
+	for _, c := range rows {
+		out = append(out, jsonCompletedRow{Owner: c.Owner, Name: c.Name, Into: c.Into})
+	}
+	return out
+}
+
 // jsonAdopted is adopted rows in their JSON form.
 func jsonAdopted(rows []migrate.AdoptedRow) []jsonAdoptedRow {
 	out := make([]jsonAdoptedRow, 0, len(rows))
@@ -157,7 +176,7 @@ func jsonStatuses(statuses []migrate.OwnerStatus) []jsonStatus {
 		js := jsonStatus{
 			Owner: st.Owner, Generation: st.Generation, Recorded: st.Recorded, Newer: st.Newer,
 			Breaking: jsonRows(st.Breaking), Unknown: jsonRows(st.Unknown), Applied: jsonRows(st.Applied),
-			Adopting: jsonAdopted(st.Adopting), Changed: append([]string{}, st.Changed...),
+			Adopting: jsonAdopted(st.Adopting), Completing: jsonCompleted(st.Completing), Changed: append([]string{}, st.Changed...),
 			Recording: jsonChanges(st.Recording), Pending: jsonChanges(st.Pending), Findings: jsonFindings(st.Findings),
 		}
 		if st.Refusal != nil {

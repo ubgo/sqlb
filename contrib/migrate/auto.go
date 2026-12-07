@@ -539,6 +539,10 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 		// per owner, so a row a legacy ledger gains after it is counted by
 		// the plan and adopted by the next start.
 		adopted := false
+		// completed is whether this run completed the owner's legacy
+		// ledgers: once per owner, after its changes and before its state
+		// row, and the owner is planned again from the ledger it wrote.
+		completed := false
 	planning:
 		for {
 			var p ownerPlan
@@ -582,6 +586,13 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 			}
 			at := p.at
 			for _, c := range steps {
+				if c.kind == RowState && len(p.completing) > 0 && !completed {
+					completed = true
+					if err := s.complete(ctx, res, o); err != nil {
+						return err
+					}
+					continue planning
+				}
 				out, err := s.runner.apply(ctx, c, at)
 				if err != nil {
 					return err
@@ -597,6 +608,14 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 				}
 			}
 			if len(p.migrations) == 0 && len(p.renames) == 0 {
+				if len(p.completing) > 0 && !completed {
+					// No state row this time: the definitions did not move.
+					completed = true
+					if err := s.complete(ctx, res, o); err != nil {
+						return err
+					}
+					continue
+				}
 				s.keep(ctx, res, p)
 				dropping = append(dropping, o)
 				break
@@ -604,6 +623,20 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 		}
 	}
 	return s.applyDrops(ctx, res, dropping)
+}
+
+// complete completes owner o's legacy ledgers (LegacyLedger.Complete) and
+// reports each row written.
+func (s *session) complete(ctx context.Context, res *Result, o owned) error {
+	rows, err := s.ledger.completeInTx(ctx, s.conn, s.legacy(o), s.ledger.now(), s.runner.appliedBy)
+	if err != nil {
+		return err
+	}
+	for _, c := range rows {
+		res.Completed = append(res.Completed, c)
+		s.report.completed(ctx, c)
+	}
+	return nil
 }
 
 // dryRun is Auto under Config.DryRun: every owner planned, read-only, and
@@ -623,6 +656,9 @@ func (s *session) dryRun(ctx context.Context, res *Result) error {
 		// without running among them, in the order it would apply them.
 		for _, c := range p.written(func(change) bool { return true }) {
 			s.report.planned(ctx, c)
+		}
+		for _, c := range p.completing {
+			s.report.wouldComplete(ctx, c.export())
 		}
 	}
 	s.found(ctx, res, rp.drops.findings)
@@ -763,6 +799,10 @@ type ownerPlan struct {
 	// adopting is every row the owner's legacy ledgers would adopt, which
 	// the plan already counts as baseline rows.
 	adopting []AdoptedRow
+	// completing is every row completing the owner's legacy ledgers would
+	// write once its changes are made (LegacyLedger.Complete): written
+	// before its state row, and never pending.
+	completing []completing
 	// judged is the release's generation judged against the ledger's.
 	judged judgement
 	// unknown is every hand-written migration the ledger records for the
@@ -814,8 +854,10 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	// legacyNewer is every row of an old ledger table LegacyLedger.Known
 	// does not list, left in that table: what a newer release ran.
 	var legacyNewer []AppliedMigration
+	// sources is the owner's legacy ledgers as q reads them.
+	var sources []legacySource
 	if legacy := s.legacy(o); len(legacy) > 0 {
-		sources, err := s.ledger.readLegacy(ctx, q, legacy)
+		sources, err = s.ledger.readLegacy(ctx, q, legacy)
 		if err != nil {
 			return ownerPlan{}, err
 		}
@@ -940,6 +982,13 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 		p.stop = refusedPlan{owner: owner, findings: refused}
 	}
 	p.changes = changes
+	if p.stop == nil {
+		// Judged by the ledger as it reads once adopted, as the run judges
+		// it after the adoption.
+		if p.completing, err = completion(history, sources); err != nil {
+			return ownerPlan{}, err
+		}
+	}
 	state, err := stateChange(d, o.c)
 	if err != nil {
 		return ownerPlan{}, err
@@ -1041,7 +1090,7 @@ func (p ownerPlan) status() OwnerStatus {
 	return OwnerStatus{
 		Owner: p.o.c.Owner, Generation: p.o.c.Generation, Recorded: p.judged.recorded,
 		Newer: p.older, Breaking: p.judged.breaking, Unknown: p.unknown,
-		Applied: p.rows, Adopting: p.adopting, Changed: p.changed, Pending: p.pending(), Recording: p.recording(), Findings: p.findings, Refusal: p.stop,
+		Applied: p.rows, Adopting: p.adopting, Completing: exportCompleting(p.completing), Changed: p.changed, Pending: p.pending(), Recording: p.recording(), Findings: p.findings, Refusal: p.stop,
 	}
 }
 

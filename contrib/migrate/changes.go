@@ -121,6 +121,10 @@ type Result struct {
 	// row, in the order it adopted them; empty under DryRun, and once every
 	// row is adopted.
 	Adopted []AdoptedRow
+	// Completed is every migration the run recorded in a legacy ledger that
+	// did not hold it (LegacyLedger.Complete), in the order it wrote them;
+	// empty under DryRun, and once every such ledger is complete.
+	Completed []CompletedRow
 	// Findings is everything the run left in place and reported: objects no
 	// definition declares, retired objects, hand-written migrations whose
 	// script and Once statements whose text changed after they ran, and
@@ -167,6 +171,13 @@ type OwnerStatus struct {
 	// rows, so a migration they record is neither Unknown nor Pending. Empty
 	// once adopted, and when the adoption is refused, which Refusal says.
 	Adopting []AdoptedRow
+	// Completing is every migration Auto would record for the owner in a
+	// legacy ledger that does not hold it (LegacyLedger.Complete), after the
+	// owner's changes and before its state row: the completion's dry run.
+	// Like Adopting it writes only ledger rows, so it is not Pending, and
+	// Check passes without it. Empty once complete, and when Newer or
+	// refused.
+	Completing []CompletedRow
 	// Changed names every hand-written migration recorded with another
 	// checksum than its script has now, and, by its row's name
 	// statement/<name>, every Once statement whose text changed after it

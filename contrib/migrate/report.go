@@ -7,8 +7,8 @@ import (
 
 // reporter writes Auto's lines to Config.Report: one per change applied or,
 // under DryRun, planned, one per legacy row adopted or that would be, one
-// per finding, one per owner the release is older
-// for, and one at the end. Its zero value, a nil logger, writes nothing, so a
+// per migration recorded in a legacy ledger or that would be, one per
+// finding, one per owner the release is older for, and one at the end. Its zero value, a nil logger, writes nothing, so a
 // run without a Report pays for no formatting.
 type reporter struct{ log *slog.Logger }
 
@@ -38,6 +38,30 @@ func (r reporter) wouldAdopt(ctx context.Context, a AdoptedRow) {
 	if r.log != nil {
 		r.log.InfoContext(ctx, "migrate: would adopt", "owner", a.Owner, "name", a.Name, "from", adoptedFrom(a))
 	}
+}
+
+// completed reports a migration the run recorded in a legacy ledger.
+func (r reporter) completed(ctx context.Context, c CompletedRow) {
+	if r.log != nil {
+		r.log.InfoContext(ctx, "migrate: recorded for the numbered releases", "owner", c.Owner, "name", c.Name, "into", completedInto(c))
+	}
+}
+
+// wouldComplete reports a migration a dry run would record in a legacy
+// ledger.
+func (r reporter) wouldComplete(ctx context.Context, c CompletedRow) {
+	if r.log != nil {
+		r.log.InfoContext(ctx, "migrate: would record for the numbered releases", "owner", c.Owner, "name", c.Name, "into", completedInto(c))
+	}
+}
+
+// completedInto is where a completed row is written, as a report line says
+// it.
+func completedInto(c CompletedRow) string {
+	if c.Into == "" {
+		return "the ledger, in place"
+	}
+	return c.Into
 }
 
 // adoptedFrom is where an adopted row comes from, as a report line says it.
@@ -78,5 +102,5 @@ func (r reporter) done(ctx context.Context, res Result, err error) {
 		r.log.ErrorContext(ctx, "migrate: stopped", "applied", len(res.Applied), "error", err)
 		return
 	}
-	r.log.InfoContext(ctx, "migrate: done", "applied", len(res.Applied), "adopted", len(res.Adopted), "findings", len(res.Findings), "older", len(res.Older))
+	r.log.InfoContext(ctx, "migrate: done", "applied", len(res.Applied), "adopted", len(res.Adopted), "completed", len(res.Completed), "findings", len(res.Findings), "older", len(res.Older))
 }

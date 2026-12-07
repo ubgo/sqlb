@@ -13,6 +13,7 @@ The mechanics of one module's switch, a module inside one application, are on [M
 - [The old ledger: copy it, do not adopt it in place](#the-old-ledger-copy-it-do-not-adopt-it-in-place)
 - [What the application passes to Auto](#what-the-application-passes-to-auto)
 - [The lock during the switch](#the-lock-during-the-switch)
+- [A numbered release started after a fresh install](#a-numbered-release-started-after-a-fresh-install)
 - [Data work from the numbered migrations](#data-work-from-the-numbered-migrations)
 - [Plugins: Extend](#plugins-extend)
 - [The library's own start-up gate](#the-librarys-own-start-up-gate)
@@ -94,7 +95,7 @@ Before this the file store checked its fresh tables' collations in tests of its 
 
 ## The old ledger: copy it, do not adopt it in place
 
-A library with numbered migrations freezes them as history: the list the last numbered release ran, generated once from it and pinned byte for byte by a test, which becomes `LegacyLedger.Known`. Every one of the five then copied its old ledger into a ledger table of the application's, named with `LegacyLedger.Table`, rather than adopting the rows in place. The old table is only read, so a numbered release still running keeps reading its own ledger complete, and **no bridge release is needed**: the bridge (`contrib/migrate` v0.1.7 or later in every running release) is for in-place adoption, where an old release reads the rows the new one writes, which [Moving from numbered migrations](../moving-from-numbered-migrations.md#step-3-deploy-the-bridge-first) covers.
+A library with numbered migrations freezes them as history: the list the last numbered release ran, generated once from it and pinned byte for byte by a test, which becomes `LegacyLedger.Known`. Every one of the five then copied its old ledger into a ledger table of the application's, named with `LegacyLedger.Table`, rather than adopting the rows in place. The old table is only read, so a numbered release still running keeps reading its own ledger complete on every database a numbered release made (for one auto mode made, see [below](#a-numbered-release-started-after-a-fresh-install)), and **no bridge release is needed**: the bridge (`contrib/migrate` v0.1.7 or later in every running release) is for in-place adoption, where an old release reads the rows the new one writes, which [Moving from numbered migrations](../moving-from-numbered-migrations.md#step-3-deploy-the-bridge-first) covers.
 
 `Translate` turns each old row into the central ledger's. It renames the old owner, verifies the old checksum against the frozen script while it can (after adoption a baseline row is never verified again), replaces it with `migrate.Checksum`, and rewrites `applied_at` into RFC 3339:
 
@@ -172,6 +173,34 @@ Measured on a fresh MySQL 8.4 database, a numbered release of the file store and
 
 A library that only ran `CREATE TABLE IF NOT EXISTS` had no lock: its old release and the new one racing on a fresh database was measured harmless on Postgres and SQLite, 0 failures in 40 rounds, since the statement does nothing when the table is there. On MySQL the default lock is per database since `contrib/migrate` v0.1.15; a release before it took the plain table name, so set `Lock.Name` to that name when such a release may still start.
 
+## A numbered release started after a fresh install
+
+A database auto mode made fresh has an old ledger that records nothing, since adoption only reads it. A numbered release started there afterwards, a rollback or a replica not yet replaced, runs every numbered migration over the tables auto mode made, and the first plain `ADD COLUMN` fails on the column already there. The file store hit it on SQLite (its Postgres and MySQL statements happened to be guarded); the authentication library's numbered migrations add columns unguarded on every engine. The same holds on a database a numbered release made before its last migration, which auto mode then brought forward: the old ledger lacks the later migrations.
+
+`LegacyLedger.Complete` (since `contrib/migrate` v0.1.18) keeps the old ledger complete: every run of `Auto` that leaves the owner as its definitions declare records, before the owner's state row, each `Known` migration the old table does not hold, in the form the numbered releases wrote, creating the table first when it is not there, and a baseline row in the central ledger beside it so the next adoption changes nothing. `Row` is `Translate`'s inverse, the row those releases wrote for a migration, which validation checks against `Translate` for every `Known` migration before a connection is used; `Create` is the table as they made it:
+
+```go
+func jobsLegacyComplete(prefix string) migrate.LegacyLedger {
+	legacy := jobsLegacy(prefix)
+	legacy.Complete = &migrate.LegacyCompletion{
+		Row: func(m migrate.Migration, at time.Time) (migrate.LegacyRow, error) {
+			return migrate.LegacyRow{Owner: "jobs", Name: m.Name, Checksum: oldChecksum(m.Script), AppliedAt: oldTime(at)}, nil
+		},
+		Create: []string{`CREATE TABLE "` + prefix + `jobs_migrations" ("owner" TEXT NOT NULL, "name" TEXT NOT NULL, "checksum" TEXT NOT NULL, "applied_at" TEXT NOT NULL, PRIMARY KEY ("owner", "name"))`},
+	}
+	return legacy
+}
+```
+
+`oldTime` is `rfc3339`'s inverse, in the Example file with it.
+
+- **A table `Ledger.Apply` wrote.** With no `Translate`, `LegacyCompletion{}` writes `Ledger.Apply`'s rows and creates the table as it does. With a `Translate` that only renames the old owner, as the workflow store and the file store's later ledger have, `Row` gives the old owner back and keeps `migrate.Checksum` and RFC 3339.
+- **A table of the library's own runner.** `Row` writes its checksum and time layout, and `Create` its `CREATE TABLE`, which that runner otherwise runs itself.
+- **Several old owners in one table, or several tables.** Each `LegacyLedger` completes its own owner's rows; one table is created once.
+- **In place.** `LegacyCompletion{}` writes only the central baseline rows, which the bridge `Ledger` counts as applied.
+
+Opt in only when the contribution makes everything `Known` did: the tables as the last numbered release left them (or later), and its data work as `IsMigration` statements. The rows are written under the ledger's lock and every `LegacyLedger.Lock`, so keep the old lock named while a numbered release may start. While `Complete` is set the old table exists on every database, and one dropped by hand comes back on the next start; drop `Complete` with the old lock, once no numbered release may start. It is ledger bookkeeping: `OwnerStatus.Completing` lists what a start would write, `Result.Completed` what it wrote, and `Check` passes without it, so the release that adds it completes every database an earlier auto-mode release made fresh on its first start, writing no state row. Whether the numbered release can then serve on what later auto-mode releases changed is the rollback question of [Release order](#release-order).
+
 ## Data work from the numbered migrations
 
 A numbered migration that changed rows becomes a statement of the contribution, recorded as done on a database that ran the migration and run on one older than it:
@@ -229,7 +258,7 @@ Before the first `Auto` a statement marked `IsMigration` that the old ledger sho
 
 1. Every `sqlb` gap a move finds is fixed in `sqlb` first, the root released before `contrib/migrate`, and the library requires the released versions; the five moves raised their requirement several times in one pull request rather than keep a stand-in.
 2. The library's switch release: contributions, the frozen history, the `Legacy` entries, the gate, and the old `Migrate` as one `Auto`. Its release note tells applications the one thing they must do, append the library's `Legacy` entries and use its ledger, and that the release runs on databases any earlier release made.
-3. Releases before the switch need nothing when the old ledger is copied: they read their own table. A numbered release started after the switch, a rollback, finds its own ledger complete for the same reason and runs nothing; whether it can serve on what the switch release changed is the question every rollback asks, so keep the switch release to the tables as the last numbered release left them and change them in the release after. Rolling back between two auto-mode releases is refused when the newer one recorded a breaking change (`NewerRefuseBreaking`, the default).
+3. Releases before the switch need nothing when the old ledger is copied: they read their own table. A numbered release started after the switch, a rollback, finds its own ledger complete for the same reason and runs nothing, on a database auto mode made too when the `Legacy` entries set [`Complete`](#a-numbered-release-started-after-a-fresh-install); whether it can serve on what the switch release changed is the question every rollback asks, so keep the switch release to the tables as the last numbered release left them and change them in the release after. Rolling back between two auto-mode releases is refused when the newer one recorded a breaking change (`NewerRefuseBreaking`, the default).
 
 ## What to delete, and what to keep
 
@@ -241,6 +270,7 @@ On every engine the library supports:
 
 - a database the last numbered release made, with rows: adopted with no change, one state row per owner, a second start writing nothing;
 - a fresh install, and the same with a prefix, a schema or a custom table name;
+- the last numbered release started after a fresh install and after the switch adopted its database: it applies nothing (with `Complete`), each order run one after the other, never raced;
 - the application's one `Auto` with the library's contributions beside an application owner;
 - `PlanDB` or `Check` empty before and after the first start;
 - `migratetest`'s generations golden per owner;

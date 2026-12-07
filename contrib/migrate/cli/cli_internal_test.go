@@ -322,15 +322,16 @@ func TestStatusText(t *testing.T) {
 		{Owner: "app", Applied: []migrate.AppliedMigration{{Name: "extension/citext"}}},
 		{
 			Owner: "acme/widgets", Generation: 2, Recorded: 3, Newer: true,
-			Applied:   []migrate.AppliedMigration{{Name: "0001_widgets"}, {Name: "change/2"}, {Name: "state/3"}},
-			Adopting:  []migrate.AdoptedRow{{Owner: "acme/widgets", Name: "0001_widgets", AppliedAt: at}, {Owner: "acme/widgets", Name: "0002_sku", AppliedAt: at, From: "widgets_migrations"}},
-			Unknown:   []migrate.AppliedMigration{{Name: "0003_colors"}},
-			Breaking:  []migrate.AppliedMigration{{Name: "change/7", Generation: 3, Detail: `table "widgets" column "name": rename column from "title"`}},
-			Changed:   []string{"0001_widgets"},
-			Recording: migrate.Changes{{Owner: "acme/widgets", Object: `statement "prices_in_cents"`, Detail: `done by migration "0002_prices_in_cents", recorded without running`}},
-			Pending:   migrate.Changes{{Owner: "acme/widgets", Object: `table "widgets" column "color"`, Detail: "add column, nullable"}, {Owner: "acme/widgets", Object: `migration "0004_fill"`}},
-			Findings:  []migrate.Finding{{Owner: "acme/widgets", Object: `table "widgets" index "old_by_name"`, Message: "no definition declares it"}, {Owner: "acme/widgets", Refused: true, Message: "the release is older"}},
-			Refusal:   fmt.Errorf("%w: first line\n  second line", migrate.ErrNewerDatabase),
+			Applied:    []migrate.AppliedMigration{{Name: "0001_widgets"}, {Name: "change/2"}, {Name: "state/3"}},
+			Adopting:   []migrate.AdoptedRow{{Owner: "acme/widgets", Name: "0001_widgets", AppliedAt: at}, {Owner: "acme/widgets", Name: "0002_sku", AppliedAt: at, From: "widgets_migrations"}},
+			Completing: []migrate.CompletedRow{{Owner: "acme/widgets", Name: "0002_sku", Into: "widgets_old_migrations"}, {Owner: "acme/widgets", Name: "0002_sku"}},
+			Unknown:    []migrate.AppliedMigration{{Name: "0003_colors"}},
+			Breaking:   []migrate.AppliedMigration{{Name: "change/7", Generation: 3, Detail: `table "widgets" column "name": rename column from "title"`}},
+			Changed:    []string{"0001_widgets"},
+			Recording:  migrate.Changes{{Owner: "acme/widgets", Object: `statement "prices_in_cents"`, Detail: `done by migration "0002_prices_in_cents", recorded without running`}},
+			Pending:    migrate.Changes{{Owner: "acme/widgets", Object: `table "widgets" column "color"`, Detail: "add column, nullable"}, {Owner: "acme/widgets", Object: `migration "0004_fill"`}},
+			Findings:   []migrate.Finding{{Owner: "acme/widgets", Object: `table "widgets" index "old_by_name"`, Message: "no definition declares it"}, {Owner: "acme/widgets", Refused: true, Message: "the release is older"}},
+			Refusal:    fmt.Errorf("%w: first line\n  second line", migrate.ErrNewerDatabase),
 		},
 	}
 	want := `app
@@ -339,6 +340,8 @@ acme/widgets generation 2, recorded 3, the database is newer than this release
   applied: 3 rows
   adopting: 0001_widgets from in place
   adopting: 0002_sku from widgets_migrations
+  completing: 0002_sku into widgets_old_migrations
+  completing: 0002_sku into the ledger, in place
   unknown: migration "0003_colors", which this release does not list
   breaking, generation 3: table "widgets" column "name": rename column from "title"
   changed since it ran: 0001_widgets
@@ -359,7 +362,8 @@ acme/widgets generation 2, recorded 3, the database is newer than this release
 
 // TestStrictCode is what status --strict fails on: a pending change and a
 // newer database are a difference and a refusal is a refusal, while rows to
-// adopt and statements to record without running, which apply writes as
+// adopt or to record in a legacy ledger and statements to record without
+// running, which apply writes as
 // ledger rows only, are not, so the database the last numbered release
 // migrated passes before the first apply, as migrate.Check passes it.
 func TestStrictCode(t *testing.T) {
@@ -374,6 +378,7 @@ func TestStrictCode(t *testing.T) {
 	}{
 		{"nothing", []migrate.OwnerStatus{{Owner: "acme/widgets"}}, ExitOK},
 		{"rows to adopt and statements to record", []migrate.OwnerStatus{{Owner: "acme/widgets", Adopting: adopting, Recording: recordOnly}}, ExitOK},
+		{"migrations to record in a legacy ledger", []migrate.OwnerStatus{{Owner: "acme/widgets", Completing: []migrate.CompletedRow{{Owner: "acme/widgets", Name: "0001_widgets", Into: "widgets_migrations"}}}}, ExitOK},
 		{"a pending change", []migrate.OwnerStatus{{Owner: "acme/widgets", Adopting: adopting, Recording: recordOnly}, {Owner: "acme/orders", Pending: pending}}, ExitDifference},
 		{"a newer database", []migrate.OwnerStatus{{Owner: "acme/widgets", Newer: true}}, ExitDifference},
 		{"a refusal after a difference", []migrate.OwnerStatus{{Owner: "acme/widgets", Pending: pending}, {Owner: "acme/orders", Refusal: migrate.ErrRefused}}, ExitRefused},
@@ -391,7 +396,7 @@ func TestJSON_ListsAreNeverNull(t *testing.T) {
 	if err := writeJSON(&b, jsonStatuses([]migrate.OwnerStatus{{Owner: "acme/widgets"}})); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(&b, jsonResult{Applied: jsonChanges(nil), Adopted: jsonAdopted(nil), Findings: jsonFindings(nil), Older: jsonOlder(nil)}); err != nil {
+	if err := writeJSON(&b, jsonResult{Applied: jsonChanges(nil), Adopted: jsonAdopted(nil), Completed: jsonCompleted(nil), Findings: jsonFindings(nil), Older: jsonOlder(nil)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeJSON(&b, jsonChanges(migrate.Changes{{Owner: "acme/widgets", Object: `step "fill"`}})); err != nil {
