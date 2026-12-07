@@ -120,6 +120,67 @@ type LegacyLedger struct {
 	// not a TxLocker beside a ledger lock that is one, the run holds both
 	// for the whole run on its connection, as under LockSession.
 	Lock LockConfig
+	// Complete keeps this ledger complete for the numbered releases that
+	// still read it, so one of them started after Auto finds every
+	// migration of Known done and runs none again. Without it, on an
+	// install Auto made (or one Auto brought forward from an earlier
+	// numbered release) the old ledger records nothing (or not the later
+	// migrations), and a numbered release started afterwards, a rollback
+	// or a replica still on it, runs those migrations over the tables
+	// Auto made: a plain ADD COLUMN fails on the column already there.
+	//
+	// With it, every run of Auto that leaves the owner as its definitions
+	// declare records, before the owner's state row, each migration of
+	// Known this ledger does not hold for Owner: in Table, created when it
+	// is not there, as the numbered releases wrote it (LegacyCompletion),
+	// with a baseline row in the central ledger when that holds none of
+	// the name, so the next adoption finds the row recorded and changes
+	// nothing; in place, as a baseline row of the central ledger, which
+	// the bridge Ledger counts as applied. It is ledger bookkeeping, never
+	// pending: OwnerStatus.Completing lists it, Result.Completed what was
+	// written, and Check passes without it. AdoptLedger does not complete,
+	// since only Auto knows the tables are as declared.
+	//
+	// Opt in only when the contribution makes everything Known did: its
+	// definitions as the last numbered release left the tables (or later),
+	// its data work as Once statements marked IsMigration. It needs Known,
+	// and a database whose ledger was complete already is left as it is.
+	Complete *LegacyCompletion
+}
+
+// LegacyCompletion is how Auto writes into a legacy ledger table the rows
+// the numbered releases would have written (LegacyLedger.Complete): the row
+// for a migration, and the table when it is not there. Its zero value is
+// right for a table Ledger.Apply wrote under Owner with no Translate, and
+// for a LegacyLedger in place, which writes only central ledger rows.
+type LegacyCompletion struct {
+	// Row is the row a numbered release wrote in Table for m, had m run at
+	// at: the owner those releases recorded, their checksum of m's script
+	// and applied_at in their layout. LegacyLedger.Translate must turn it
+	// back into the row Owner, m.Name, Checksum(m.Script) at the same
+	// second, which validation checks for every migration of Known before
+	// a connection is used, so a Row that is not Translate's inverse is
+	// refused rather than written. Nil writes the row Ledger.Apply writes,
+	// Owner and Checksum(m.Script) at at in RFC 3339, which is the inverse
+	// only with no Translate: a LegacyLedger with a Translate and no Row
+	// is refused. Only for a Table.
+	Row func(m Migration, at time.Time) (LegacyRow, error)
+	// Create is the statements that create Table as the numbered releases
+	// created it, run in order, under the lock, when Table is not there.
+	// Empty creates it as Ledger.Apply creates its ledger, which a release
+	// whose own runner created the table may not read. Only for a Table.
+	Create []string
+}
+
+// CompletedRow is one migration Auto recorded so a legacy ledger holds it
+// (LegacyLedger.Complete): the owner and name, and the table the row was
+// written into.
+type CompletedRow struct {
+	Owner, Name string
+	// Into is the table the row was written into, schema-qualified when
+	// its LegacyLedger names a schema; empty for a LegacyLedger in place,
+	// whose row is a baseline row of the central ledger.
+	Into string
 }
 
 // LegacyRow is one row of a legacy ledger, the four columns every ledger
@@ -270,7 +331,59 @@ func (f LegacyLedger) valid(ledger Ledger) error {
 		}
 		seen[m.Name] = true
 	}
+	return f.validCompletion()
+}
+
+// completionCheckAt is the instant validation hands LegacyCompletion.Row for
+// every migration of Known, whole seconds so a layout without a fraction
+// keeps it.
+var completionCheckAt = time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+
+// validCompletion refuses a Complete that cannot keep the ledger complete:
+// one with no Known (no names to record), a Row or Create in place (there is
+// no table to write), a Translate with no Row (the row to write is unknown),
+// and a Row whose row Translate does not turn back into the central ledger's
+// row for the migration at the same instant, checked for every migration of
+// Known, so the next adoption of a written row would be refused or would
+// record something else.
+func (f LegacyLedger) validCompletion() error {
+	c := f.Complete
+	switch {
+	case c == nil:
+		return nil
+	case len(f.Known) == 0:
+		return fmt.Errorf("%w: %s: Complete needs Known, the numbered migrations to record", errBadLegacyLedger, f.Owner)
+	case f.Table == "" && (c.Row != nil || len(c.Create) > 0):
+		return fmt.Errorf("%w: %s: Complete's Row and Create are for a Table; in place the rows are the central ledger's own", errBadLegacyLedger, f.Owner)
+	case f.Table != "" && c.Row == nil && f.Translate != nil:
+		return fmt.Errorf("%w: %s: Complete for %s needs a Row: Translate rewrites that table's rows, so the row to write there is not the central ledger's", errBadLegacyLedger, f.Owner, f.source())
+	case f.Table == "":
+		return nil
+	}
+	for _, m := range f.Known {
+		row, err := f.completionRow(m, completionCheckAt)
+		if err != nil {
+			return fmt.Errorf("%w: %s: Complete's Row for %q: %v", errBadLegacyLedger, f.Owner, m.Name, err)
+		}
+		a, ok, err := f.adoptable(row)
+		switch {
+		case err != nil:
+			return fmt.Errorf("%w: %s: Complete's Row for %q is refused by its own adoption: %v", errBadLegacyLedger, f.Owner, m.Name, err)
+		case !ok || a.Name != m.Name || a.Checksum != Checksum(m.Script) || !a.AppliedAt.Equal(completionCheckAt):
+			return fmt.Errorf("%w: %s: Complete's Row for %q gives %+v, which adopts as %s/%s with checksum %s at %s, not %s/%s with checksum %s at %s: Row must be Translate's inverse",
+				errBadLegacyLedger, f.Owner, m.Name, row, a.Owner, a.Name, a.Checksum, a.AppliedAt.Format(time.RFC3339), f.Owner, m.Name, Checksum(m.Script), completionCheckAt.Format(time.RFC3339))
+		}
+	}
 	return nil
+}
+
+// completionRow is the row f.Complete writes in f.Table for m at at:
+// LegacyCompletion.Row's, or the row Ledger.Apply writes.
+func (f LegacyLedger) completionRow(m Migration, at time.Time) (LegacyRow, error) {
+	if f.Complete.Row != nil {
+		return f.Complete.Row(m, at)
+	}
+	return LegacyRow{Owner: f.Owner, Name: m.Name, Checksum: Checksum(m.Script), AppliedAt: at.UTC().Format(appliedAtLayout)}, nil
 }
 
 // validLegacyLedgers refuses what each LegacyLedger refuses (valid), and
@@ -344,10 +457,12 @@ func (l Ledger) inTxUnderLock(ctx context.Context, conn *sql.Conn, fn func(tx tx
 
 // legacySource is one LegacyLedger with the rows its Table held when it was
 // read: none in place, where the rows are the central ledger's own, and none
-// for a table that is not there.
+// for a table that is not there, which there says.
 type legacySource struct {
 	f    LegacyLedger
 	rows []LegacyRow
+	// there is whether Table is there; false in place.
+	there bool
 }
 
 // readLegacy reads the rows of each LegacyLedger's Table on q, in the order
@@ -363,6 +478,7 @@ func (l Ledger) readLegacy(ctx context.Context, q execQuerier, from []LegacyLedg
 			if err != nil {
 				return nil, err
 			}
+			s.there = there
 			if there {
 				if s.rows, err = source.legacyRows(ctx, q); err != nil {
 					return nil, err

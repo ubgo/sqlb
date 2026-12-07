@@ -283,6 +283,8 @@ Each baseline row then records `adopted from app.wf_migrations`. `Schema` works 
 
 The table's rows count as applied in every status call too: a migration the module still lists, and that the table records, is not pending before the adoption, where without the entry it would read as pending and `Auto` would run it a second time.
 
+On a database `Auto` made fresh the table records nothing, and an older release starting there afterwards would run every numbered migration again over the tables `Auto` made. `LegacyLedger.Complete` makes `Auto` write each `Known` migration into the table, as the numbered releases wrote it (`LegacyCompletion.Row`, the inverse of `Translate`, and `Create`, the table as they made it), before the owner's state row, so that release finds them done; in place it writes baseline rows the bridge counts as applied. [Moving a library onto auto mode](migrate/moving-a-library.md#a-numbered-release-started-after-a-fresh-install) shows it.
+
 ## What adoption does to the ledger
 
 Everything happens under the ledger's lock, in one transaction, after the ledger table is brought to its current shape, so two processes starting together adopt each row once and a plan never sees half an adoption. `Auto` adopts one owner's entries per transaction, just before it plans that owner's changes; `AdoptLedger` adopts every entry in one.

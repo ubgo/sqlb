@@ -221,6 +221,49 @@ func Example_movingALibraryLegacyLock() {
 	// ledger "", old ledger jobs_migrations, old lock jobs_migrate
 }
 
+// oldTime is a time as the old ledger wrote it, "2006-01-02 15:04:05" in
+// UTC: rfc3339's inverse.
+func oldTime(at time.Time) string { return at.UTC().Format("2006-01-02 15:04:05") }
+
+// jobsLegacyComplete is the queue's old ledger kept complete for the
+// numbered releases: on a database Auto made, jobs_migrations records
+// nothing, and a numbered release started there afterwards would run
+// 0002_add_state over the table Auto made and fail on the column already
+// there. Complete makes Auto write each Known migration into that table as
+// the numbered releases did: Row is Translate's inverse (the old owner, the
+// old checksum, the old time layout) and Create the table as they made it.
+func jobsLegacyComplete(prefix string) migrate.LegacyLedger {
+	legacy := jobsLegacy(prefix)
+	legacy.Complete = &migrate.LegacyCompletion{
+		Row: func(m migrate.Migration, at time.Time) (migrate.LegacyRow, error) {
+			return migrate.LegacyRow{Owner: "jobs", Name: m.Name, Checksum: oldChecksum(m.Script), AppliedAt: oldTime(at)}, nil
+		},
+		Create: []string{`CREATE TABLE "` + prefix + `jobs_migrations" ("owner" TEXT NOT NULL, "name" TEXT NOT NULL, "checksum" TEXT NOT NULL, "applied_at" TEXT NOT NULL, PRIMARY KEY ("owner", "name"))`},
+	}
+	return legacy
+}
+
+// Example_movingALibraryComplete is the row Auto writes into jobs_migrations
+// for the queue's second migration, and Translate reading it back as the
+// row the application's ledger records.
+func Example_movingALibraryComplete() {
+	legacy := jobsLegacyComplete("")
+	m := jobsHistory("")[1]
+	row, err := legacy.Complete.Row(m, time.Date(2026, 12, 7, 9, 30, 0, 0, time.UTC))
+	if err != nil {
+		panic(err)
+	}
+	back, err := legacy.Translate(row)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(row.Owner, row.Name, row.AppliedAt)
+	fmt.Println(back.Owner, back.Checksum == migrate.Checksum(m.Script), back.AppliedAt)
+	// Output:
+	// jobs 0002_add_state 2026-12-07 09:30:00
+	// acme/jobs true 2026-12-07T09:30:00Z
+}
+
 // namesTable is a MySQL table a library relies on comparing byte for byte:
 // the table's character set and default collation, and the name column's
 // collation, each declared, so auto mode compares them with the live table.
