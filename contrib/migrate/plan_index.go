@@ -151,7 +151,7 @@ func indexScript(c indexChange, ix postgresIndex) (ddl.Script, bool, error) {
 			func() (ddl.Script, error) { return ix.drop(c.name, true) },
 			func() (ddl.Script, error) { return declared, nil })
 	case ChangeReplaceIndex:
-		tmp := temporaryIndexName(c.name)
+		tmp := identifierLimits[render.DialectPostgres].temporaryIndexName(c.name)
 		parts = append(parts,
 			func() (ddl.Script, error) { return ix.build(tmp) },
 			func() (ddl.Script, error) { return ix.drop(c.name, concurrent) },

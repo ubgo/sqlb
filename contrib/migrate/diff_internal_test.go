@@ -499,7 +499,7 @@ var diffCases = []diffCase{
 	{name: "a missing index, its temporary name left by an interrupted replace", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
 		c := widgetsOwner(f.widgets(nil))
 		lt := liveOf(t, f, c.Tables[0])
-		lt.Indexes[0].Name = temporaryIndexName(byName)
+		lt.Indexes[0].Name = identifierLimits[render.DialectPostgres].temporaryIndexName(byName)
 		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
 	}},
 	{name: "a recorded index whose columns changed: replaced", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
@@ -512,6 +512,13 @@ var diffCases = []diffCase{
 		lt := liveOf(t, f, indexedWidgets(nil, pg.CreateIndex(pg.Index{Name: "widgets_by_sku"}, widgetsT).OnColumns(wSku)))
 		lt.Indexes = append(lt.Indexes, schema.Index{Name: "widgets_by_sku_sqlb_new", Columns: []string{"sku"}, Unique: true})
 		lt.InvalidIndexes = []catalog.InvalidIndex{{Name: "widgets_by_sku_sqlb_new"}}
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a recorded 63-byte index whose columns changed, its interrupted replace left behind: built under a cut temporary name", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		long := "widgets_by_sku_and_color_" + strings.Repeat("x", 38)
+		c := widgetsOwner(indexedWidgets(nil, pg.CreateIndex(pg.Index{Name: long}, widgetsT).OnColumns(wSku, wColor)))
+		lt := liveOf(t, f, indexedWidgets(nil, pg.CreateIndex(pg.Index{Name: long}, widgetsT).OnColumns(wSku)))
+		lt.Indexes = append(lt.Indexes, schema.Index{Name: identifierLimits[render.DialectPostgres].temporaryIndexName(long), Columns: []string{"sku", "color"}})
 		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
 	}},
 	{name: "engine indexes: one missing, one invalid", engines: []string{render.DialectPostgres}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {

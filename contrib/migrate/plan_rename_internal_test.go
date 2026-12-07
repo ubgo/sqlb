@@ -29,6 +29,36 @@ func TestDerivedKeyName_CutsAsPostgresDoes(t *testing.T) {
 	}
 }
 
+// TestPostgresKeyName_IsTheNamePostgresGives pins the name a refusal tells an
+// owner to give an unnamed UNIQUE on Postgres against the names Postgres 17
+// gave such keys of a 62-byte table: the table and the columns cut so the
+// whole fits 63 bytes, the longer cut first. Before, the hint was the
+// uncut <table>_<columns>_key, which the name-length rule then refused.
+func TestPostgresKeyName_IsTheNamePostgresGives(t *testing.T) {
+	table := "lx_" + strings.Repeat("a", 59)
+	for _, c := range []struct {
+		cols []string
+		want string
+	}{
+		{[]string{"token_hash"}, "lx_" + strings.Repeat("a", 45) + "_token_hash_key"},
+		{[]string{"a", "b"}, "lx_" + strings.Repeat("a", 52) + "_a_b_key"},
+		{[]string{"email"}, "lx_" + strings.Repeat("a", 50) + "_email_key"},
+	} {
+		if got := postgresKeyName(table, c.cols); got != c.want {
+			t.Errorf("postgresKeyName(%v) = %q, want %q", c.cols, got, c.want)
+		}
+	}
+	if got := postgresKeyName("widgets", []string{"sku", "color"}); got != "widgets_sku_color_key" {
+		t.Errorf("a short table: %q", got)
+	}
+	if got := postgresKeyName(strings.Repeat("w", 10), []string{strings.Repeat("c", 60)}); got != strings.Repeat("w", 10)+"_"+strings.Repeat("c", 48)+"_key" {
+		t.Errorf("long columns are cut before a short table: %q", got)
+	}
+	if got := postgresObjectName(strings.Repeat("é", 40), "", "pkey"); got != strings.Repeat("é", 29)+"_pkey" {
+		t.Errorf("a cut never splits a character: %q", got)
+	}
+}
+
 // TestRecordedState_ReadThroughRenames reads a state recorded before a table
 // and one of its columns were renamed through the hints: the table's paths,
 // its other columns' and the renamed column's, and the column's recorded

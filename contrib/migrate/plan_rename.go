@@ -270,16 +270,64 @@ func (p *planner) renameChange(k ChangeKind, path string, locks sqlb.Table, from
 }
 
 // derivedKeyName is the name Postgres gives the primary key of table when
-// its definition names none: the table's name, cut to fit the 63 bytes an
-// identifier keeps with "_pkey" after it, at a character boundary, as
-// Postgres cuts it.
-func derivedKeyName(table string) string {
-	const suffix, limit = "_pkey", 63
-	for len(table)+len(suffix) > limit {
-		_, size := utf8.DecodeLastRuneInString(table)
-		table = table[:len(table)-size]
+// its definition names none: <table>_pkey, the table's name cut to fit
+// (postgresObjectName).
+func derivedKeyName(table string) string { return postgresObjectName(table, "", "pkey") }
+
+// postgresObjectName is the name Postgres makes for an object it names
+// itself, makeObjectName in its source: name1, "_" and name2 when there is
+// one, "_" and label, with name1 and name2 cut until the whole fits the 63
+// bytes an identifier keeps, the longer of the two one byte at a time, each
+// then at a character boundary. Measured on Postgres 17: of a 62-byte table, the
+// primary key is the table's first 58 bytes and _pkey, a UNIQUE on
+// token_hash its first 48 bytes and _token_hash_key, a UNIQUE on (a, b) its
+// first 55 bytes and _a_b_key.
+func postgresObjectName(name1, name2, label string) string {
+	const limit = 63
+	overhead := len(label) + 1
+	if name2 != "" {
+		overhead++
 	}
-	return table + suffix
+	n1, n2 := len(name1), len(name2)
+	for n1+n2 > limit-overhead {
+		if n1 > n2 {
+			n1--
+		} else {
+			n2--
+		}
+	}
+	out := cutToCharacter(name1, n1)
+	if name2 != "" {
+		out += "_" + cutToCharacter(name2, n2)
+	}
+	return out + "_" + label
+}
+
+// cutToCharacter is s's first n bytes, less the bytes of a character n cuts.
+func cutToCharacter(s string, n int) string {
+	for n > 0 && n < len(s) && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// postgresKeyName is the name Postgres gives a UNIQUE constraint on columns
+// of table when its definition names none: <table>_<columns>_key, cut to fit
+// (postgresObjectName), the columns joined by "_" until they reach 64
+// bytes, as ChooseIndexNameAddition joins them. A name already taken gets a
+// number Postgres picks at that moment, which this cannot know.
+func postgresKeyName(table string, columns []string) string {
+	var cols string
+	for _, c := range columns {
+		if cols != "" {
+			cols += "_"
+		}
+		cols += c
+		if len(cols) >= 64 {
+			break
+		}
+	}
+	return postgresObjectName(table, cols, "key")
 }
 
 // sortedNames is names sorted, a copy.

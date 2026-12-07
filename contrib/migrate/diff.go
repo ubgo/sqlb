@@ -575,7 +575,7 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	// named name left, if the database has one; it is matched, so it is never
 	// judged undeclared, only dropped by the index's own change.
 	leftover := func(name string) string {
-		tmp := temporaryIndexName(name)
+		tmp := identifierLimits[p.engine].temporaryIndexName(name)
 		if !exists(tmp) || p.engine == render.DialectSQLite {
 			return ""
 		}

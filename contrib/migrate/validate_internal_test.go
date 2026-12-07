@@ -2,9 +2,11 @@ package migrate
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
@@ -241,10 +243,10 @@ func refusalCases() []refusalCase {
 			d.t.Checks = []schema.Check{{Name: longName(64), Expr: "true"}}
 			return d
 		}), owner: "acme/widgets", object: `check "` + longName(64) + `"`},
-		{name: "temporary name too long", rule: "name length", change: withTable(0, func(d definedTable) Table {
-			d.t.Indexes = []schema.Index{{Name: longName(55), Columns: []string{"title"}}}
+		{name: "an index named like another index's temporary name", rule: "names unique", change: withTable(0, func(d definedTable) Table {
+			d.t.Indexes = append(d.t.Indexes, schema.Index{Name: "widgets_by_title_sqlb_new", Columns: []string{"id"}})
 			return d
-		}), owner: "acme/widgets", object: `its temporary name "` + longName(55) + `_sqlb_new"`},
+		}), owner: "acme/widgets", object: `table "widgets" index "widgets_by_title": its temporary name "widgets_by_title_sqlb_new", which a changed index is built under, is also table "widgets" index "widgets_by_title_sqlb_new" of acme/widgets`},
 		{name: "unnamed index", rule: "named", change: withTable(0, func(d definedTable) Table {
 			d.t.Indexes = append(d.t.Indexes, schema.Index{Columns: []string{"id", "title"}})
 			return d
@@ -541,6 +543,106 @@ func TestValidateContributions_IdentifierLimitIsPerEngine(t *testing.T) {
 	def := definedTable{d: mysql.Dialect{}, t: schema.Table{Name: longName(65)}}
 	if _, err := validateContributions(Config{Dialect: mysql.Dialect{}}, []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{def}}}); err == nil || !strings.Contains(err.Error(), "65 characters; mysql keeps 64") {
 		t.Errorf("mysql, 65 characters: %v", err)
+	}
+}
+
+// TestTemporaryIndexName_FitsEveryLimit pins the temporary name a changed
+// index is built under: unchanged from every earlier release while the name
+// and the suffix fit, so an earlier release's leftover is still found; cut
+// to the engine's limit, at a character boundary, with a hash of the whole
+// name otherwise, so a name up to the limit can change and two long names
+// sharing the part kept stay apart.
+func TestTemporaryIndexName_FitsEveryLimit(t *testing.T) {
+	pgl, my, lite := identifierLimits[render.DialectPostgres], identifierLimits[render.DialectMySQL], identifierLimits[render.DialectSQLite]
+	for _, l := range []identifierLimit{pgl, my, lite} {
+		if got := l.temporaryIndexName("widgets_by_title"); got != "widgets_by_title_sqlb_new" {
+			t.Errorf("%+v: a short name's temporary name = %q, want the name and _sqlb_new", l, got)
+		}
+	}
+	if got := pgl.temporaryIndexName(longName(54)); got != longName(54)+"_sqlb_new" {
+		t.Errorf("postgres, 54 bytes, which fits with the suffix: %q", got)
+	}
+	if got := lite.temporaryIndexName(longName(200)); got != longName(200)+"_sqlb_new" {
+		t.Errorf("sqlite has no limit: %q", got)
+	}
+	short := strings.Repeat("é", 30) + "w"   // 31 characters, 61 bytes
+	long := strings.Repeat("é", 60) + "wwww" // 64 characters, 124 bytes
+	if got := my.temporaryIndexName(short); got != short+"_sqlb_new" {
+		t.Errorf("mysql counts characters, and 40 fit: %q", got)
+	}
+	for _, c := range []struct {
+		l    identifierLimit
+		name string
+	}{{pgl, longName(55)}, {pgl, longName(63)}, {my, longName(56)}, {my, longName(64)}, {pgl, short}, {my, long}} {
+		got := c.l.temporaryIndexName(c.name)
+		if n := c.l.length(got); n > c.l.max {
+			t.Errorf("%q: temporary name %q is %d %s, over %d", c.name, got, n, c.l.unit(), c.l.max)
+		}
+		if !utf8.ValidString(got) || !strings.HasSuffix(got, "_sqlb_new") {
+			t.Errorf("%q: temporary name %q is not valid UTF-8 ending in _sqlb_new", c.name, got)
+		}
+		if again := c.l.temporaryIndexName(c.name); again != got {
+			t.Errorf("%q: temporary name not deterministic: %q, then %q", c.name, got, again)
+		}
+		if other := c.l.temporaryIndexName(c.name[:len(c.name)-1] + "x"); other == got {
+			t.Errorf("%q: two names sharing the part kept got one temporary name %q", c.name, got)
+		}
+	}
+	if got := pgl.temporaryIndexName(longName(63)); len(got) != 63 {
+		t.Errorf("postgres, 63 bytes: temporary name %q is %d bytes, want the 63 the limit allows", got, len(got))
+	}
+	if got := my.temporaryIndexName(long); utf8.RuneCountInString(got) != 64 {
+		t.Errorf("mysql, 64 characters of 124 bytes: temporary name %q is %d characters, want 64", got, utf8.RuneCountInString(got))
+	}
+	if got := pgl.temporaryIndexName(short); len(got) > 63 || !strings.HasPrefix(got, strings.Repeat("é", 22)+"_") {
+		t.Errorf("postgres, 61 bytes of two-byte characters: temporary name %q, want 22 whole characters (44 bytes) kept", got)
+	}
+}
+
+// TestValidateContributions_AcceptsIndexNamesUpToTheLimit pins the gap this
+// rule closed: an index named up to the engine's limit, which an earlier
+// release of a library may have made, is declared and adopted, on Postgres
+// (63 bytes) and MySQL (64 characters); only a name over the limit is
+// refused.
+func TestValidateContributions_AcceptsIndexNamesUpToTheLimit(t *testing.T) {
+	for _, c := range []struct {
+		d   render.Dialect
+		max int
+	}{{postgres.Dialect{}, 63}, {mysql.Dialect{}, 64}} {
+		at := func(n int) []Contribution {
+			def := definedTable{d: c.d, t: schema.Table{Name: "widgets", Columns: []schema.Column{{Name: "id", Type: schema.TypeBigInt}, {Name: "title", Type: schema.TypeText}},
+				Indexes: []schema.Index{{Name: longName(n), Columns: []string{"title"}}, {Name: longName(n-1) + "x", Columns: []string{"id", "title"}}}}}
+			return []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{def}}}
+		}
+		if _, err := validateContributions(Config{Dialect: c.d}, at(c.max)); err != nil {
+			t.Errorf("%s: index names of %d were refused: %v", render.DialectName(c.d), c.max, err)
+		}
+		if _, err := validateContributions(Config{Dialect: c.d}, at(c.max+1)); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("is %d", c.max+1)) {
+			t.Errorf("%s: index names of %d: %v, want refused", render.DialectName(c.d), c.max+1, err)
+		}
+	}
+}
+
+// TestValidateContributions_MySQLTemporaryNamesArePerTable pins that the
+// temporary-name rule uses each engine's namespace: MySQL names an index per
+// table, so one table's index may be named like another table's temporary
+// name, and only the same table refuses it.
+func TestValidateContributions_MySQLTemporaryNamesArePerTable(t *testing.T) {
+	table := func(name string, indexes ...string) Table {
+		def := definedTable{d: mysql.Dialect{}, t: schema.Table{Name: name, Columns: []schema.Column{{Name: "id", Type: schema.TypeBigInt}}}}
+		for _, ix := range indexes {
+			def.t.Indexes = append(def.t.Indexes, schema.Index{Name: ix, Columns: []string{"id"}})
+		}
+		return def
+	}
+	run := Config{Dialect: mysql.Dialect{}}
+	apart := []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{table("widgets", "by_id"), table("gadgets", "by_id_sqlb_new")}}}
+	if _, err := validateContributions(run, apart); err != nil {
+		t.Errorf("an index named like another table's temporary name was refused on mysql: %v", err)
+	}
+	together := []Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []Table{table("widgets", "by_id", "by_id_sqlb_new")}}}
+	if _, err := validateContributions(run, together); err == nil || !strings.Contains(err.Error(), `its temporary name "by_id_sqlb_new"`) {
+		t.Errorf("an index named like its own table's temporary name on mysql: %v, want refused", err)
 	}
 }
 

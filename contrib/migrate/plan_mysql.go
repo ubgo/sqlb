@@ -393,7 +393,7 @@ func mysqlIndexScript(ct *ddl.CreateTableReady[mysql.Dialect], c indexChange) (d
 		}
 		out = append(out, s...)
 	}
-	tmp := temporaryIndexName(c.name)
+	tmp := identifierLimits[render.DialectMySQL].temporaryIndexName(c.name)
 	build, err := carried.Named(mysql.Index{Name: tmp}).BuildIndex(false)
 	if err != nil {
 		return nil, err

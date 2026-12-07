@@ -1,6 +1,8 @@
 package migrate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -105,13 +107,43 @@ func (l identifierLimit) unit() string {
 	return "bytes"
 }
 
-// temporaryIndexSuffix makes an index's temporary name: a changed index is
-// built under it, the old one dropped and the new one renamed into place, so
-// the temporary name must fit the engine's limit as the real one does.
+// temporaryIndexSuffix ends an index's temporary name: a changed index is
+// built under it, the old one dropped and the new one renamed into place.
 const temporaryIndexSuffix = "_sqlb_new"
 
-// temporaryIndexName is the name a changed index named n is built under.
-func temporaryIndexName(n string) string { return n + temporaryIndexSuffix }
+// temporaryIndexHash is how many hex digits of SHA-256 of an index's name its
+// temporary name keeps when the name is cut: 32 bits, so two long names of one
+// table meet only by a collision, which validation refuses (checkNamesUnique).
+const temporaryIndexHash = 8
+
+// temporaryIndexName is the name a changed index named n is built under on an
+// engine limited by l: n and temporaryIndexSuffix when that fits l, and
+// otherwise n cut at a character boundary, "_", the first temporaryIndexHash
+// hex digits of SHA-256(n) and the suffix, which fits l whatever n's length,
+// so an index whose own name fits can always be changed. A name that fitted
+// with the suffix keeps the temporary name every earlier release gave it, so
+// the leftover of a replace an earlier release left is still found. The hash
+// is of the whole name, so two names that share the part kept still differ.
+func (l identifierLimit) temporaryIndexName(n string) string {
+	if l.max == 0 || l.length(n+temporaryIndexSuffix) <= l.max {
+		return n + temporaryIndexSuffix
+	}
+	sum := sha256.Sum256([]byte(n))
+	tail := "_" + hex.EncodeToString(sum[:])[:temporaryIndexHash] + temporaryIndexSuffix
+	prefix := n
+	for prefix != "" && l.length(prefix+tail) > l.max {
+		_, size := utf8.DecodeLastRuneInString(prefix)
+		prefix = prefix[:len(prefix)-size]
+	}
+	return prefix + tail
+}
+
+// buildsUnderTemporaryName reports whether a changed index is built under its
+// temporary name on the engine: Postgres and MySQL; SQLite drops the index and
+// builds it again under its own name.
+func buildsUnderTemporaryName(engine string) bool {
+	return engine == render.DialectPostgres || engine == render.DialectMySQL
+}
 
 // owned is one contribution with its tables described.
 type owned struct {
@@ -359,8 +391,6 @@ func checkTableDialect(v *validation) []refusal {
 // refusal names it by.
 type declaredName struct {
 	path, name string
-	// index is true for an index, whose temporary name must fit too.
-	index bool
 }
 
 // declaredNames is every name a table declares: its schema and name, its
@@ -378,7 +408,7 @@ func declaredNames(t schema.Table) []declaredName {
 	}
 	for _, ix := range t.Indexes {
 		if ix.Name != "" {
-			out = append(out, declaredName{path: tp + " index " + quote(ix.Name), name: ix.Name, index: true})
+			out = append(out, declaredName{path: tp + " index " + quote(ix.Name), name: ix.Name})
 		}
 	}
 	for _, fk := range t.ForeignKeys {
@@ -456,8 +486,10 @@ func quotedCaseKept(es []Engine) bool {
 	return true
 }
 
-// checkNameLength refuses a declared name, or an index's temporary name,
-// longer than the engine keeps (identifierLimits).
+// checkNameLength refuses a declared name longer than the engine keeps
+// (identifierLimits). An index's temporary name is not checked: it is cut to
+// fit (temporaryIndexName), so a table an earlier release made with index
+// names up to the limit is adopted and its indexes can still change.
 func checkNameLength(v *validation) []refusal {
 	if v.limit.max == 0 {
 		return nil
@@ -468,13 +500,6 @@ func checkNameLength(v *validation) []refusal {
 			for _, n := range declaredNames(t.desc) {
 				if l := v.limit.length(n.name); l > v.limit.max {
 					out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("the name %q is %d %s; %s keeps %d", n.name, l, v.limit.unit(), v.engine, v.limit.max)})
-					continue
-				}
-				if !n.index {
-					continue
-				}
-				if tmp := temporaryIndexName(n.name); v.limit.length(tmp) > v.limit.max {
-					out = append(out, refusal{owner: o.label, object: n.path, reason: fmt.Sprintf("its temporary name %q, which a changed index is built under, is %d %s; %s keeps %d", tmp, v.limit.length(tmp), v.limit.unit(), v.engine, v.limit.max)})
 				}
 			}
 		}
@@ -516,7 +541,7 @@ func checkNamed(v *validation) []refusal {
 				case isUnnamedKey(ix) && v.engine == render.DialectSQLite:
 					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("a unique key on %v has no name; name it (sqlite.Unique(...).Named(...)): the plan matches a named unique key to the index sqlite_autoindex_%s_<n> SQLite builds for it by its columns, so any name adopts the table as it is", ix.Columns, t.desc.Name)})
 				case isUnnamedKey(ix):
-					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("a unique key on %v has no name; name it as %s names an unnamed UNIQUE (%s)", ix.Columns, v.engine, t.desc.Name+"_"+strings.Join(ix.Columns, "_")+"_key")})
+					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("a unique key on %v has no name; name it as %s names an unnamed UNIQUE (%s)", ix.Columns, v.engine, postgresKeyName(t.desc.Name, ix.Columns))})
 				default:
 					out = append(out, refusal{owner: o.label, object: tp, reason: fmt.Sprintf("an index on %v has no name; name every index", ix.Columns)})
 				}
@@ -548,10 +573,14 @@ func isUnnamedKey(ix schema.Index) bool { return ix.Name == "" && ix.Unique && i
 func checkNamesUnique(v *validation) []refusal {
 	type holder struct{ owner, path string }
 	seen := map[string]holder{}
+	// refused are the paths whose own name was refused, whose temporary
+	// name is then not judged, since it would only repeat that refusal.
+	refused := map[string]bool{}
 	var out []refusal
 	claim := func(o owned, key, name, path string) {
 		if h, ok := seen[key]; ok {
 			out = append(out, refusal{owner: o.label, object: path, reason: fmt.Sprintf("the name %q is also %s of %s", name, h.path, h.owner)})
+			refused[path] = true
 			return
 		}
 		seen[key] = holder{owner: o.label, path: path}
@@ -578,6 +607,31 @@ func checkNamesUnique(v *validation) []refusal {
 			}
 			for _, ix := range t.desc.EngineIndexes {
 				claim(o, indexKey(t.desc, ix.Name), ix.Name, tp+" engine_index "+quote(ix.Name))
+			}
+		}
+	}
+	if !buildsUnderTemporaryName(v.engine) {
+		return out
+	}
+	// The temporary name a changed index is built under is claimed after
+	// every declared name, in the same namespace: one that is another
+	// index's temporary name, or a name declared, would make a replace
+	// build over that object, and the plan take it for a leftover and drop
+	// it.
+	for _, o := range v.owners {
+		for _, t := range slices.Concat(o.tables, o.extends) {
+			tp := tablePath(t.desc)
+			for _, ix := range t.desc.Indexes {
+				if ix.Name == "" || refused[tp+" index "+quote(ix.Name)] {
+					continue
+				}
+				tmp := v.limit.temporaryIndexName(ix.Name)
+				key := indexKey(t.desc, tmp)
+				if h, ok := seen[key]; ok {
+					out = append(out, refusal{owner: o.label, object: tp + " index " + quote(ix.Name), reason: fmt.Sprintf("its temporary name %q, which a changed index is built under, is also %s of %s; rename one of them", tmp, h.path, h.owner)})
+					continue
+				}
+				seen[key] = holder{owner: o.label, path: fmt.Sprintf("the temporary name of %s index %q", tp, ix.Name)}
 			}
 		}
 	}
