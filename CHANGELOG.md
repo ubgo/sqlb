@@ -4,6 +4,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Fixed
+
+- **`contrib/migrate`: `LegacyLedger.Complete` no longer records a migration the configuration does not make, and never stops an `IsMigration` statement from running.** v0.1.18 recorded every `Known` migration, so a library with a numbered migration only one of its options ran (a file store's access-control plugin, whose per-level option added one) had it recorded on a database where the option was off. A numbered release with the option off, which does not list it, was told of a migration it never ran (`RefuseUnknown` refuses that), and when an application turned the option on later, the option's `IsMigration` statement found the migration recorded and was recorded without running, so its work was never done. `LegacyCompletion.Made func(Migration) bool` leaves out what the configuration does not make (nil makes every `Known` migration, as before), and a baseline row completing wrote, which records that the definitions made the migration's work and not that it ran, no longer counts for a statement's `DoneBy` or `IsMigration`, so completing changes nothing a statement does. `TestComplete_AnOptionsMigration`, on SQLite, Postgres 17 and MySQL 8.4, leaves the option's migration out with `Made` and runs the option's statement when it is turned on, with and without `Made`; ignoring `Made` and counting a completed baseline for `IsMigration` were each broken and each failed it. Found by the file store's adoption tests when it opted in.
+
 ## [contrib/migrate 0.1.18] - 2026-12-07
 
 ### Added

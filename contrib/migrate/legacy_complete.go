@@ -25,12 +25,31 @@ import (
 // table's own rows, or a baseline in the central ledger, which the bridge
 // counts as applied and never judges), so no older release meets a row kind
 // it judges and does not know (A10); it is written before the owner's state
-// row, so the state row stays the owner's last (A5).
+// row, so the state row stays the owner's last (A5). A baseline row it wrote
+// says the definitions made the migration, not that it ran, so it never
+// counts for a statement's DoneBy or IsMigration (madeByMigration):
+// completing changes nothing a statement does.
 
 // madeByDefinitions is the detail of a baseline row completing writes: the
 // migration's work is in the database because Auto made the definitions,
 // not because the migration ran.
 const madeByDefinitions = "made by the definitions; recorded for the numbered releases"
+
+// madeByMigration is the owner's recorded migrations by name, as DoneBy
+// and IsMigration judge them: every one but a baseline row completing
+// wrote, which records that the definitions made the migration's work, not
+// that the migration ran, so a statement marked as its work is judged as
+// it would be had completing never written it.
+func madeByMigration(recorded map[string]AppliedMigration) map[string]AppliedMigration {
+	out := make(map[string]AppliedMigration, len(recorded))
+	for name, r := range recorded {
+		if r.Kind == RowBaseline && r.Detail == madeByDefinitions {
+			continue
+		}
+		out[name] = r
+	}
+	return out
+}
 
 // completing is one row completion would write: the migration, and the
 // LegacyLedger whose table (or, in place, the central ledger) records it.
@@ -86,7 +105,7 @@ func completion(rows []AppliedMigration, sources []legacySource) ([]completing, 
 			}
 		}
 		for _, m := range s.f.Known {
-			if !has[m.Name] {
+			if !has[m.Name] && (s.f.Complete.Made == nil || s.f.Complete.Made(m)) {
 				out = append(out, completing{f: s.f, m: m})
 			}
 		}
