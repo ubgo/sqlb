@@ -2,6 +2,8 @@
 
 A module whose tables were made by numbered migrations, each run once through `migrate.Ledger.Apply` and recorded in a ledger, can stop writing migrations: it declares its tables once, hands them to `contrib/migrate`'s auto mode, and the ledger rows its migrations left become history. This page is that switch, step by step, with the exact calls a module makes. The example is synthetic: a module `acme/shop` that owns `widgets` and `orders` and has five migrations. A real module with sixteen is the same switch.
 
+A library used by applications it does not control, rather than a module of one application, has more to decide; [Moving a library onto auto mode](./migrate/moving-a-library.md) is that move, from five libraries that made it.
+
 The switch inside a whole application, runnable, is the [acme example](../contrib/migrate/enginetest/acme/doc.go): its `orders` module stops listing two numbered migrations, the application names their rows in `Config.Legacy`, and one `migrate.Auto` call adopts them, adds a column with a `Once` backfill beside the other modules' tables, and the next release adds a column of its own. `go test` runs it on Postgres when `SQLB_PG_DSN` is set.
 
 ## Contents
