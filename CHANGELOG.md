@@ -4,6 +4,8 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.17] - 2026-12-07
+
 ### Added
 
 - **Docs: [Moving a library onto auto mode](docs/migrate/moving-a-library.md).** The existing guide is the switch of one module inside one application; a library that owns tables and is used by applications it does not control had to work out the rest each time, and five libraries did: what it exports (its contributions, the `Legacy` entries and the ledger it hands the application, its old `Migrate` as one `Auto`), owners per instance with an `@` suffix, declaring what each engine made rather than what the DDL said, the collations it relies on (`mysql.DefaultCharset`, `mysql.TableCollate`, a column's collation), copying the old ledger into a new table (so no bridge release is needed), the lock during the switch (`LegacyLedger.Lock`), data work as `Once(...).IsMigration`, plugins with `Extend`, the library's own start-up gate, release order, what to delete, the tests every move ran and the traps they hit. Every snippet is a runnable Example in `contrib/migrate/moving_library_example_test.go`.
