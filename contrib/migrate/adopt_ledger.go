@@ -170,6 +170,14 @@ type LegacyCompletion struct {
 	// Empty creates it as Ledger.Apply creates its ledger, which a release
 	// whose own runner created the table may not read. Only for a Table.
 	Create []string
+	// Made reports whether the contribution, as this application configures
+	// it, makes what migration m made; a migration it does not make is
+	// never recorded. It is for a migration only some configurations ran
+	// (one a plugin option added): recorded where the option is off, it
+	// would tell a numbered release with the option off of a migration it
+	// does not list (which RefuseUnknown refuses), though a database that
+	// release made would not hold it. Nil makes every migration of Known.
+	Made func(m Migration) bool
 }
 
 // CompletedRow is one migration Auto recorded so a legacy ledger holds it

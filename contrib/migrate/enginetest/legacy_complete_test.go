@@ -7,9 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/contrib/migrate"
 	"github.com/ubgo/sqlb/contrib/migrate/migratetest"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
 )
 
@@ -428,6 +430,80 @@ func TestComplete_ADatabaseAutoMadeBeforeComplete(t *testing.T) {
 				}
 				if applied, err := numberedRelease(t, e, db, src, true); err != nil || len(applied) != 0 {
 					t.Fatalf("the numbered release after Auto applied %v: %v", applied, err)
+				}
+			})
+		})
+	}
+}
+
+// optionMigration is a numbered migration only releases with an option
+// turned on ran: its work, renaming every widget, moved into a Once
+// statement marked IsMigration that the switching release adds only with
+// the option.
+const optionMigration = "0003_widgets_renamed"
+
+// optionHistory is completeHistory with optionMigration last.
+func optionHistory(t *testing.T, e autoEngine) []migrate.Migration {
+	h := completeHistory(t, e)
+	return append(h, migrate.Migration{Name: optionMigration, Script: ddl.Script{{SQL: "UPDATE " + e.d.QuoteIdent(widgetsT(completePrefix).Name) + " SET " + e.d.QuoteIdent("name") + " = 'renamed'", Transactional: true}}})
+}
+
+// optionRelease is the switching release, with the option's statement when
+// on is true.
+func optionRelease(e autoEngine, on bool) migrate.Contribution {
+	c := completeRelease(e)
+	if on {
+		w := widgetsT(completePrefix)
+		c.Statements = []migrate.Statement{migrate.Once("widgets_renamed",
+			migrate.Write(sqlb.NewUpdate(pg.Dialect{}).Table(w).Set(sqlb.Set(sqlb.Col[string](w, "name"), "renamed")).All())).IsMigration(optionMigration)}
+	}
+	return c
+}
+
+// TestComplete_AnOptionsMigration: a database Auto made with the option
+// off, then a release with it on. With LegacyCompletion.Made leaving the
+// option's migration out while it is off, the old ledger holds only what a
+// numbered release with the option off would have recorded. With or
+// without Made, turning the option on runs the option's statement: a
+// baseline row completing wrote says the definitions made a migration, not
+// that it ran, so it never counts for IsMigration.
+func TestComplete_AnOptionsMigration(t *testing.T) {
+	for _, made := range []bool{true, false} {
+		t.Run(map[bool]string{true: "Made", false: "without Made"}[made], func(t *testing.T) {
+			eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, db *sql.DB) {
+				ctx := t.Context()
+				db = completeDB(t, e)
+				config := func(on bool) migrate.Config {
+					cfg := autoConfig(e, completePrefix)
+					l := completeSources[0].legacy(optionHistory(t, e), true)
+					if made {
+						l.Complete.Made = func(m migrate.Migration) bool { return on || m.Name != optionMigration }
+					}
+					cfg.Legacy = []migrate.LegacyLedger{l}
+					return cfg
+				}
+				res, err := migrate.Auto(ctx, db, config(false), optionRelease(e, false))
+				want := 3
+				if made {
+					want = 2
+				}
+				if err != nil || len(res.Completed) != want {
+					t.Fatalf("Auto with the option off completed %+v: %v", res.Completed, err)
+				}
+				if got := len(legacyTable(t, db, e.d, completeLegacy)); got != want {
+					t.Fatalf("the old ledger holds %d rows, want %d", got, want)
+				}
+				mustExec(t, db, "INSERT INTO "+e.d.QuoteIdent(widgetsT(completePrefix).Name)+" ("+e.d.QuoteIdent("id")+", "+e.d.QuoteIdent("name")+") VALUES (1, 'anvil')")
+				res, err = migrate.Auto(ctx, db, config(true), optionRelease(e, true))
+				if err != nil || len(res.Applied) != 1 || strings.Contains(res.Applied[0].Detail, "recorded without running") {
+					t.Fatalf("Auto with the option on applied\n%s: %v", res.Applied.Text(), err)
+				}
+				var name string
+				if err := db.QueryRow("SELECT " + e.d.QuoteIdent("name") + " FROM " + e.d.QuoteIdent(widgetsT(completePrefix).Name)).Scan(&name); err != nil || name != "renamed" {
+					t.Fatalf("the widget is named %q (%v): the option's statement did not run", name, err)
+				}
+				if got := len(legacyTable(t, db, e.d, completeLegacy)); got != 3 {
+					t.Fatalf("with the option on the old ledger holds %d rows, want 3", got)
 				}
 			})
 		})

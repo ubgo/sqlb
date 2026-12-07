@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -105,7 +106,8 @@ func TestComplete_RefusedBeforeAnyConnection(t *testing.T) {
 // TestCompletion_WritesOnlyWhatTheLedgerLacks: completion lists, in Known's
 // order, each migration a completed source does not record for its owner,
 // judging a table's rows through Translate and the central ledger's rows in
-// place, and nothing for a source without Complete.
+// place, leaving out what Made says the configuration does not make, and
+// nothing for a source without Complete.
 func TestCompletion_WritesOnlyWhatTheLedgerLacks(t *testing.T) {
 	table := LegacyLedger{Table: "old_migrations", Owner: "acme/widgets", Known: completeKnown, Translate: renameOld, Complete: &LegacyCompletion{Row: oldRow}}
 	inPlace := LegacyLedger{Owner: "acme/widgets", Known: completeKnown, Complete: &LegacyCompletion{}}
@@ -128,6 +130,8 @@ func TestCompletion_WritesOnlyWhatTheLedgerLacks(t *testing.T) {
 		{"a fresh install", nil, []legacySource{{f: table}}, []string{"old_migrations:0001_widgets", "old_migrations:0002_color"}},
 		{"an earlier release's table", nil, []legacySource{{f: table, rows: []LegacyRow{first, other}, there: true}}, []string{"old_migrations:0002_color"}},
 		{"a complete table", nil, []legacySource{{f: table, rows: []LegacyRow{first, {Owner: "widgets", Name: "0002_color", Checksum: Checksum(completeKnown[1].Script), AppliedAt: at}}, there: true}}, nil},
+		{"a migration the configuration does not make", nil, []legacySource{{f: LegacyLedger{Table: "old_migrations", Owner: "acme/widgets", Known: completeKnown, Translate: renameOld,
+			Complete: &LegacyCompletion{Row: oldRow, Made: func(m Migration) bool { return m.Name != "0001_widgets" }}}}}, []string{"old_migrations:0002_color"}},
 		{"no Complete", nil, []legacySource{{f: LegacyLedger{Table: "old_migrations", Owner: "acme/widgets", Known: completeKnown}}}, nil},
 		{"in place, fresh", []AppliedMigration{{Owner: "acme/widgets", Name: "state/1", Kind: RowState}, {Owner: "acme/gadgets", Name: "0002_color"}}, []legacySource{{f: inPlace}}, []string{":0001_widgets", ":0002_color"}},
 		{"in place, one adopted", []AppliedMigration{{Owner: "acme/widgets", Name: "0001_widgets", Kind: RowBaseline}}, []legacySource{{f: inPlace}}, []string{":0002_color"}},
@@ -136,5 +140,19 @@ func TestCompletion_WritesOnlyWhatTheLedgerLacks(t *testing.T) {
 		if err != nil || !slices.Equal(names(got), c.want) {
 			t.Errorf("%s: %v: %v, want %v", c.name, names(got), err, c.want)
 		}
+	}
+}
+
+// TestMadeByMigration_LeavesOutWhatCompletingWrote: DoneBy and IsMigration
+// judge every recorded migration but a baseline row completing wrote.
+func TestMadeByMigration_LeavesOutWhatCompletingWrote(t *testing.T) {
+	recorded := map[string]AppliedMigration{
+		"0001_ran":     {Name: "0001_ran", Kind: RowMigration},
+		"0002_adopted": {Name: "0002_adopted", Kind: RowBaseline, Detail: adoptedFromTable + "old_migrations"},
+		"0003_made":    {Name: "0003_made", Kind: RowBaseline, Detail: madeByDefinitions},
+	}
+	got := slices.Sorted(maps.Keys(madeByMigration(recorded)))
+	if !slices.Equal(got, []string{"0001_ran", "0002_adopted"}) {
+		t.Errorf("madeByMigration = %v", got)
 	}
 }
