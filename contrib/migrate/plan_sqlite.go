@@ -392,7 +392,7 @@ func renameSQLiteIndex(def Table, from, to string) (ddl.Script, error) {
 func (t dropTarget) sqliteChange(d render.Dialect, lt catalog.Table) (change, error) {
 	c := change{
 		owner: t.owner, kind: RowChange, changeKind: t.kind, path: t.path, table: t.table.Qualified(d),
-		effect: EffectBreaking, generation: t.generation, detail: t.kind.String() + ", retired",
+		effect: EffectBreaking, generation: t.generation, detail: t.kind.String() + ", " + t.why(),
 	}
 	var err error
 	switch {

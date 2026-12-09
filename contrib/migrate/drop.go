@@ -78,6 +78,18 @@ type dropTarget struct {
 	// run declare or extend it, which a rebuild makes from every owner's
 	// declaration (plan_sqlite_shared.go); nil otherwise.
 	shared *sharedTable
+	// pruned is a table Prune drops: one its owner's recorded states name
+	// and no contribution declares, rather than one an owner retired.
+	pruned bool
+}
+
+// why is the reason a drop's detail and refusal give: "retired" for an
+// object an owner retired, "pruned" for a table Prune drops.
+func (t dropTarget) why() string {
+	if t.pruned {
+		return "pruned"
+	}
+	return "retired"
 }
 
 // dropKinds is the change that drops each kind of retired object, and
@@ -146,7 +158,7 @@ func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([
 	var changes []change
 	var findings []Finding
 	for _, t := range dropOrder(present, live) {
-		if f, ok := notMade(t.kind, engine, t.owner, t.path, "retired"); ok {
+		if f, ok := notMade(t.kind, engine, t.owner, t.path, t.why()); ok {
 			findings = append(findings, f)
 			continue
 		}
@@ -158,8 +170,12 @@ func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([
 			}
 		}
 		if len(blocking) > 0 {
+			remedy := "retire that too, or remove it first"
+			if t.pruned {
+				remedy = "remove it first, or stop declaring it and prune its owner"
+			}
 			findings = append(findings, Finding{Owner: t.owner, Object: t.path, Refused: true, Message: fmt.Sprintf(
-				"%s: %s depends on it, and a drop never cascades; retire that too, or remove it first", t.kind, strings.Join(blocking, ", "))})
+				"%s: %s depends on it, and a drop never cascades; %s", t.kind, strings.Join(blocking, ", "), remedy)})
 			continue
 		}
 		c, err := t.change(d, lt)
@@ -343,10 +359,10 @@ func (t dropTarget) change(d render.Dialect, lt catalog.Table) (change, error) {
 	switch t.kind {
 	case ChangeDropTable:
 		script, err = pg.DropTable(t.table).Build()
-		detail += ", retired; " + rowsText(lt.EstimatedRows)
+		detail += ", " + t.why() + "; " + rowsText(lt.EstimatedRows)
 	case ChangeDropColumn:
 		script, err = pg.AlterTable(t.table).Action(ddl.DropColumn(sqlb.Col[any](t.table, t.name))).Build()
-		detail += ", retired; the table holds " + rowsText(lt.EstimatedRows)
+		detail += ", " + t.why() + "; the table holds " + rowsText(lt.EstimatedRows)
 	case ChangeDropIndex:
 		s := pg.DropIndex(pg.Index{Schema: t.table.Schema, Name: t.name})
 		if t.concurrently {
@@ -354,10 +370,10 @@ func (t dropTarget) change(d render.Dialect, lt catalog.Table) (change, error) {
 			detail += ", concurrently"
 		}
 		script, err = s.Build()
-		detail += ", retired"
+		detail += ", " + t.why()
 	case ChangeDropConstraint:
 		script, err = pg.AlterTable(t.table).Clause(pg.DropConstraint(pg.TableConstraint{Table: t.table, Name: t.name})).Build()
-		detail += ", retired " + constraintWord(lt, t.name)
+		detail += ", " + t.why() + " " + constraintWord(lt, t.name)
 	default:
 		return change{}, fmt.Errorf("migrate: %s is not a drop", t.kind)
 	}

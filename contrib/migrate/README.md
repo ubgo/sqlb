@@ -29,6 +29,8 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 - [Statements and steps](#statements-and-steps)
 - [What auto mode changes and refuses](#what-auto-mode-changes-and-refuses)
 - [Retiring and dropping](#retiring-and-dropping)
+- [Pruning an owner's leftovers](#pruning-an-owners-leftovers)
+- [Lint](#lint)
 - [Extending another owner's table](#extending-another-owners-table)
 - [Extensions](#extensions)
 - [Native enums](#native-enums)
@@ -283,7 +285,7 @@ func main() {
 }
 ```
 
-`cli.Config` is `Open`, the driver's opener, required; `Contributions`, every library's contribution; `Migrate`, the `migrate.Config` the start passes to `Auto`, so the ledger, the legacy ledgers and the extensions are named once for both; and `Stdout` and `Stderr`, `os.Stdout` and `os.Stderr` when nil. `cli.Main(ctx, args, cfg)` runs the command `args` names (`os.Args[1:]`), never calls `os.Exit`, and returns the exit code.
+`cli.Config` is `Open`, the driver's opener, required; `Contributions`, every library's contribution; `Migrate`, the `migrate.Config` the start passes to `Auto`, so the ledger, the legacy ledgers and the extensions are named once for both; `Stdout` and `Stderr`, `os.Stdout` and `os.Stderr` when nil; and `Stdin`, where `prune` reads the confirmation, `os.Stdin` when nil. `cli.Main(ctx, args, cfg)` runs the command `args` names (`os.Args[1:]`), never calls `os.Exit`, and returns the exit code.
 
 ### Commands
 
@@ -296,6 +298,8 @@ func main() {
 | `apply` | the rows it adopted, the changes it applied, what it left in place, and the owners this release is older for | `Auto` |
 | `ledger split` | each row it wrote back into a legacy ledger table, and which; with `--dry-run`, what it would write | `SplitLedger` |
 | `ledger drop-source` | the legacy ledger table it dropped and how many rows it held, every one recorded in the ledger; with `--dry-run`, what it would drop | `DropLedgerSource` |
+| `lint` | the plan's safety findings, one line each under sqlb's codes (SB1xx destructive, SB2xx data-checked, SB3xx breaking for older releases, SB4xx long lock); exit 1 on any code not passed to `--ignore` ([Lint](#lint)) | `Lint` |
+| `prune` | what one owner left behind and what is kept and why, then, once the operator types the owner's name, the tables it dropped ([Pruning](#pruning-an-owners-leftovers)) | `PlanPrune`, `Prune` |
 
 There is no `ledger merge` command: the old ledgers are named in `Config.Legacy`, `status` lists the rows they would adopt (`OwnerStatus.Adopting`, the adoption's dry run) and `apply` adopts them ([Moving from numbered migrations](#moving-from-numbered-migrations)). `ledger split` and `ledger drop-source` are the way back from that adoption and its end, in [After adoption: the way back and its end](../../docs/migrate/after-adoption.md):
 
@@ -309,7 +313,7 @@ wrote acme/widgets 0001_widgets into old_migrations
 wrote acme/widgets 0002_widgets_color into old_migrations
 ```
 
-Each command plans with every contribution. `--owner` only filters what is printed, because a run over fewer owners would judge the ledger's rows differently.
+Each command plans with every contribution. `--owner` only filters what is printed, because a run over fewer owners would judge the ledger's rows differently; on `prune` it names the one owner to prune.
 
 ### Flags
 
@@ -321,10 +325,13 @@ Each command plans with every contribution. `--owner` only filters what is print
 | `--ledger-schema NAME` | all | `Config.Ledger.Schema`, Postgres and MySQL (the lock follows it unless the application named the lock) |
 | `--allow-drop` | all | turns on `Config.AllowDrop` |
 | `--allow-type-change` | all | turns on `Config.AllowTypeChange` |
-| `--owner OWNER` | `plan`, `sql`, `status`, `drift` | only this owner's output, repeatable; an owner no contribution has is refused; refused on `apply`, which always runs every owner |
-| `--format text\|json` | `plan`, `status`, `drift`, `apply`, `ledger split`, `ledger drop-source` | the output's form; `sql` prints SQL only |
-| `--lock-wait DURATION` | `apply`, `ledger split`, `ledger drop-source` | `Config.Ledger.Lock.Wait`; negative tries the lock once |
-| `--lock-timeout DURATION` | `apply` | `Config.LockTimeout` |
+| `--owner OWNER` | `plan`, `sql`, `status`, `drift`, `lint` | only this owner's output, repeatable; an owner no contribution has is refused; refused on `apply`, which always runs every owner |
+| `--owner OWNER` | `prune` | the one owner to prune, required, whether or not a contribution has it; `app` for the application's extensions |
+| `--drop-extensions` | `prune` | with `--owner app`: drop the extensions a run created that nothing declares or requires (`Pruning.DropExtensions`) |
+| `--ignore CODE` | `lint` | a code not to fail on, repeatable; it is still printed, marked `(ignored)`; a code that does not exist is refused |
+| `--format text\|json` | `plan`, `status`, `drift`, `apply`, `lint`, `ledger split`, `ledger drop-source` | the output's form; `sql` prints SQL only |
+| `--lock-wait DURATION` | `apply`, `prune`, `ledger split`, `ledger drop-source` | `Config.Ledger.Lock.Wait`; negative tries the lock once |
+| `--lock-timeout DURATION` | `apply`, `prune` | `Config.LockTimeout` |
 | `--from TABLE` | `ledger split`, `ledger drop-source` | a legacy ledger table an entry of `Config.Legacy` names, spelt as `AdoptedRow.From` spells it (`schema.table` when the entry names a schema); repeatable for `ledger split`, which writes every one without it; exactly one for `ledger drop-source` |
 | `--dry-run` | `ledger split`, `ledger drop-source` | `Config.DryRun`: print what would be written or dropped; nothing is, and no lock is taken |
 | `--confirm TABLE` | `ledger drop-source` | the table to drop, typed again; without it, or with another name, nothing is dropped and the exit is 2 (not needed with `--dry-run`) |
@@ -332,15 +339,15 @@ Each command plans with every contribution. `--owner` only filters what is print
 
 A flag changes a copy of `Config.Migrate` for one command; a flag not given leaves the application's value. A flag a command does not read is a usage error, not silently nothing. `help` prints every command and flag.
 
-The JSON forms mirror the `migrate` types with snake_case names, kinds as names, errors as text, and every list present (`[]`, never `null`).
+The JSON forms mirror the `migrate` types with snake_case names, kinds as names, errors as text, and every list present (`[]`, never `null`). `lint --format json` is `{"diagnostics": [...]}`, each a `Diagnostic` (`code`, `owner`, `object`, `kind`, `message`) with `Ignored` (`ignored`) true when `--ignore` names its code.
 
 ### Exit codes
 
 | Code | Constant | When |
 |---|---|---|
 | 0 | `cli.ExitOK` | done, or nothing to do; `plan`, `sql` and `status` read the database |
-| 1 | `cli.ExitDifference` | `drift` found a difference, or `status --strict` changes pending or an owner ahead |
-| 2 | `cli.ExitRefused` | refused, nothing of that owner changed: the command line (`ledger drop-source` without its `--confirm` included), a contribution or `Config` (`ErrInvalid`, `ErrBadMigration`, `ErrBadLock`, `ErrOwnerCycle`, `ErrNoLedgerDialect`), a plan (`ErrRefused`, `ErrNotInPhase1`, `ErrPoolerNeedsDirect`), a newer database (`ErrNewerDatabase`, `ErrUnknownMigration`), a legacy ledger (`ErrChecksumMismatch`, and `ErrLedgerSourceNotRecorded` for a table `ledger drop-source` will not drop), an extension (`ErrExtensionPrivilege`), or the rows (`ErrColumnHoldsNull`, `ErrDuplicateKeys`, `ErrValueDoesNotConvert`, `ErrCheckFailed`) |
+| 1 | `cli.ExitDifference` | `drift` found a difference, `lint` a code not ignored, or `status --strict` changes pending or an owner ahead |
+| 2 | `cli.ExitRefused` | refused, nothing of that owner changed: the command line (`ledger drop-source` without its `--confirm` included), a contribution or `Config` (`ErrInvalid`, `ErrBadMigration`, `ErrBadLock`, `ErrOwnerCycle`, `ErrNoLedgerDialect`), a plan (`ErrRefused`, `ErrNotInPhase1`, `ErrPoolerNeedsDirect`), a newer database (`ErrNewerDatabase`, `ErrUnknownMigration`), a legacy ledger (`ErrChecksumMismatch`, and `ErrLedgerSourceNotRecorded` for a table `ledger drop-source` will not drop), an extension (`ErrExtensionPrivilege`), a prune the operator did not confirm or whose list moved (`ErrPruneChanged`), or the rows (`ErrColumnHoldsNull`, `ErrDuplicateKeys`, `ErrValueDoesNotConvert`, `ErrCheckFailed`) |
 | 3 | `cli.ExitLocked` | another process holds the migration lock past `--lock-wait` (`ErrLocked`), or a change waited past `--lock-timeout` for a table (`ErrLockTimeout`) |
 | 4 | `cli.ExitDatabase` | any other error: the database could not be opened, reached or read, or a change failed there |
 
@@ -1079,6 +1086,23 @@ The safe way to ship a drop is two releases: the first stops using the object, t
 
 **Tests.** The planner is pure and tested without a database: every kind's order and statement (no `CASCADE`), a refusal per kind of dependent, dependents an earlier drop removes, retired objects the database does not have, a concurrent drop and the refusal on SQLite. `enginetest` runs each kind through `Auto` on Postgres 17 and 18 on tables holding rows, reading the result back with SQL of its own: a retired unique index left in place and refusing a write without `AllowDrop`, then dropped, after which the write goes in; a concurrent drop refused without `Direct` and run on it; a retired column refused by a view and by an index nobody retired, nothing dropped, then dropped with its index once the view is gone and the index retired; a foreign key and a check dropped; two retired tables refused while a table made by hand references the parent, left alone by an older release, then dropped child first. The `AllowDrop` guard, the dependents check and its readings, the excusal of earlier drops, stopping every drop on a refusal, the reverse foreign-key order, an older release dropping nothing, the concurrent drop's refusal without `Direct`, `Concurrently` only on an index, the report without `AllowDrop` and the absence of `CASCADE` were each broken with the packages compiling, and each failed a named test.
 
+## Pruning an owner's leftovers
+
+When the application stops using a library, its tables stay: `Auto` never drops what no definition declares. `migrate prune --owner acme/search` drops them once an operator has read the list and typed the owner's name; `migrate.PlanPrune` and `migrate.Prune` are the same from Go:
+
+```go
+p := migrate.Pruning{Owner: "acme/search"}
+plan, err := migrate.PlanPrune(ctx, db, cfg, p, contributions...)
+// plan is a migrate.PrunePlan. plan.Drops: each table with its estimated rows; plan.Kept: what is kept and why
+dropped, err := migrate.Prune(ctx, db, cfg, p, plan.Drops, contributions...)
+```
+
+The list is the tables the owner's recorded states name, that the database still has, minus every table any current contribution declares, extends, retires or renamed from, and minus every table another owner's last state names: never from ledger rows alone, so a table that moved to another owner, or every table of a renamed owner, is kept, and a table made by hand is never a candidate. Whole tables are dropped in reverse foreign-key order, never `CASCADE`, each a breaking change with its ledger row, and refused while something outside the prune depends on one. `Prune` plans again under the lock and stops with `ErrPruneChanged` when the list is not the one confirmed. `--owner app --drop-extensions` (`Pruning{Owner: "app", DropExtensions: true}`) drops the extensions a run created that nothing declares or requires any more (`ChangeDropExtension`). The guide, with every trap it is tested against: [Pruning what an owner left behind](../../docs/migrate/prune.md).
+
+## Lint
+
+`migrate lint` (`migrate.Lint`, one `Diagnostic` per code and object, its `Code` a `LintCode`) reads the plan `apply` would run and reports, under sqlb's own codes, what a reviewer should know first: `SB1xx` a change that removes something, `SB2xx` one a row can refuse at start-up, `SB3xx` one that stops an older release from starting (read from the ledger's `effect` and `generation`) or an enum label it does not know, `SB4xx` one that holds a table's lock for long (a rewrite, or a plain index on a Postgres table of `LongLockRows` estimated rows). It exits 1 on any code not passed to `--ignore`. Every code, with an example: [Lint](../../docs/migrate/lint.md).
+
 ## Extending another owner's table
 
 A library's plugin is an owner of its own, with its own generation and ledger rows, and it sometimes needs a column on the library's table: a two-factor plugin adds `two_factor_enabled` to its library's users table. The table stays the library's; the plugin declares only what it adds, with `Contribution.Extend`:
@@ -1137,7 +1161,7 @@ cfg := migrate.Config{
 - **Before any owner.** The run reads `pg_extension` (`catalog.Snapshot.Extensions`) right after bringing the ledger to its shape, so an owner's table can use the extension's types. A missing extension is created with `CREATE EXTENSION IF NOT EXISTS`, in `Schema` when one is declared, as a change of its own under the ledger owner `app`: its row is `extension/<name>`, kind `extension`, its checksum the version the database installed, with no generation. A missing extension the server installs below `AtLeast` is rolled back with its change, and the run stops saying to install a newer package. One dropped by hand after a run created it is created again and its row updated.
 - **Never moved, never updated.** An extension the database has in another schema than a declared `Schema`, or below `AtLeast`, refuses the run (`ErrRefused`, owner `app`) before any owner, naming the statement to run (`ALTER EXTENSION ... SET SCHEMA`, `ALTER EXTENSION ... UPDATE`): either may need a superuser and changes objects other code uses. An empty `Schema` accepts the extension wherever it is, and an extension already present gets no row.
 - **A role that may not create it stops the run.** Postgres's `insufficient_privilege` stops the run before any owner with `ErrExtensionPrivilege`: `migrate: extension "vector": the role this run connects as may not create it (...). Ask a superuser, or for a trusted extension the database's owner, to run CREATE EXTENSION IF NOT EXISTS "vector" SCHEMA "extensions" and start again`. Starting without it would fail later, at the first table that uses it (decision 9).
-- **Never dropped.** No run drops an extension, whatever a contribution says.
+- **Never dropped by a run.** No run of `Auto` drops an extension, whatever a contribution says. An extension a run created and that nothing declares or requires any more is dropped only by a prune of the application's extensions, `migrate prune --owner app --drop-extensions`, once an operator confirmed it ([Pruning](#pruning-an-owners-leftovers)); one created by hand never is.
 - **Postgres only.** SQLite and MySQL have no extensions; a run there that declares one is refused with `ErrNotInPhase1`.
 
 `PlanDB`, `Check` and a dry run list the extensions to create first, under `app`, and `Inspect` puts the owner `app` first. `Requires` is only checked, so it is not part of the owner's state and changing it needs no new generation.

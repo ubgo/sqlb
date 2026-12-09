@@ -110,7 +110,9 @@ type Config struct {
 	// the ledger owner "app", and refuses to start while the database has
 	// one in another schema than declared or below AtLeast; a role that may
 	// not create one stops the run with ErrExtensionPrivilege. A run never
-	// drops an extension. Postgres only: on SQLite and MySQL a declared
+	// drops an extension; Prune with Pruning.DropExtensions drops one a run
+	// created that this list no longer declares, once an operator confirmed
+	// it. Postgres only: on SQLite and MySQL a declared
 	// extension is refused with ErrNotInPhase1.
 	Extensions []Extension
 	// Direct is a pool that reaches Postgres without a transaction pooler.

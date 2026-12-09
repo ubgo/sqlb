@@ -72,12 +72,15 @@ func (h *harness) config() Config {
 }
 
 // commandLine is c's command line up to its flags, with the flags it cannot
-// run without: the words of its name, and for ledger drop-source the table
-// and its confirmation.
+// run without: the words of its name, for ledger drop-source the table and
+// its confirmation, and for prune the owner.
 func commandLine(c command) []string {
 	args := strings.Fields(c.name)
 	if c.oneFrom {
 		args = append(args, "--from", "old_migrations", "--confirm", "old_migrations")
+	}
+	if c.prune {
+		args = append(args, "--owner", "acme/search")
 	}
 	return args
 }
@@ -210,7 +213,7 @@ func TestMain_AnInvalidContributionIsRefused(t *testing.T) {
 		var h harness
 		cfg := h.config()
 		cfg.Contributions = []migrate.Contribution{{Owner: "app", Generation: 1}}
-		code := Main(t.Context(), []string{c.name, "--url", "x"}, cfg)
+		code := Main(t.Context(), append(commandLine(c), "--url", "x"), cfg)
 		if code != ExitRefused || !strings.Contains(h.stderr.String(), "migrate: refused") || h.tries.Load() > 0 {
 			t.Errorf("%s: exit %d, stderr %q, %d tries", c.name, code, h.stderr.String(), h.tries.Load())
 		}
@@ -496,5 +499,31 @@ func TestDriftOf(t *testing.T) {
 	_, _, code = driftOf([]migrate.OwnerStatus{{Owner: "acme/widgets", Refusal: migrate.ErrRefused}})
 	if code != ExitRefused {
 		t.Errorf("a refused owner: exit %d", code)
+	}
+}
+
+// TestMain_PruneAndLintFlags refuses, before any connection, a prune with no
+// owner or two, extensions asked of an owner other than app, app without
+// them, and a lint --ignore that names no code.
+func TestMain_PruneAndLintFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"prune"},
+		{"prune", "--owner", "acme/a", "--owner", "acme/b"},
+		{"prune", "--owner", "acme/search", "--drop-extensions"},
+		{"prune", "--owner", "app"},
+		{"prune", "--owner", "acme/search", "--format", "json"},
+		{"lint", "--ignore", "SB999"},
+		{"lint", "--ignore", "sb101"},
+		{"lint", "--owner", "acme/nobody"},
+	} {
+		var h harness
+		code := Main(t.Context(), append(args, "--url", "x"), h.config())
+		if code != ExitRefused || h.tries.Load() > 0 || h.stderr.Len() == 0 {
+			t.Errorf("%v: exit %d, %d tries, stderr %q", args, code, h.tries.Load(), h.stderr.String())
+		}
+	}
+	var h harness
+	if code := Main(t.Context(), []string{"lint", "--url", "x", "--ignore", "SB101", "--ignore", "SB402"}, h.config()); code != ExitDatabase || h.tries.Load() == 0 {
+		t.Errorf("known codes: exit %d, stderr %q", code, h.stderr.String())
 	}
 }

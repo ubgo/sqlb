@@ -451,13 +451,13 @@ func (t dropTarget) mysqlChange(d render.Dialect, lt catalog.Table) (change, err
 	switch t.kind {
 	case ChangeDropTable:
 		script, err = mysql.DropTable(t.table).Build()
-		detail += ", retired; " + rowsText(lt.EstimatedRows)
+		detail += ", " + t.why() + "; " + rowsText(lt.EstimatedRows)
 	case ChangeDropColumn:
 		script, err = mysql.AlterTable(t.table).Action(ddl.DropColumn(sqlb.Col[any](t.table, t.name))).Build()
-		detail += ", retired; the table holds " + rowsText(lt.EstimatedRows)
+		detail += ", " + t.why() + "; the table holds " + rowsText(lt.EstimatedRows)
 	case ChangeDropIndex:
 		script, err = mysql.DropIndex(mysql.Index{Name: t.name}, t.table).Build()
-		detail += ", retired"
+		detail += ", " + t.why()
 	case ChangeDropConstraint:
 		con := mysql.TableConstraint{Table: t.table, Name: t.name}
 		switch word := constraintWord(lt, t.name); word {
@@ -468,13 +468,13 @@ func (t dropTarget) mysqlChange(d render.Dialect, lt catalog.Table) (change, err
 				detail += " with the index MySQL made for it"
 			}
 			script, err = mysql.AlterTable(t.table).Clause(clauses[0], clauses[1:]...).Build()
-			detail += ", retired " + word
+			detail += ", " + t.why() + " " + word
 		case "check":
 			script, err = mysql.AlterTable(t.table).Clause(mysql.DropCheck(con)).Build()
-			detail += ", retired " + word
+			detail += ", " + t.why() + " " + word
 		default:
 			script, err = mysql.AlterTable(t.table).Clause(mysql.DropKey(con)).Build()
-			detail += ", retired " + word
+			detail += ", " + t.why() + " " + word
 		}
 	default:
 		return change{}, fmt.Errorf("migrate: %s is not a drop", t.kind)
