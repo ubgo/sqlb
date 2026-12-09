@@ -3,7 +3,7 @@ module github.com/ubgo/sqlb/contrib/vet
 go 1.24.0
 
 require (
-	github.com/ubgo/sqlb v0.1.6
+	github.com/ubgo/sqlb v0.1.11
 	golang.org/x/tools v0.37.0
 )
 
