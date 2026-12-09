@@ -34,10 +34,10 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.8.1 h1:w7B6lhMri9wdJUVmEZPGGhZzrYTPvgJArz7wNPgYKsk=
 github.com/stretchr/testify v1.8.1/go.mod h1:w2LPCIKwWwSfY2zedu0+kehJoqGctiVI29o6fzry7u4=
-github.com/ubgo/sqlb v0.1.6 h1:1+OUyJK0VZn3gw8O6lIa38nLwUJ7jRNtamui6Cmdx88=
-github.com/ubgo/sqlb v0.1.6/go.mod h1:OD0l9pgY+j8GjpFMHcN364SKaFnNXIuZk3FAzJHG71U=
-github.com/ubgo/sqlb/contrib/vet v0.1.4 h1:Vg8BXaSbPE1W2FhBAAFsA4tqXcXj2DFrnzDnu7jP+vo=
-github.com/ubgo/sqlb/contrib/vet v0.1.4/go.mod h1:8PepB9vg88/pmBrURJMPG8eVfbe8VjWI2B9KUnYHULg=
+github.com/ubgo/sqlb v0.1.11 h1:adF7EmFcLi666vrnurFxy3eWcazppJK+f5CFyLP+qEQ=
+github.com/ubgo/sqlb v0.1.11/go.mod h1:OD0l9pgY+j8GjpFMHcN364SKaFnNXIuZk3FAzJHG71U=
+github.com/ubgo/sqlb/contrib/vet v0.1.5 h1:71sk7RBRW6ArN2dLAwsG0cCmAhlJXYJWIG8vG92tF+Q=
+github.com/ubgo/sqlb/contrib/vet v0.1.5/go.mod h1:rpQiQDknSA+mo1nsXkAaw517ZmUGmHOOCD/hmbzMHQ4=
 golang.org/x/crypto v0.37.0 h1:kJNSjF/Xp7kU0iB2Z+9viTPMW4EqqsrywMXLJOOsXSE=
 golang.org/x/crypto v0.37.0/go.mod h1:vg+k43peMZ0pUMhYmVAWysMK35e6ioLh3wB8ZCAfbVc=
 golang.org/x/exp v0.0.0-20250620022241-b7579e27df2b h1:M2rDM6z3Fhozi9O7NWsxAkg/yqS/lQJ6PmkyIV3YP+o=
