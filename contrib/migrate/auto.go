@@ -93,6 +93,16 @@ type Config struct {
 	// database may still hold rows it has not adopted: once adopted it costs
 	// one read per plan and writes nothing.
 	Legacy []LegacyLedger
+	// NoHistory says the application's databases never ran a numbered
+	// release of any owner: every install was made by auto mode. A library
+	// whose contribution marks its data steps DoneBy or IsMigration (their
+	// work was a numbered migration's, for databases its numbered releases
+	// made) then needs no Legacy entry for the names to be accepted, and
+	// each such statement runs once like any other, since no ledger can
+	// record its migration. An application that drops every Legacy entry
+	// sets it; validation refuses it beside a Legacy entry, which would
+	// mean the history exists.
+	NoHistory bool
 	// Extensions is every extension the database needs, each declared once
 	// with its schema and lowest version; a contribution only names the ones
 	// it needs (Contribution.Requires), which must be declared here. Before
@@ -442,6 +452,9 @@ func open(ctx context.Context, db *sql.DB, cfg Config, cs []Contribution) (*sess
 	l, err := cfg.ledger()
 	if err != nil {
 		return nil, err
+	}
+	if cfg.NoHistory && len(cfg.Legacy) > 0 {
+		return nil, fmt.Errorf("%w: Config.NoHistory says no numbered release ran, and Config.Legacy names %d old ledgers; drop one or the other", errBadLegacyLedger, len(cfg.Legacy))
 	}
 	if err := validLegacy(cfg.Legacy, l, owners); err != nil {
 		return nil, err

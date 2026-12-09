@@ -176,7 +176,10 @@ type validation struct {
 	// engine is the run's engine, as render.DialectName reports it.
 	engine string
 	limit  identifierLimit
-	owners []owned
+	// noHistory is Config.NoHistory: a DoneBy or IsMigration name is not
+	// held to an old ledger.
+	noHistory bool
+	owners    []owned
 	// legacy is every owner Config.Legacy names an old ledger of, whose
 	// hand-written migrations are in the database rather than in its code.
 	legacy map[string]bool
@@ -227,7 +230,7 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: Config.Dialect is %s; migrate runs on postgres, sqlite and mysql", errInvalidContribution, engine)
 	}
-	v := &validation{engine: engine, limit: limit, legacy: map[string]bool{}, declared: map[string]bool{}}
+	v := &validation{engine: engine, limit: limit, noHistory: cfg.NoHistory, legacy: map[string]bool{}, declared: map[string]bool{}}
 	for _, f := range cfg.Legacy {
 		v.legacy[f.Owner] = true
 	}
@@ -922,7 +925,7 @@ func checkDoneBy(v *validation) []refusal {
 		// can have.
 		unowned := func(m string) string {
 			switch {
-			case listed[m]:
+			case listed[m], v.noHistory:
 				return ""
 			case known != nil:
 				if _, ok := known[m]; ok {

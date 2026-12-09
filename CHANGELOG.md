@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.21] - 2026-12-09
+
+### Added
+
+- **`contrib/migrate`: `Config.NoHistory`, for an application whose databases never ran a numbered release.** A library that moved to auto mode marks the data steps that were its numbered migrations' work `IsMigration` (the auth library's organization plugin, the workflow store's backfills), and validation accepted those names only beside the library's `Config.Legacy` entry, so an application with no old database still had to pass every library's old ledger: it read tables that never existed, and the workflow store's entry, which keeps its old ledger complete, created a second ledger table (`<prefix>migrations`) on every fresh database. With `NoHistory` a `DoneBy` or `IsMigration` name is not held to an old ledger and each such statement runs once like any other; validation refuses `NoHistory` beside a `Legacy` entry. The plan is unchanged: with no numbered row the statement already ran once. Test: `TestNoHistory_ALibrarysMarkedStepsRunOnce` on Postgres 17 (refused without either setting, refused with both, run once with `NoHistory`, a second run writes nothing); break-verified.
+
 ## [contrib/migrate 0.1.20] - 2026-12-09
 
 ### Added
