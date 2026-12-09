@@ -972,6 +972,16 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	}
 	changes, findings := diff(o, renames.after, canon, prev, s.cfg)
 	findings = append(renames.findings, findings...)
+	// The owner's enums come before its table changes, each committed on
+	// its own, since a table, a column or a default may use a type or a
+	// label they make.
+	liveEnums, err := readEnums(ctx, q, d, o)
+	if err != nil {
+		return ownerPlan{}, err
+	}
+	enumChanges, enumFindings := planEnums(o, liveEnums)
+	changes = append(enumChanges, changes...)
+	findings = append(enumFindings, findings...)
 	if p.older {
 		p.findings = append(p.findings, p.leftAsNewer(append(renames.changes, changes...), findings)...)
 		return p, nil

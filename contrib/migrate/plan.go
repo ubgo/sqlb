@@ -249,6 +249,7 @@ func ownerOrder(owners []owned) ([]owned, error) {
 				deps = append(deps, j)
 			}
 		}
+		deps = append(deps, enumDeps(owners, i)...)
 		return append(deps, extensionDeps(owners, byTable, i)...)
 	})
 	if len(order.cycle) > 0 {

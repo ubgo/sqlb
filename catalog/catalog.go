@@ -232,6 +232,13 @@ const (
 // declaration name it bare; compare a declared collation with
 // [SameCollation], never as a string.
 //
+// TypeSchema is, on Postgres, the schema of the column's type when the type
+// is not built in, an enum's, a domain's or an extension's, and empty for a
+// pg_catalog type; always empty on MySQL and SQLite, whose types have no
+// schema. ColumnType prints such a type bare when the search path finds it
+// and qualified when it does not, so the two together say which type it is;
+// [CompareType] reads both.
+//
 // Unmodelled is what the catalogue reads of the column that no schema.Column
 // field holds, as the engine prints it, empty for none: on MySQL an
 // ON UPDATE CURRENT_TIMESTAMP, INVISIBLE, a spatial column's SRID, and
@@ -251,6 +258,7 @@ type Column struct {
 	Collation        string
 	CollationVisible bool
 	Unmodelled       string
+	TypeSchema       string
 }
 
 // Key is the name a table is given to [Read] and kept under in

@@ -19,6 +19,7 @@ It **describes only**. No DDL, no database connection, no migration. A migration
 - [Indexes](#indexes)
 - [Checks, identity, generated columns and collation](#checks-identity-generated-columns-and-collation)
 - [Foreign keys](#foreign-keys)
+- [Enum types](#enum-types)
 - [Assembling a Set](#assembling-a-set)
 - [What assembly catches](#what-assembly-catches)
 - [Two packages, one table name](#two-packages-one-table-name)
@@ -266,6 +267,17 @@ ForeignKeys: []schema.ForeignKey{{
 ```
 foreign key "line_order_fk" on "line" has 2 columns but 1 referenced columns
 ```
+
+## Enum types
+
+`Enum` describes a named enum type as a database holds it: its `Schema` (empty for the connection's default), its `Name`, and its `Labels` in the order the type sorts them, which is part of the description, since comparing two values of the type follows it. It describes a native Postgres enum, and `pg.CreateEnum(...).Describe()` returns one, so the labels are written once, in the statement that creates the type:
+
+```go
+desc, err := pg.CreateEnum(pg.Enum[orderState]{Name: "order_state"}, "draft", "new", "paid").Describe()
+// schema.Enum{Name: "order_state", Labels: []string{"draft", "new", "paid"}}
+```
+
+No other engine here has a named enum type: MySQL's `ENUM` is a column's type, and a `CHECK` (`ddl.OneOf`) is how every engine constrains a column to a set. `contrib/migrate` reads an `Enum` from each entry of `Contribution.Enums`, and `contrib/vet`'s `CheckEnums` compares a slice of them with a database.
 
 ## Assembling a Set
 

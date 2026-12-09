@@ -67,7 +67,11 @@ func Install(contribs ...Contribution) (ddl.Script, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out ddl.Script
+	// The enums come first: a table may have a column of one.
+	out, err := installEnums(contribs)
+	if err != nil {
+		return nil, err
+	}
 	for _, desc := range sorted {
 		s, err := byKey[ddl.RefTableName(desc.Schema, desc.Name)].Build()
 		if err != nil {
@@ -83,10 +87,10 @@ func Install(contribs ...Contribution) (ddl.Script, error) {
 }
 
 // ErrNilTable is returned by Install for a nil entry in a Contribution's
-// Tables, whether the interface itself is nil or holds a nil pointer: a
-// (*pg.CreateTableReady)(nil) is not == nil as a Table, and calling Describe
-// on it panicked.
-var ErrNilTable = errors.New("migrate: a contribution holds a nil table")
+// Tables or Enums, whether the interface itself is nil or holds a nil
+// pointer: a (*pg.CreateTableReady)(nil) is not == nil as a Table, and
+// calling Describe on it panicked.
+var ErrNilTable = errors.New("migrate: a contribution holds a nil table or enum")
 
 // isNil reports whether v is nil or wraps a nil pointer, map, slice, func or
 // channel, the kinds whose methods can be called on a nil receiver and then

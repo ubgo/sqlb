@@ -108,6 +108,16 @@ const (
 	// refused rather than changed: moving or updating one may need a
 	// superuser and changes objects other code uses.
 	ChangeCreateExtension
+	// ChangeCreateEnum creates a native Postgres enum an owner declares
+	// (Contribution.Enums) that the database lacks, before any of the
+	// owner's table changes.
+	ChangeCreateEnum
+	// ChangeAddEnumValue adds one declared label an enum lacks, ALTER TYPE
+	// ... ADD VALUE after the declared label before it, or before the first
+	// label the type has, so the declared order is kept. Each label is a
+	// change of its own, committed before any change that may use it:
+	// Postgres refuses a label in the transaction that added it.
+	ChangeAddEnumValue
 )
 
 // changeKindNames is each kind's name as a plan, a refusal and a ledger row's
@@ -137,6 +147,8 @@ var changeKindNames = map[ChangeKind]string{
 	ChangeDropConstraint:     "drop constraint",
 	ChangeComment:            "comment",
 	ChangeCreateExtension:    "create extension",
+	ChangeCreateEnum:         "create enum",
+	ChangeAddEnumValue:       "add enum value",
 }
 
 // String is the kind's name, "add column"; a value outside the set is
@@ -196,6 +208,8 @@ var changeClasses = map[ChangeKind]changeClass{
 	ChangeDropConstraint:     classDrop,
 	ChangeComment:            classSafe,
 	ChangeCreateExtension:    classSafe,
+	ChangeCreateEnum:         classSafe,
+	ChangeAddEnumValue:       classSafe,
 }
 
 // support is what one engine does with one kind of change.
@@ -270,6 +284,8 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeDropConstraint:     {supportRuns, supportRuns, supportRuns},
 	ChangeComment:            {supportRuns, supportSkipped, supportRuns},
 	ChangeCreateExtension:    {supportRuns, supportSkipped, supportSkipped},
+	ChangeCreateEnum:         {supportRuns, supportSkipped, supportSkipped},
+	ChangeAddEnumValue:       {supportRuns, supportSkipped, supportSkipped},
 }
 
 // ErrNotInPhase1 is something a run on SQLite or MySQL does not make there:

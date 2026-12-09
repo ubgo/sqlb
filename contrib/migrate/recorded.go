@@ -97,6 +97,7 @@ var errBadState = errors.New("migrate: the recorded state is not a version 1 can
 var pathWords = map[string]bool{
 	"schema": true, "table": true, "column": true, "index": true, "foreign_key": true,
 	"check": true, "constraint": true, "engine_index": true, "statement": true, "step": true,
+	"enum": true,
 }
 
 // parseState reads the paths a state row's encoding declares, and the value

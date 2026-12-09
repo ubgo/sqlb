@@ -252,6 +252,26 @@ func refusalCases() []refusalCase {
 			return d
 		}), owner: "acme/widgets", object: `table "widgets": an index on [id title] has no name`},
 		{name: "unnamed foreign key", rule: "named", change: withTable(1, func(d definedTable) Table { d.t.ForeignKeys[0].Name = ""; return d }), owner: "acme/orders", object: `table "orders": a foreign key on [widget_id] to widgets has no name`},
+		{name: "an enum label twice", rule: "enums", change: set(0, func(c *Contribution) {
+			c.Enums = []Enum{pg.CreateEnum(pg.Enum[string]{Name: "widget_state"}, "new", "new")}
+		}), owner: "acme/widgets", object: `enum "widget_state": the label "new" is declared twice`},
+		{name: "an enum label over 63 bytes", rule: "enums", change: set(0, func(c *Contribution) {
+			c.Enums = []Enum{pg.CreateEnum(pg.Enum[string]{Name: "widget_state"}, strings.Repeat("x", 64))}
+		}), owner: "acme/widgets", object: `enum "widget_state": the label "` + strings.Repeat("x", 64) + `" is 64 bytes; Postgres keeps 63`},
+		{name: "an upper-case enum", rule: "enums", change: set(0, func(c *Contribution) {
+			c.Enums = []Enum{pg.CreateEnum(pg.Enum[string]{Name: "Widget_State"}, "new")}
+		}), owner: "acme/widgets", object: `enum "Widget_State": the name "Widget_State" must be lower case`},
+		{name: "an enum name over the limit", rule: "enums", change: set(0, func(c *Contribution) {
+			c.Enums = []Enum{pg.CreateEnum(pg.Enum[string]{Name: strings.Repeat("e", 64)}, "new")}
+		}), owner: "acme/widgets", object: `is 64 bytes; postgres keeps 63`},
+		{name: "an enum named like a table", rule: "names unique", change: set(0, func(c *Contribution) {
+			c.Enums = []Enum{pg.CreateEnum(pg.Enum[string]{Name: "widgets"}, "new")}
+		}), owner: "acme/widgets", object: `enum "widgets": the name "widgets" is also table "widgets" of acme/widgets`},
+		{name: "an enum two owners declare", rule: "names unique", change: func(cs []Contribution) []Contribution {
+			cs[0].Enums = []Enum{pg.CreateEnum(pg.Enum[string]{Name: "state"}, "new")}
+			cs[1].Enums = []Enum{pg.CreateEnum(pg.Enum[string]{Name: "state"}, "old")}
+			return cs
+		}, owner: "acme/orders", object: `enum "state": the name "state" is also enum "state" of acme/widgets`},
 		{name: "index named like another owner's", rule: "names unique", change: withTable(1, func(d definedTable) Table {
 			d.t.Indexes = append(d.t.Indexes, schema.Index{Name: "widgets_by_title", Columns: []string{"id"}})
 			return d

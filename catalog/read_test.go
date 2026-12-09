@@ -69,7 +69,7 @@ func str(s string) *string { return &s }
 
 var columnCols = []string{"table_schema", "table_name", "column_name", "data_type", "nullable", "column_default", "extra", "column_type",
 	"comment", "identity", "generated", "generation_expression", "collation_schema", "collation_name", "collation_visible", "table_comment",
-	"table_charset", "table_collation", "estimate"}
+	"table_charset", "table_collation", "estimate", "type_schema"}
 
 // colRow is one row of the columns question, with every field a test does
 // not set at the value a plain column of a table with no estimate reads as.
@@ -86,6 +86,7 @@ type colRow struct {
 	charset, collation       string
 	estimate                 int64
 	estimateSet              bool
+	typeSchema               string
 }
 
 func (r colRow) values() []driver.Value {
@@ -93,7 +94,7 @@ func (r colRow) values() []driver.Value {
 		r.estimate = -1
 	}
 	return []driver.Value{r.schema, r.table, r.name, r.typ, r.nullable, r.dflt, r.extra, r.colType,
-		r.comment, r.identity, r.generated, r.genExpr, r.collSchema, r.collName, r.collVisible, r.tableComment, r.charset, r.collation, r.estimate}
+		r.comment, r.identity, r.generated, r.genExpr, r.collSchema, r.collName, r.collVisible, r.tableComment, r.charset, r.collation, r.estimate, r.typeSchema}
 }
 
 func colRows(rs ...colRow) [][]driver.Value {
