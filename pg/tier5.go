@@ -86,11 +86,9 @@ func NoForceRowLevelSecurity() AlterClause {
 type Composite[T any] struct{ Schema, Name string }
 
 // Spelling is the type's qualified name, as a column definition writes it.
+// It fails with sqlb.ErrUnsupportedDialect under another engine's dialect.
 func (c Composite[T]) Spelling(d sqlb.Dialect) (string, error) {
-	if c.Name == "" {
-		return "", ErrEmptyName
-	}
-	return qualified(d, c.Schema, c.Name), nil
+	return typeSpelling(d, "composite type", c.Schema, c.Name)
 }
 
 // TypeOf types the composite to T for ddl.SQLType.

@@ -151,6 +151,9 @@ type owned struct {
 	// label names the contribution in a refusal.
 	label  string
 	tables []ownedTable
+	// enums are the contribution's native enums, described, in the order
+	// written.
+	enums []ownedEnum
 	// extends are the tables the contribution extends, each described as
 	// holding only the extension's columns and indexes (extensionTable), in
 	// the order written.
@@ -203,6 +206,7 @@ var rules = []struct {
 	{"table dialect", checkTableDialect},
 	{"lower case", checkLowerCase},
 	{"name length", checkNameLength},
+	{"enums", checkEnums},
 	{"named", checkNamed},
 	{"names unique", checkNamesUnique},
 	{"retired", checkRetired},
@@ -255,6 +259,18 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 				continue
 			}
 			o.tables = append(o.tables, ownedTable{def: t, desc: desc})
+		}
+		for j, e := range c.Enums {
+			if isNil(e) {
+				errs = append(errs, refusal{rule: "describes", owner: o.label, object: fmt.Sprintf("enum %d", j), reason: "a nil enum"})
+				continue
+			}
+			desc, err := e.Describe()
+			if err != nil {
+				errs = append(errs, refusedBy("describes", o.label, fmt.Sprintf("enum %d", j), err))
+				continue
+			}
+			o.enums = append(o.enums, ownedEnum{def: e, desc: desc})
 		}
 		for _, x := range c.Extend {
 			t, err := extensionTable(engine, x)
@@ -612,6 +628,12 @@ func checkNamesUnique(v *validation) []refusal {
 			for _, ix := range t.desc.EngineIndexes {
 				claim(o, indexKey(t.desc, ix.Name), ix.Name, tp+" engine_index "+quote(ix.Name))
 			}
+		}
+		// A Postgres type shares its schema's namespace with the tables,
+		// each of which has a row type of its name, and with the other
+		// types, so an enum claims its name where a table does.
+		for _, e := range o.enums {
+			claim(o, e.desc.Schema+"\x00"+e.desc.Name, e.desc.Name, enumPath(e.desc))
 		}
 	}
 	if !buildsUnderTemporaryName(v.engine) {

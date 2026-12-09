@@ -67,7 +67,8 @@ var postgresQueries = engineQueries{
 			COALESCE(col_description(t.oid, a.attnum), ''), CASE WHEN sr.serial THEN 'S' ELSE a.attidentity::text END, a.attgenerated::text,
 			CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) END,
 			COALESCE(cn.nspname::text, ''), COALESCE(co.collname::text, ''), COALESCE(pg_collation_is_visible(co.oid), false),
-			COALESCE(obj_description(t.oid, 'pg_class'), ''), '', '', t.reltuples::bigint
+			COALESCE(obj_description(t.oid, 'pg_class'), ''), '', '', t.reltuples::bigint,
+			COALESCE(tn.nspname::text, '')
 		FROM information_schema.columns c
 		JOIN pg_namespace n ON n.nspname = c.table_schema::name
 		JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name::name
@@ -76,6 +77,8 @@ var postgresQueries = engineQueries{
 		LEFT JOIN LATERAL (` + postgresSerial + `) sr ON true
 		LEFT JOIN pg_collation co ON co.oid = a.attcollation
 		LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace
+		JOIN pg_type ty ON ty.oid = a.atttypid
+		LEFT JOIN pg_namespace tn ON tn.oid = ty.typnamespace AND tn.nspname NOT IN ('pg_catalog', 'information_schema')
 		WHERE c.table_schema <> 'information_schema' AND left(c.table_schema, 3) <> 'pg_' AND %s
 		ORDER BY c.table_schema, c.table_name, c.ordinal_position`,
 	columnsFilter: [2]string{"c.table_schema::text", "c.table_name::text"},
@@ -125,7 +128,7 @@ var mysqlQueries = engineQueries{
 			CASE WHEN LOCATE('STORED GENERATED', c.extra) > 0 THEN 's' WHEN LOCATE('VIRTUAL GENERATED', c.extra) > 0 THEN 'v' ELSE '' END,
 			NULLIF(c.generation_expression, ''),
 			'', COALESCE(c.collation_name, ''), false,
-			t.table_comment, COALESCE(tc.character_set_name, ''), COALESCE(t.table_collation, ''), COALESCE(t.table_rows, -1)
+			t.table_comment, COALESCE(tc.character_set_name, ''), COALESCE(t.table_collation, ''), COALESCE(t.table_rows, -1), ''
 		FROM information_schema.columns c
 		JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
 		LEFT JOIN information_schema.collations tc ON tc.collation_name = t.table_collation
@@ -221,16 +224,16 @@ func readExtensions(ctx context.Context, q Querier, query string) (map[string]Ex
 func readColumns(ctx context.Context, q Querier, d render.Dialect, ts []target, e engineQueries, b *snapshotBuilder) error {
 	filter, args := pairsIn(d, e.columnsFilter, ts)
 	return eachRow(ctx, q, fmt.Sprintf(e.columns, filter), args, func(rows *sql.Rows) error {
-		var sch, table, name, typ, extra, colType, comment, identity, generated, collSchema, collName, tableComment, tableCharset, tableCollation string
+		var sch, table, name, typ, extra, colType, comment, identity, generated, collSchema, collName, tableComment, tableCharset, tableCollation, typeSchema string
 		var nullable, collVisible bool
 		var dflt, genExpr sql.NullString
 		var estimate int64
 		if err := rows.Scan(&sch, &table, &name, &typ, &nullable, &dflt, &extra, &colType,
-			&comment, &identity, &generated, &genExpr, &collSchema, &collName, &collVisible, &tableComment, &tableCharset, &tableCollation, &estimate); err != nil {
+			&comment, &identity, &generated, &genExpr, &collSchema, &collName, &collVisible, &tableComment, &tableCharset, &tableCollation, &estimate, &typeSchema); err != nil {
 			return err
 		}
 		col := Column{Name: name, Type: typ, Nullable: nullable, ColumnType: colType, Comment: comment,
-			Collation: Key(collSchema, collName), CollationVisible: collVisible}
+			Collation: Key(collSchema, collName), CollationVisible: collVisible, TypeSchema: typeSchema}
 		kind, ok := identityKinds[identity]
 		if !ok {
 			return fmt.Errorf("%w: identity %q on %s.%s", ErrUnknownColumnKind, identity, table, name)

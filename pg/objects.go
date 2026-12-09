@@ -8,6 +8,7 @@ import (
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/schema"
 )
 
 // Named Postgres objects are values, declared once like a sqlb.Table, and every
@@ -49,15 +50,29 @@ type Extension struct{ Name string }
 type Enum[T ~string] struct{ Schema, Name string }
 
 // Spelling is the type's qualified name, as a column definition writes it.
+// Under any dialect but Postgres's it fails with sqlb.ErrUnsupportedDialect,
+// since no other engine has the type: a SQLite or MySQL CREATE TABLE using
+// it fails at Build rather than writing a type name the engine reads as
+// something else.
 func (e Enum[T]) Spelling(d sqlb.Dialect) (string, error) {
-	if e.Name == "" {
-		return "", ErrEmptyName
-	}
-	return qualified(d, e.Schema, e.Name), nil
+	return typeSpelling(d, "enum", e.Schema, e.Name)
 }
 
 // TypeOf types the enum to T for ddl.SQLType.
 func (Enum[T]) TypeOf(T) {}
+
+// typeSpelling is a Postgres type's qualified name as a column definition
+// writes it, refused under another engine's dialect, where the type does not
+// exist, and for an empty name. what names the kind of type in the error.
+func typeSpelling(d sqlb.Dialect, what, schema, name string) (string, error) {
+	if engine := sqlb.DialectName(d); engine != sqlb.DialectPostgres {
+		return "", fmt.Errorf("%w: a Postgres %s, %q, under %q", sqlb.ErrUnsupportedDialect, what, name, engine)
+	}
+	if name == "" {
+		return "", ErrEmptyName
+	}
+	return qualified(d, schema, name), nil
+}
 
 // qualified writes schema.name, or name alone when the schema is empty.
 func qualified(d sqlb.Dialect, schema, name string) string {
@@ -221,6 +236,21 @@ func (x *CreateEnumStatement[T]) Build() (ddl.Script, error) {
 		}
 		return kwCreateType + " " + qualified(a.Dialect(), x.e.Schema, x.e.Name) + " " + kwAsEnum + " (" + strings.Join(lits, ", ") + ")"
 	})
+}
+
+// Describe is the type the statement creates, its labels in their order, so
+// a migration compares a database with the statement that made it rather
+// than with a second list. It fails wherever Build does, for a statement
+// with no type name, a zero CreateEnumStatement included.
+func (x *CreateEnumStatement[T]) Describe() (schema.Enum, error) {
+	if x.e.Name == "" {
+		return schema.Enum{}, ErrEmptyName
+	}
+	labels := make([]string, len(x.labels))
+	for i, l := range x.labels {
+		labels[i] = string(l)
+	}
+	return schema.Enum{Schema: x.e.Schema, Name: x.e.Name, Labels: labels}, nil
 }
 
 // duplicateCondition is the condition CREATE TYPE raises on a second run.

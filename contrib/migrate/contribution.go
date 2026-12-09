@@ -17,9 +17,10 @@ import (
 // Contribution is one package's tables and their history, under the owner name
 // every ledger row, refusal and duplicate is reported against.
 //
-// Install reads Owner, Tables and Extend and nothing else: it orders CREATE
-// TABLE statements for a fresh database, where there is no ledger, no
-// history and no engine to choose, and adds the extensions after them. Every
+// Install reads Owner, Tables, Enums and Extend and nothing else: it creates
+// the enums, then orders CREATE TABLE statements for a fresh database, where
+// there is no ledger, no history and no engine to choose, and adds the
+// extensions after them. Every
 // other field is for the run that compares the definitions with a live
 // database, and validation checks them all before that run uses a
 // connection.
@@ -112,6 +113,23 @@ type Contribution struct {
 	// and a foreign key of any owner that references a retired table. Like
 	// Renames, the list is part of the owner's state.
 	Retired []Retirement
+	// Enums are the owner's native Postgres enum types, each the
+	// pg.CreateEnum statement that creates it (see Enum), so its labels are
+	// written once. A run creates a type the database lacks and adds a
+	// declared label a type lacks, in the declared order, before any of
+	// the owner's table changes, since a column may be of the type; a label
+	// the database has and the definition lacks, or labels in another
+	// order, is refused, because Postgres can neither drop nor move a
+	// label. A type no definition declares is never read or dropped.
+	// Postgres only: a run on SQLite or MySQL refuses a contribution with
+	// Enums (ErrNotInPhase1), and declares the values there as a CHECK
+	// instead. Validation refuses a label declared twice or longer than 63
+	// bytes, and a type another owner declares or a table of the run
+	// shares the name of. An owner whose column is typed with another
+	// owner's enum is planned after it. The enums are part of the owner's
+	// state, so adding one or a label needs a new Generation. Install
+	// creates them before every table.
+	Enums []Enum
 	// Extend is the owner's columns and indexes on tables other
 	// contributions of the run declare: a plugin's column on its library's
 	// users table. The run applies them after the table's owner, records

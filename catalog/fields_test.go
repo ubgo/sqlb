@@ -44,6 +44,7 @@ const (
 	pgDependsCase = "TestCatalog_PostgresReadsDependents"
 	pgExtsCase    = "TestCatalog_PostgresReadsExtensions"
 	pgTypes       = "TestCatalog_PostgresReadsTypesWithTheirModifiers"
+	pgEnums       = "TestCatalog_PostgresReadsEnumsAndTheirColumns"
 	myOwnSchema   = "TestCatalog_MySQLReadsATableInItsOwnSchema"
 	myFacts       = "TestCatalog_MySQLReadsColumnFactsChecksAndComments"
 	myUnmodelled  = "TestCatalog_MySQLReadsUnmodelledColumnAttributes"
@@ -63,6 +64,7 @@ var (
 	noTableDefault = none("only MySQL has a table's default character set and collation; a Postgres column takes the database's default")
 	noKeyName      = none("only Postgres names a primary key per table; MySQL's is always PRIMARY and SQLite names none")
 	sqlitePhase2   = none("phase 2: SQLite keeps it only in the CREATE TABLE text in sqlite_master, which would have to be parsed")
+	noTypeSchema   = none("only Postgres puts a type in a schema")
 	onlyMySQLExtra = none("only MySQL restates a whole column (MODIFY COLUMN), the statement an attribute no schema.Column field holds would be lost by")
 )
 
@@ -106,6 +108,7 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Column.Generated":        {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
 	"Column.Collation":        {"postgres": by(pgCollations), "mysql": by(myFacts), "sqlite": sqlitePhase2},
 	"Column.CollationVisible": {"postgres": by(pgCollations), "mysql": noVisibility, "sqlite": noVisibility},
+	"Column.TypeSchema":       {"postgres": by(pgEnums), "mysql": noTypeSchema, "sqlite": noTypeSchema},
 	"Column.Unmodelled":       {"postgres": onlyMySQLExtra, "mysql": by(myUnmodelled), "sqlite": onlyMySQLExtra},
 }
 

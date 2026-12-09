@@ -49,7 +49,12 @@ const (
 // integer, varchar(20) is character varying(20) and numeric(10) is
 // numeric(10,0); a spelling the table does not hold, an enum or an
 // extension's type, is the same type only when it is spelled as format_type
-// prints it, compared without case or spaces. A raw spelling is compared
+// prints it, compared as an identifier: a quoted part as written, an
+// unquoted one folded to lower case, so the "status" a pg.Enum column
+// declares is the status format_type prints. Its schema is the type's
+// (Column.TypeSchema): a declared schema must be it, and a spelling with
+// none must be one format_type prints bare, a type the search path finds, as
+// the CREATE TABLE that declared it found it. A raw spelling is compared
 // like a portable one: an integer declared over a live bigint differs.
 // SQLite keeps the declaration's own text, so a raw spelling is compared
 // with it, and a portable type with schema.EngineType's spelling. MySQL
@@ -72,6 +77,9 @@ func CompareType(engine string, declared schema.Column, live Column) TypeVerdict
 	switch engine {
 	case render.DialectPostgres:
 		same = parsePgType(spelling).sameAs(parsePgType(liveSpelling(live)))
+		if !same && live.TypeSchema != "" {
+			same = samePgNamedType(spelling, live)
+		}
 	case render.DialectMySQL:
 		if strings.EqualFold(spelling, mysqlBoolean) {
 			spelling = mysqlBooleanColumnType
@@ -213,4 +221,88 @@ func NormalAction(a schema.Action) schema.Action {
 		return schema.NoAction
 	}
 	return schema.Action(strings.ToUpper(string(a)))
+}
+
+// samePgNamedType reports whether a declared Postgres type spelling outside
+// the built-in table names the type live has, a type in a schema
+// (live.TypeSchema): the same name, compared as identifiers, the same
+// modifiers and array marker, and the same schema, the type's own when the
+// declaration names one, otherwise one the search path finds, which is when
+// format_type prints the name bare.
+func samePgNamedType(declared string, live Column) bool {
+	d, ok := splitPgTypeName(declared)
+	if !ok {
+		return false
+	}
+	l, ok := splitPgTypeName(liveSpelling(live))
+	if !ok || d.name != l.name || d.rest != l.rest {
+		return false
+	}
+	if d.schema != "" {
+		return d.schema == live.TypeSchema
+	}
+	return l.schema == ""
+}
+
+// pgTypeName is a type spelling split into its optional schema, its name,
+// each as Postgres reads an identifier, and the rest (modifiers, array
+// markers) without spaces.
+type pgTypeName struct{ schema, name, rest string }
+
+// splitPgTypeName splits a spelling such as "auth"."status"[] or
+// vector(3) into a pgTypeName; false when it does not start with one or two
+// identifiers separated by a dot.
+func splitPgTypeName(s string) (pgTypeName, bool) {
+	s = strings.TrimSpace(s)
+	var parts []string
+	for {
+		part, rest, ok := pgIdentifier(s)
+		if !ok {
+			return pgTypeName{}, false
+		}
+		parts, s = append(parts, part), rest
+		if !strings.HasPrefix(s, ".") {
+			break
+		}
+		s = s[1:]
+	}
+	t := pgTypeName{name: parts[len(parts)-1], rest: normaliseType(s)}
+	switch len(parts) {
+	case 1:
+	case 2:
+		t.schema = parts[0]
+	default:
+		return pgTypeName{}, false
+	}
+	return t, true
+}
+
+// pgIdentifier reads one identifier from the start of s: a quoted one as
+// written, a doubled quote standing for one, or an unquoted one folded to
+// lower case, as Postgres reads both; and what follows it.
+func pgIdentifier(s string) (string, string, bool) {
+	if strings.HasPrefix(s, `"`) {
+		var b strings.Builder
+		for i := 1; i < len(s); i++ {
+			if s[i] != '"' {
+				b.WriteByte(s[i])
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == '"' {
+				b.WriteByte('"')
+				i++
+				continue
+			}
+			return b.String(), s[i+1:], b.Len() > 0
+		}
+		return "", "", false
+	}
+	end := 0
+	for end < len(s) && (s[end] == '_' || s[end] == '$' || s[end] >= 'a' && s[end] <= 'z' || s[end] >= 'A' && s[end] <= 'Z' || s[end] >= '0' && s[end] <= '9' || s[end] >= 0x80) {
+		end++
+	}
+	if end == 0 {
+		return "", "", false
+	}
+	return strings.ToLower(s[:end]), s[end:], true
 }

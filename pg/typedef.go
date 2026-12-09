@@ -69,11 +69,9 @@ const (
 type RangeType[T any] struct{ Schema, Name string }
 
 // Spelling is the type's qualified name, as a column definition writes it.
+// It fails with sqlb.ErrUnsupportedDialect under another engine's dialect.
 func (r RangeType[T]) Spelling(d sqlb.Dialect) (string, error) {
-	if r.Name == "" {
-		return "", ErrEmptyName
-	}
-	return qualified(d, r.Schema, r.Name), nil
+	return typeSpelling(d, "range type", r.Schema, r.Name)
 }
 
 // TypeOf types the range type to Range[T] for ddl.SQLType.
@@ -191,11 +189,9 @@ func (*CreateRangeTypeStatement[T]) duplicateCondition() string { return condDup
 type BaseType[T any] struct{ Schema, Name string }
 
 // Spelling is the type's qualified name, as a column definition writes it.
+// It fails with sqlb.ErrUnsupportedDialect under another engine's dialect.
 func (b BaseType[T]) Spelling(d sqlb.Dialect) (string, error) {
-	if b.Name == "" {
-		return "", ErrEmptyName
-	}
-	return qualified(d, b.Schema, b.Name), nil
+	return typeSpelling(d, "base type", b.Schema, b.Name)
 }
 
 // TypeOf types the base type to T for ddl.SQLType.

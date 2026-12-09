@@ -124,6 +124,17 @@ The diff is tested against an in-memory SQLite database on every `go test`, and 
 
 The type table is `schema`'s, the same one `contrib/migrate` renders `CREATE TABLE` from, so the vet and the DDL renderer cannot disagree about what a `bigint` is: a catalogue type is mapped back to the portable `schema.Type` values it spells, and the Go type must be one `schema.GoTypes` allows for any of them. On Postgres the catalogue's spelling is normalised (`timestamp with time zone`, `character varying`); on SQLite a declared type is free text resolved by the engine's own affinity rule, so a `TEXT` column may be a text, a timestamp, a uuid or a json column and the declaration is right if it fits any of them, and a column of `NUMERIC` affinity — which is what `DATETIME` and `DECIMAL` resolve to — holds every storage class and gets no opinion. Only a basic type, `[]byte` and `time.Time` are checked; a caller's own type such as `pg.JSON[T]` or anything implementing `sql.Scanner` carries its own contract with the driver and is left alone. A catalogue type the schema layer has no portable name for, such as an array or an enum, is accepted rather than guessed at.
 
+### Native enums
+
+A native Postgres enum is a type rather than a table, so it has its own boot check. `CheckEnums(ctx, db, "postgres", enums)` reads the types it is given, and only those, through `catalog.Enums`, and compares each with its `schema.Enum`, the description `pg.CreateEnum(...).Describe()` returns, labels in order:
+
+```go
+desc, err := pg.CreateEnum(stateType, "draft", "new", "paid").Describe()
+findings, err := vet.CheckEnums(ctx, db, "postgres", []schema.Enum{desc})
+```
+
+Each finding is positioned at the type's name, `order_state` or `billing.order_state`. A type the database lacks, another kind of type under the name (a domain, say), a declared label the type lacks and labels in another order than declared are errors: an insert of the missing label fails, and comparing two values follows the type's order. A label the type has and the description does not is a warning, as an undeclared column is, since a newer release may have added it. The comparison is `catalog.CompareEnumLabels`, the one `contrib/migrate` plans from. Any other dialect is an error. `TestCheckEnums_Postgres` creates two enums, one in a schema of its own, checks them clean and drifts them with Postgres's own SQL, requiring exactly the five findings; leaving out the order comparison fails it.
+
 ## The escape-hatch listing
 
 `Escapes` is not in `Analyzers`; it reports nothing wrong. It lists every place the compiler has been asked to step aside — `Raw`, `Literal`, `New`, `PredicateOf`, a `JoinType` or `SetOp` keyword, and a `Col` whose name is not a constant — as warnings, for review. It runs when asked for, with `--escapes` from the CLI or `RunWith` from code.

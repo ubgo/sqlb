@@ -30,11 +30,9 @@ const (
 type Domain[T any] struct{ Schema, Name string }
 
 // Spelling is the domain's qualified name, as a column definition writes it.
+// It fails with sqlb.ErrUnsupportedDialect under another engine's dialect.
 func (d Domain[T]) Spelling(dl sqlb.Dialect) (string, error) {
-	if d.Name == "" {
-		return "", ErrEmptyName
-	}
-	return qualified(dl, d.Schema, d.Name), nil
+	return typeSpelling(dl, "domain", d.Schema, d.Name)
 }
 
 // TypeOf types the domain to T for ddl.SQLType.

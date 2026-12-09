@@ -242,11 +242,19 @@ func ownerState(d render.Dialect, c Contribution) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w (owner %s)", err, c.Owner)
 	}
+	enums, err := describeEnums(c)
+	if err != nil {
+		return "", err
+	}
+	enumLines, err := enumsEncoding(enums)
+	if err != nil {
+		return "", fmt.Errorf("%w (owner %s)", err, c.Owner)
+	}
 	stmts, err := statementsEncoding(d, c.Statements)
 	if err != nil {
 		return "", fmt.Errorf("migrate: %s: %w", c.Owner, err)
 	}
-	return state + stmts, nil
+	return state + enumLines + stmts, nil
 }
 
 // stateChange is the change that records c's state in dialect d under its
@@ -260,6 +268,9 @@ func stateChange(d render.Dialect, c Contribution) (change, error) {
 		return change{}, err
 	}
 	detail := fmt.Sprintf("%d tables", len(c.Tables))
+	if len(c.Enums) > 0 {
+		detail += fmt.Sprintf(", %d enums", len(c.Enums))
+	}
 	if len(c.Extend) > 0 {
 		detail += fmt.Sprintf(", %d extended", len(c.Extend))
 	}
