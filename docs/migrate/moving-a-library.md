@@ -138,6 +138,8 @@ What differed between the moves:
 
 ## What the application passes to Auto
 
+An application whose databases were all made by auto mode (no install ever ran a library's numbered release) passes no `Legacy` entry at all and sets `Config.NoHistory` (since `contrib/migrate` v0.1.21), so the library's `IsMigration` steps are accepted without an old ledger and run once on a fresh database. Everything below is for an application that has such databases.
+
 The library hands the application what its one `Auto` needs beside the contributions: the ledger table and lock under the names the numbered releases used, and the `Legacy` entries.
 
 ```go
