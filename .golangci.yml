@@ -16,6 +16,12 @@ linters:
     - misspell
     - unconvert
     - gocritic
+  settings:
+    misspell:
+      # SQLite decides a column's affinity by substrings of its declared
+      # type, and DOUB is one of them (sqlite.org/datatype3.html, 3.1):
+      # catalog/types.go spells the rule, not a misspelt "doubt".
+      ignore-rules: [doub]
   exclusions:
     rules:
       # The catalogues under examples/ are Example functions whose whole point

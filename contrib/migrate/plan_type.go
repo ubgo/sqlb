@@ -165,12 +165,12 @@ func valuesConvert(table, column, spelling string) func(context.Context, sqlb.DB
 	}
 }
 
-// alterSQLiteType records the type change of column c, live lc, for the
+// alterSQLiteType records the type change of column c, at path cp, for the
 // table's rebuild. A widening, one affinity to another spelling of it, keeps
 // every stored value; any other change, allowed by Config.AllowTypeChange,
 // stores each value under the declared type's affinity, and is checked first
 // by sqliteValuesConvert.
-func (p *planner) alterSQLiteType(c schema.Column, lc catalog.Column, cp, what string, widening catalog.TypeWidening) {
+func (p *planner) alterSQLiteType(c schema.Column, _ catalog.Column, cp, what string, widening catalog.TypeWidening) {
 	if widening != catalog.NotWidening {
 		p.needRebuild(ChangeAlterType, cp, "widens, one affinity; "+what, EffectAdditive, nil)
 		return

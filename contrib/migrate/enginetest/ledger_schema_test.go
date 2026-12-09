@@ -223,6 +223,19 @@ func TestLedgerSchema_PostgresPrefixedWithLegacy(t *testing.T) {
 	if err := migrate.Check(ctx, db, cfg, c); err != nil {
 		t.Errorf("Check: %v", err)
 	}
+	// The old ledger's end and the way back, spelt schema.table as
+	// AdoptedRow.From spells it, by the role with rights on app alone.
+	source := app + ".wf_migrations"
+	if found, err := migrate.DropLedgerSource(ctx, db, cfg, source); err != nil || found != (migrate.SourceLedger{Table: source, There: true, Rows: 1}) {
+		t.Errorf("dropping %s found %+v: %v", source, found, err)
+	}
+	if rows, err := migrate.SplitLedger(ctx, db, cfg, source); err != nil || len(rows) != 1 || rows[0] != (migrate.CompletedRow{Owner: "acme/wf", Name: "001_initial", Into: source}) {
+		t.Errorf("splitting into %s wrote %+v: %v", source, rows, err)
+	}
+	var back string
+	if err := admin.QueryRow("SELECT owner || ' ' || name || ' ' || checksum || ' ' || applied_at FROM " + source).Scan(&back); err != nil || back != "acme/wf 001_initial "+migrate.Checksum(initial.Script)+" 2026-11-01T10:00:00Z" {
+		t.Errorf("%s after the split: %q (%v), want the row as it was", source, back, err)
+	}
 }
 
 // TestLedgerSchema_MySQL runs Auto as a user with rights on database
@@ -304,6 +317,19 @@ func TestLedgerSchema_MySQL(t *testing.T) {
 	}
 	if err := migrate.Check(ctx, db, cfg, c); err != nil {
 		t.Errorf("Check: %v", err)
+	}
+	// The old ledger's end and the way back, spelt database.table as
+	// AdoptedRow.From spells it, by the user with rights on app alone.
+	source := app + ".old_migrations"
+	if found, err := migrate.DropLedgerSource(ctx, db, cfg, source); err != nil || found != (migrate.SourceLedger{Table: source, There: true, Rows: 1}) {
+		t.Errorf("dropping %s found %+v: %v", source, found, err)
+	}
+	if rows, err := migrate.SplitLedger(ctx, db, cfg, source); err != nil || len(rows) != 1 || rows[0] != (migrate.CompletedRow{Owner: "acme/leases", Name: "001_seed", Into: source}) {
+		t.Errorf("splitting into %s wrote %+v: %v", source, rows, err)
+	}
+	var back string
+	if err := admin.QueryRow("SELECT CONCAT_WS(' ', owner, name, checksum, applied_at) FROM " + source).Scan(&back); err != nil || back != "acme/leases 001_seed abc 2026-11-01T10:00:00Z" {
+		t.Errorf("%s after the split: %q (%v), want the row as it was", source, back, err)
 	}
 }
 

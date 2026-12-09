@@ -156,9 +156,9 @@ func numberedRelease(t *testing.T, e autoEngine, db *sql.DB, src completeSource,
 func TestComplete_ANumberedReleaseAfterAFreshInstall(t *testing.T) {
 	for _, src := range completeSources {
 		t.Run(src.name, func(t *testing.T) {
-			eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, db *sql.DB) {
+			eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, _ *sql.DB) {
 				ctx := t.Context()
-				db = completeDB(t, e)
+				db := completeDB(t, e)
 				if _, err := migrate.Auto(ctx, db, completeConfig(t, e, src, false), completeRelease(e)); err != nil {
 					t.Fatal(err)
 				}
@@ -231,9 +231,9 @@ func TestComplete_ANumberedReleaseAfterAFreshInstall(t *testing.T) {
 func TestComplete_TheNumberedReleaseFirst(t *testing.T) {
 	for _, src := range completeSources {
 		t.Run(src.name, func(t *testing.T) {
-			eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, db *sql.DB) {
+			eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, _ *sql.DB) {
 				ctx := t.Context()
-				db = completeDB(t, e)
+				db := completeDB(t, e)
 				if applied, err := numberedRelease(t, e, db, src, false); err != nil || len(applied) != 2 {
 					t.Fatalf("the numbered release on a fresh database applied %v: %v", applied, err)
 				}
@@ -261,9 +261,9 @@ func TestComplete_TheNumberedReleaseFirst(t *testing.T) {
 // afterwards applies nothing instead of adding color a second time.
 func TestComplete_AnEarlierNumberedReleaseBroughtForward(t *testing.T) {
 	src := completeSources[0]
-	eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, db *sql.DB) {
+	eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, _ *sql.DB) {
 		ctx := t.Context()
-		db = completeDB(t, e)
+		db := completeDB(t, e)
 		migratetest.FromScript(t, db, mustLedger(e, completeLegacy), owned(completeHistory(t, e), src.owner)[:1]...)
 		cfg := completeConfig(t, e, src, true)
 		res, err := migrate.Auto(ctx, db, cfg, completeRelease(e))
@@ -365,9 +365,9 @@ func ownLegacy(e autoEngine, known []migrate.Migration) migrate.LegacyLedger {
 // nothing, and the next Auto adopts nothing, the rows translating back to
 // the central ledger's.
 func TestComplete_ATableTheReleasesCreatedThemselves(t *testing.T) {
-	eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, db *sql.DB) {
+	eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, _ *sql.DB) {
 		ctx := t.Context()
-		db = completeDB(t, e)
+		db := completeDB(t, e)
 		history := completeHistory(t, e)
 		cfg := autoConfig(e, completePrefix)
 		cfg.Legacy = []migrate.LegacyLedger{ownLegacy(e, history)}
@@ -405,9 +405,9 @@ func TestComplete_ATableTheReleasesCreatedThemselves(t *testing.T) {
 func TestComplete_ADatabaseAutoMadeBeforeComplete(t *testing.T) {
 	for _, src := range completeSources {
 		t.Run(src.name, func(t *testing.T) {
-			eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, db *sql.DB) {
+			eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, _ *sql.DB) {
 				ctx := t.Context()
-				db = completeDB(t, e)
+				db := completeDB(t, e)
 				if _, err := migrate.Auto(ctx, db, completeConfig(t, e, src, false), completeRelease(e)); err != nil {
 					t.Fatal(err)
 				}
@@ -470,9 +470,9 @@ func optionRelease(e autoEngine, on bool) migrate.Contribution {
 func TestComplete_AnOptionsMigration(t *testing.T) {
 	for _, made := range []bool{true, false} {
 		t.Run(map[bool]string{true: "Made", false: "without Made"}[made], func(t *testing.T) {
-			eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, db *sql.DB) {
+			eachAutoEngine(t, completePrefix, func(t *testing.T, e autoEngine, _ *sql.DB) {
 				ctx := t.Context()
-				db = completeDB(t, e)
+				db := completeDB(t, e)
 				config := func(on bool) migrate.Config {
 					cfg := autoConfig(e, completePrefix)
 					l := completeSources[0].legacy(optionHistory(t, e), true)

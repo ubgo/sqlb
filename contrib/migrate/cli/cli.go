@@ -15,10 +15,13 @@
 //	status  how each owner stands (migrate.Inspect); --strict fails when one is behind
 //	drift   what the database has that no definition declares, or has otherwise
 //	apply   migrate.Auto, for a release job
+//	ledger split        migrate.SplitLedger: write old ledger tables back from the central ledger
+//	ledger drop-source  migrate.DropLedgerSource: drop an old ledger table once the central ledger records every row
 //
-// Old ledgers named in migrate.Config.Legacy need no command of their own:
-// status lists the rows they would adopt (OwnerStatus.Adopting), which is the
-// adoption's dry run, and apply adopts them.
+// Adopting the old ledgers named in migrate.Config.Legacy needs no command
+// of its own: status lists the rows they would adopt (OwnerStatus.Adopting),
+// which is the adoption's dry run, and apply adopts them. The two ledger
+// commands are the way back from that adoption and its end.
 //
 // Main reads the standard library's flag package only, prints text or JSON,
 // and returns one of five exit codes, so a release job or a script decides
@@ -86,7 +89,9 @@ const (
 	ExitDifference = 1
 	// ExitRefused is a run refused, with nothing of the refused owner
 	// changed: a command line Main cannot run (an unknown command or flag,
-	// --owner on apply, no database URL), a contribution or Config
+	// --owner on apply, no database URL, ledger drop-source without its
+	// --confirm), an old ledger drop-source will not drop
+	// (migrate.ErrLedgerSourceNotRecorded), a contribution or Config
 	// migrate.ErrInvalid refuses, a plan migrate.Auto refuses
 	// (migrate.ErrRefused), a database a newer release migrated, a legacy
 	// ledger that does not adopt, a missing extension privilege, or a change
@@ -130,12 +135,20 @@ func Main(ctx context.Context, args []string, cfg Config) int {
 		say(stdout, "%s", usage)
 		return ExitOK
 	}
-	cmd, ok := commandNamed(args[0])
+	name, rest := args[0], args[1:]
+	if name == "ledger" {
+		if len(rest) == 0 {
+			say(stderr, "migrate ledger: no subcommand given: split or drop-source\n%s", seeHelp)
+			return ExitRefused
+		}
+		name, rest = name+" "+rest[0], rest[1:]
+	}
+	cmd, ok := commandNamed(name)
 	if !ok {
-		say(stderr, "migrate: unknown command %q\n%s", args[0], seeHelp)
+		say(stderr, "migrate: unknown command %q\n%s", name, seeHelp)
 		return ExitRefused
 	}
-	inv, err := parse(cmd, args[1:], cfg)
+	inv, err := parse(cmd, rest, cfg)
 	if errors.Is(err, flag.ErrHelp) {
 		say(stdout, "%s", usage)
 		return ExitOK
@@ -167,6 +180,8 @@ commands:
   status   print how each owner stands: generations, rows, legacy rows to adopt, statements to record, pending changes
   drift    print what the database has that no definition declares, or has otherwise
   apply    bring the database to the definitions, adopting legacy ledgers first
+  ledger split        write the legacy ledger tables back from the ledger, so an older release that reads one can run again
+  ledger drop-source  drop a legacy ledger table once the ledger records every row it holds
 
 flags:
   --url URL              the database (default $DATABASE_URL)
@@ -177,14 +192,19 @@ flags:
   --format text|json     the output's form (default text; not sql)
   --ledger-table NAME    the ledger table (default the application's)
   --ledger-schema NAME   the ledger table's schema, Postgres and MySQL (default the application's)
-  --lock-wait DURATION   how long apply waits for the migration lock; negative tries once (apply)
+  --lock-wait DURATION   how long the command waits for the migration lock; negative tries once (apply, ledger split, ledger drop-source)
   --lock-timeout DURATION  how long each change waits for a table's lock (apply)
   --strict               exit 1 when an owner has changes pending or is ahead of this release (status)
+  --from TABLE           a legacy ledger table of Config.Legacy, schema-qualified when its entry names a schema:
+                         repeatable, default every one (ledger split); the one to drop, required (ledger drop-source)
+  --dry-run              print what would be written or dropped; nothing is (ledger split, ledger drop-source)
+  --confirm TABLE        the table to drop, typed again; required unless --dry-run (ledger drop-source)
 
 exit codes:
   0  done, or nothing to do
   1  drift found a difference, or status --strict found changes pending or an owner ahead
-  2  refused: the command line, the definitions, the plan or the data; nothing of that owner changed
+  2  refused: the command line, the definitions, the plan or the data; nothing of that owner changed;
+     or drop-source found rows the ledger does not record, and dropped nothing
   3  locked: another process holds the migration lock, or a table's lock was not taken in time
   4  a database error
 `
@@ -194,10 +214,13 @@ exit codes:
 // reads, and what it does with the database.
 type command struct {
 	name string
-	// format, owner, allow, lock and strict say which optional flags the
-	// command reads; a flag a command does not read is not defined for it,
-	// so giving one is a usage error rather than silently nothing.
-	format, owner, allow, lock, strict bool
+	// format, owner, allow, lockWait, lockTimeout, strict, from, dryRun
+	// and confirm say which optional flags the command reads; a flag a
+	// command does not read is not defined for it, so giving one is a usage
+	// error rather than silently nothing.
+	format, owner, allow, lockWait, lockTimeout, strict, from, dryRun, confirm bool
+	// oneFrom requires exactly one --from: the table a command acts on.
+	oneFrom bool
 	// refuseOwner defines --owner only to refuse it with the reason: apply
 	// is always the whole application.
 	refuseOwner bool
@@ -210,7 +233,9 @@ var commands = []command{
 	{name: "sql", owner: true, allow: true, run: runSQL},
 	{name: "status", format: true, owner: true, allow: true, strict: true, run: runStatus},
 	{name: "drift", format: true, owner: true, allow: true, run: runDrift},
-	{name: "apply", format: true, refuseOwner: true, allow: true, lock: true, run: runApply},
+	{name: "apply", format: true, refuseOwner: true, allow: true, lockWait: true, lockTimeout: true, run: runApply},
+	{name: "ledger split", format: true, lockWait: true, from: true, dryRun: true, run: runSplit},
+	{name: "ledger drop-source", format: true, lockWait: true, from: true, oneFrom: true, dryRun: true, confirm: true, run: runDropSource},
 }
 
 // commandNamed is the command called name.
@@ -233,6 +258,11 @@ type invocation struct {
 	owners []string
 	json   bool
 	strict bool
+	// from is the --from values, the legacy ledger tables a ledger command
+	// acts on.
+	from []string
+	// dryRun is --dry-run: Config.DryRun for a ledger command.
+	dryRun bool
 }
 
 // owners is the --owner flag: one value per use.
@@ -271,12 +301,25 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 		fs.BoolVar(&allowTypeChange, "allow-type-change", false, "")
 	}
 	var lockWait, lockTimeout time.Duration
-	if cmd.lock {
+	if cmd.lockWait {
 		fs.DurationVar(&lockWait, "lock-wait", 0, "")
+	}
+	if cmd.lockTimeout {
 		fs.DurationVar(&lockTimeout, "lock-timeout", 0, "")
 	}
 	if cmd.strict {
 		fs.BoolVar(&inv.strict, "strict", false, "")
+	}
+	var from owners
+	if cmd.from {
+		fs.Var(&from, "from", "")
+	}
+	if cmd.dryRun {
+		fs.BoolVar(&inv.dryRun, "dry-run", false, "")
+	}
+	var confirm string
+	if cmd.confirm {
+		fs.StringVar(&confirm, "confirm", "", "")
 	}
 	if err := fs.Parse(args); err != nil {
 		return invocation{}, err
@@ -287,6 +330,13 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 	if cmd.refuseOwner && len(only) > 0 {
 		return invocation{}, errors.New("--owner is refused on apply: an apply always runs every owner, because the ledger is judged as a whole")
 	}
+	if cmd.oneFrom && len(from) != 1 {
+		return invocation{}, errors.New("--from names the one legacy ledger table to drop, once")
+	}
+	if cmd.confirm && !inv.dryRun && confirm != from[0] {
+		return invocation{}, fmt.Errorf("dropping %s cannot be undone: type the table again with --confirm %s, or look first with --dry-run", from[0], from[0])
+	}
+	inv.from = from
 	switch format {
 	case "text":
 	case "json":
@@ -324,6 +374,7 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 	if given["lock-timeout"] {
 		inv.runConfig.LockTimeout = lockTimeout
 	}
+	inv.runConfig.DryRun = inv.runConfig.DryRun || inv.dryRun
 	return inv, nil
 }
 
@@ -396,6 +447,6 @@ var refusals = []error{
 	migrate.ErrInvalid, migrate.ErrBadMigration, migrate.ErrBadLock, migrate.ErrOwnerCycle, migrate.ErrNoLedgerDialect,
 	migrate.ErrRefused, migrate.ErrNotInPhase1, migrate.ErrPoolerNeedsDirect,
 	migrate.ErrNewerDatabase, migrate.ErrUnknownMigration, migrate.ErrChecksumMismatch,
-	migrate.ErrExtensionPrivilege,
+	migrate.ErrExtensionPrivilege, migrate.ErrLedgerSourceNotRecorded,
 	migrate.ErrColumnHoldsNull, migrate.ErrDuplicateKeys, migrate.ErrValueDoesNotConvert, migrate.ErrCheckFailed,
 }

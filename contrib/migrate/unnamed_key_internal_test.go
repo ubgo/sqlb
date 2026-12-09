@@ -61,8 +61,8 @@ func refusalsOf(t *testing.T, cfg Config, tables ...Table) []string {
 func TestValidate_AnUnnamedKeyIsDeclaredOnMySQLOnly(t *testing.T) {
 	widgets := sqlb.Table{Name: "widgets"}
 	id, token := sqlb.Col[int64](widgets, "id"), sqlb.Col[string](widgets, "token_hash")
-	real := mysqlddl.CreateTable(widgets).Column(ddl.Column(id), ddl.Column(token)).Clause(mysqlddl.PrimaryKey(id), mysqlddl.UnnamedUnique(token))
-	if got := refusalsOf(t, Config{Dialect: mysql.Dialect{}}, real); len(got) != 0 {
+	declared := mysqlddl.CreateTable(widgets).Column(ddl.Column(id), ddl.Column(token)).Clause(mysqlddl.PrimaryKey(id), mysqlddl.UnnamedUnique(token))
+	if got := refusalsOf(t, Config{Dialect: mysql.Dialect{}}, declared); len(got) != 0 {
 		t.Errorf("an unnamed key on MySQL was refused: %v", got)
 	}
 	onSQLite := sqliteddl.CreateTable(widgets).Column(ddl.Column(id), ddl.Column(token)).Clause(sqliteddl.PrimaryKey(id), sqliteddl.Unique(token))

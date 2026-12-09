@@ -191,7 +191,7 @@ func (p *planner) rebuildLoses(t ownedTable, lt catalog.Table) []string {
 	}
 	var out []string
 	for _, l := range undeclaredInRebuild(t.desc, lt, p.live.DefaultSchema) {
-		if !(l.kind == lostCheck && renamed[l.name]) {
+		if l.kind != lostCheck || !renamed[l.name] {
 			out = append(out, l.text)
 		}
 	}

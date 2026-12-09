@@ -248,7 +248,7 @@ Where the ledger records the sixth migration the statement is recorded without r
 
 ## A ledger table of the module's own
 
-A library that kept its own ledger table, `widgets_migrations` say, has its rows there rather than in the central ledger. `LegacyLedger.Table` names it, and the rows are copied in as baseline rows; the table is only read, so an older release that reads it finds it as it was. A table that is not there adopts nothing, which is a fresh install.
+A library that kept its own ledger table, `widgets_migrations` say, has its rows there rather than in the central ledger. `LegacyLedger.Table` names it, and the rows are copied in as baseline rows; the table is only read, so an older release that reads it finds it as it was. A table that is not there adopts nothing, which is a fresh install. Once no older release can start, `ledger drop-source` drops the table, and `ledger split` writes it back from the central ledger if one must run again after all ([After adoption](./migrate/after-adoption.md)).
 
 If the library recorded its rows differently from `Ledger.Apply` (its own owner names, its own checksum algorithm, `applied_at` in another layout), `Translate` turns each row into the one the central ledger records: the contribution's owner, `migrate.Checksum` of the migration's script, and `applied_at` in RFC 3339. It is also where the old checksum is verified against the old script, once, while the old scripts still exist:
 

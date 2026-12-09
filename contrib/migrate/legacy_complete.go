@@ -193,10 +193,14 @@ func into(cs []completing, f LegacyLedger) bool {
 	return false
 }
 
-// createLegacy creates f's table in tx: LegacyCompletion.Create's
-// statements, or the CREATE TABLE Ledger.Apply runs for its ledger.
+// createLegacy creates f's table in tx, to complete it or to split into it:
+// LegacyCompletion.Create's statements, or the CREATE TABLE Ledger.Apply
+// runs for its ledger when f has no Complete or Complete has no Create.
 func (l Ledger) createLegacy(ctx context.Context, tx txn, f LegacyLedger) error {
-	stmts := f.Complete.Create
+	var stmts []string
+	if f.Complete != nil {
+		stmts = f.Complete.Create
+	}
 	if len(stmts) == 0 {
 		script, err := Ledger{dialect: l.dialect, table: sqlb.Table{Schema: f.Schema, Name: f.Table}}.createTable()
 		if err != nil {
@@ -208,7 +212,7 @@ func (l Ledger) createLegacy(ctx context.Context, tx txn, f LegacyLedger) error 
 	}
 	for _, q := range stmts {
 		if _, err := tx.ExecContext(ctx, q); err != nil {
-			return fmt.Errorf("migrate: creating the legacy ledger %s to complete it for %s: %w", f.source(), f.Owner, err)
+			return fmt.Errorf("migrate: creating the legacy ledger %s for %s: %w", f.source(), f.Owner, err)
 		}
 	}
 	return nil
@@ -218,9 +222,18 @@ func (l Ledger) createLegacy(ctx context.Context, tx txn, f LegacyLedger) error 
 // the four columns every legacy ledger has.
 func (l Ledger) writeLegacyRow(ctx context.Context, tx txn, c completing, at time.Time) error {
 	row, err := c.f.completionRow(c.m, at)
+	if err == nil {
+		err = l.insertLegacyRow(ctx, tx, c.f, row)
+	}
 	if err != nil {
 		return fmt.Errorf("migrate: completing %s for %s/%s: %w", c.f.source(), c.f.Owner, c.m.Name, err)
 	}
+	return nil
+}
+
+// insertLegacyRow writes row in f's table in tx, through the four columns
+// every legacy ledger has: what completing and splitting write.
+func (l Ledger) insertLegacyRow(ctx context.Context, tx txn, f LegacyLedger, row LegacyRow) error {
 	d := l.dialect
 	cols := []string{colOwner, colName, colChecksum, colAppliedAt}
 	quoted := make([]string, len(cols))
@@ -229,12 +242,10 @@ func (l Ledger) writeLegacyRow(ctx context.Context, tx txn, c completing, at tim
 		quoted[i] = d.QuoteIdent(col)
 		marks[i] = d.Placeholder(i + 1)
 	}
-	table := sqlb.Table{Schema: c.f.Schema, Name: c.f.Table}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO "+table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
-		row.Owner, row.Name, row.Checksum, row.AppliedAt); err != nil {
-		return fmt.Errorf("migrate: completing %s for %s/%s: %w", c.f.source(), c.f.Owner, c.m.Name, err)
-	}
-	return nil
+	table := sqlb.Table{Schema: f.Schema, Name: f.Table}
+	_, err := tx.ExecContext(ctx, "INSERT INTO "+table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
+		row.Owner, row.Name, row.Checksum, row.AppliedAt)
+	return err
 }
 
 // recordMadeBaseline writes c's migration as a baseline row of the central

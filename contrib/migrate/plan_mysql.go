@@ -212,11 +212,11 @@ func allChecks(checks []func(context.Context, sqlb.DBTX) error) func(context.Con
 	}
 }
 
-// alterMySQLType records the type change of column c, live lc, for its
-// column's MODIFY COLUMN: a widening of mysqlWidening's table keeps every
+// alterMySQLType records the type change of column c for its column's
+// MODIFY COLUMN: a widening of mysqlWidening's table keeps every
 // value; any other change, allowed by Config.AllowTypeChange, is checked
 // first by mysqlValuesConvert.
-func (p *planner) alterMySQLType(c schema.Column, cp, what string, widening catalog.TypeWidening) {
+func (p *planner) alterMySQLType(c schema.Column, _, what string, widening catalog.TypeWidening) {
 	switch widening {
 	case catalog.WidensInPlace:
 		p.needModify(columnDifference{kind: ChangeAlterType, what: "widens in place; " + what, effect: EffectAdditive})
