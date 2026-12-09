@@ -223,12 +223,14 @@ var ErrOwnerCycle = errors.New("migrate: owners' foreign keys reference each oth
 
 // ownerOrder is the owners in the order a run plans them: each after every
 // owner whose tables its foreign keys reference or its extensions extend,
-// ties by owner name, so the
+// and every owner its Contribution.After names, ties by owner name, so the
 // order never depends on how the application listed its contributions. Two
 // owners that need each other first are ErrOwnerCycle, naming them.
 func ownerOrder(owners []owned) ([]owned, error) {
 	byTable := map[string]int{}
+	byOwner := map[string]int{}
 	for i, o := range owners {
+		byOwner[o.c.Owner] = i
 		for _, t := range o.tables {
 			byTable[ddl.RefTableName(t.desc.Schema, t.desc.Name)] = i
 		}
@@ -240,6 +242,11 @@ func ownerOrder(owners []owned) ([]owned, error) {
 				if j, ok := byTable[refKey(t.desc.Schema, fk.RefTable)]; ok && j != i {
 					deps = append(deps, j)
 				}
+			}
+		}
+		for _, name := range owners[i].c.After {
+			if j, ok := byOwner[name]; ok && j != i {
+				deps = append(deps, j)
 			}
 		}
 		return append(deps, extensionDeps(owners, byTable, i)...)

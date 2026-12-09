@@ -71,7 +71,7 @@ func TestChangeSetDefault_Postgres(t *testing.T) {
 		t.Fatalf("expires_at's default reads %q; the case needs Postgres to print it otherwise than declared", got)
 	}
 	wantEmptyPlan(t, db, cfg, gen1)
-	mustExec(t, db, `INSERT INTO ks_widgets (id, name, status, expires_at) VALUES (1, 'bolt', 'sold', '2026-01-01'), (2, 'nut', 'new', '2026-02-01')`)
+	mustExec(t, db, `INSERT INTO ks_widgets (id, name, status, expires_at) VALUES (1, 'bolt', 'sold', '2026-01-01 00:00:00+00'), (2, 'nut', 'new', '2026-02-01 00:00:00+00')`)
 
 	gen2 := defaultWidgets("ks", 2, "active", "7 days")
 	res, err := migrate.Auto(ctx, db, cfg, gen2)

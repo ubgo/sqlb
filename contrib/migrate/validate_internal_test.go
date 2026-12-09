@@ -377,6 +377,12 @@ func refusalCases() []refusalCase {
 			owner: "acme/orders", object: `extension "vector": required, and the application does not declare it in Config.Extensions`},
 		{name: "a required extension beside a declared one", rule: "requires", cfg: Config{Dialect: postgres.Dialect{}, Extensions: []Extension{{Name: "pg_trgm"}}},
 			change: set(0, func(c *Contribution) { c.Requires = []string{"pg_trgm", "citext"} }), owner: "acme/widgets", object: `extension "citext": required`},
+		{name: "after an empty owner", rule: "after", change: set(0, func(c *Contribution) { c.After = []string{""} }),
+			owner: "acme/widgets", object: "After names an empty owner"},
+		{name: "after the owner itself", rule: "after", change: set(1, func(c *Contribution) { c.After = []string{"acme/orders"} }),
+			owner: "acme/orders", object: "After names the owner itself"},
+		{name: "after an owner no contribution has", rule: "after", change: set(0, func(c *Contribution) { c.After = []string{"acme/order"} }),
+			owner: "acme/widgets", object: `After names "acme/order", which no contribution of the run has`},
 		{name: "done by a migration the owner never had", rule: "done by", change: set(1, func(c *Contribution) {
 			c.Statements = append(c.Statements, Once("fill_orders", Portable(sqlText("UPDATE"))).DoneBy("0002_backfill", "0003_fill_orders").Idempotent())
 		}), owner: "acme/orders", object: `statement "fill_orders": DoneBy names migration "0003_fill_orders", which the owner never had`},
