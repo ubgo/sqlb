@@ -1152,3 +1152,55 @@ func TestOwnerOrder_FollowsForeignKeysAcrossOwners(t *testing.T) {
 		t.Errorf("a cycle between owners = %v, want ErrOwnerCycle naming both", err)
 	}
 }
+
+// TestOwnerOrder_FollowsAfter pins Contribution.After in the order: an owner
+// after every owner it names, whatever the order the application lists them
+// in and however their names sort, alongside its foreign keys; an After that
+// closes a loop is ErrOwnerCycle naming both; a name no contribution has
+// orders nothing (validation refuses it before a run orders anything).
+func TestOwnerOrder_FollowsAfter(t *testing.T) {
+	table := func(name string) Table {
+		tb := sqlb.Table{Name: name}
+		return pg.CreateTable(tb).Column(ddl.Column(sqlb.Col[int64](tb, "id")))
+	}
+	app := Contribution{Owner: "acme/app", Generation: 1, Tables: []Table{table("app_owners")}, After: []string{"zeta/lib"}}
+	lib := Contribution{Owner: "zeta/lib", Generation: 1, Tables: []Table{table("lib_owners")}}
+	mid := Contribution{Owner: "mid/other", Generation: 1, Tables: []Table{table("other_rows")}}
+	order := func(list ...Contribution) []string {
+		t.Helper()
+		var owners []owned
+		for _, c := range list {
+			owners = append(owners, ownedOf(t, c))
+		}
+		got, err := ownerOrder(owners)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, o := range got {
+			names = append(names, o.c.Owner)
+		}
+		return names
+	}
+	for _, list := range [][]Contribution{{app, lib, mid}, {lib, mid, app}, {mid, app, lib}} {
+		if got, want := order(list...), []string{"mid/other", "zeta/lib", "acme/app"}; !slices.Equal(got, want) {
+			t.Errorf("ownerOrder = %v, want %v", got, want)
+		}
+	}
+	noAfter := app
+	noAfter.After = nil
+	if got, want := order(noAfter, lib), []string{"acme/app", "zeta/lib"}; !slices.Equal(got, want) {
+		t.Errorf("without After, ownerOrder = %v, want %v (by name)", got, want)
+	}
+	unknown := app
+	unknown.After = []string{"zeta/nobody"}
+	if got, want := order(unknown, lib), []string{"acme/app", "zeta/lib"}; !slices.Equal(got, want) {
+		t.Errorf("an After no contribution has: ownerOrder = %v, want %v", got, want)
+	}
+	loop := lib
+	loop.After = []string{"acme/app"}
+	_, err := ownerOrder([]owned{ownedOf(t, app), ownedOf(t, loop)})
+	if !errors.Is(err, ErrOwnerCycle) || !strings.Contains(err.Error(), "acme/app, zeta/lib") {
+		t.Errorf("an After loop = %v, want ErrOwnerCycle naming both", err)
+	}
+}

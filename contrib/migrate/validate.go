@@ -212,6 +212,7 @@ var rules = []struct {
 	{"done by", checkDoneBy},
 	{"idempotent", checkIdempotent},
 	{"requires", checkRequires},
+	{"after", checkAfter},
 }
 
 // validateContributions checks contributions for a run against cfg.Dialect, returning
@@ -1022,6 +1023,32 @@ func checkRequires(v *validation) []refusal {
 		for _, name := range o.c.Requires {
 			if !v.declared[name] {
 				out = append(out, refusal{owner: o.label, object: extensionPath(name), reason: "required, and the application does not declare it in Config.Extensions; declare it there once, with its schema and version, for every library that requires it"})
+			}
+		}
+	}
+	return out
+}
+
+// checkAfter refuses a Contribution.After name that orders nothing: empty,
+// the owner itself, or an owner no contribution of the run has. A misspelt
+// owner would otherwise leave the run ordering by name, and the statement
+// that needs the other owner's table would fail, or, where the table
+// happened to exist, read it before that owner's changes.
+func checkAfter(v *validation) []refusal {
+	owners := map[string]bool{}
+	for _, o := range v.owners {
+		owners[o.c.Owner] = true
+	}
+	var out []refusal
+	for _, o := range v.owners {
+		for _, name := range o.c.After {
+			switch {
+			case name == "":
+				out = append(out, refusal{owner: o.label, reason: "After names an empty owner; name the owner whose tables this owner's statements read or write"})
+			case name == o.c.Owner:
+				out = append(out, refusal{owner: o.label, reason: "After names the owner itself; an owner's statements already run after its own tables"})
+			case !owners[name]:
+				out = append(out, refusal{owner: o.label, reason: fmt.Sprintf("After names %q, which no contribution of the run has; pass that owner's contribution in the same run, or drop the name", name)})
 			}
 		}
 	}

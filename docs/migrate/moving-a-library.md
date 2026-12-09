@@ -217,7 +217,7 @@ func jobsStatements(prefix string) []migrate.Statement {
 }
 ```
 
-DDL that is not a table's declaration, a configuration-dependent index drop the file store had, is a `Once` too, marked `.Idempotent()` for MySQL, where DDL commits as it runs. Go work is a `Step`, which cannot be marked `IsMigration`: on the workflow store a Go backfill runs once on every database that switches, so write such a step to be harmless on rows already done. None of the five needed a bare `DoneBy`.
+DDL that is not a table's declaration, a configuration-dependent index drop the file store had, is a `Once` too, marked `.Idempotent()` for MySQL, where DDL commits as it runs. A statement that writes another owner's table, an application's step that copies its own rows into the library's table, makes the application's contribution name the library's owner in `After` (since `contrib/migrate` v0.1.20), or a fresh database runs it before that table exists whenever the application's owner sorts first by name. Go work is a `Step`, which cannot be marked `IsMigration`: on the workflow store a Go backfill runs once on every database that switches, so write such a step to be harmless on rows already done. None of the five needed a bare `DoneBy`.
 
 ## Plugins: Extend
 

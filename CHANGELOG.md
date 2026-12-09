@@ -4,6 +4,16 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.20] - 2026-12-09
+
+### Added
+
+- **`contrib/migrate`: `Contribution.After`, so an owner whose statement writes another owner's table runs after that owner.** An application that runs one `Auto` over its own module and a library's owners found its data step failing on a fresh database: acme's step that copies the first owners it recorded into the auth library's organization table ran before that table existed, because a run orders owners only by their foreign keys and extensions and otherwise by name, and `acme/app` sorts before `ubgo/auth/plugin/organization`. The step names no foreign key and extends no table, and a statement's tables are not read from its text, so nothing could say the order. `After []string` names the owners a contribution runs after; `ownerOrder` follows it with the foreign keys and extensions, a loop through it is `ErrOwnerCycle` naming the owners, and validation (`after`) refuses an empty name, the owner itself and an owner no contribution of the run has, so a misspelt name never leaves the run ordering by name. Like `Requires` it is only an order, not part of the owner's state, so adding it needs no new generation and writes no row. Tests: `TestOwnerOrder_FollowsAfter` (the named owner first whatever the listing order and the names, a loop refused naming both, an unknown name ignored by the order and refused by validation), the `after` cases of the validation table, and `TestStatements_AfterAnotherOwnersTable` on Postgres 17, where an owner named before a library writes into the library's table on a fresh database: refused without `After` with the table missing and nothing of the owner recorded, applied with it, and a second run writes nothing.
+
+### Fixed
+
+- **Tests: `TestChangeSetDefault_Postgres` no longer depends on the server's time zone.** It inserted `'2026-01-01'` into a `timestamptz` column and read the date back in UTC, so on a Postgres whose `timezone` is east of UTC the rows read a day earlier and the test failed though the change was right; the literals now carry `+00`.
+
 ## [contrib/migrate 0.1.19] - 2026-12-07
 
 ### Fixed

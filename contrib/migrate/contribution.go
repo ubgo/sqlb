@@ -60,6 +60,19 @@ type Contribution struct {
 	// declares, before any owner, and the list is not part of the owner's
 	// state, so changing it needs no new Generation.
 	Requires []string
+	// After names owners this one is planned and applied after, beyond the
+	// owners its foreign keys reference and the tables it extends, which
+	// already come first: an owner whose statement reads or writes another
+	// owner's table (a data step that copies its rows into a library's
+	// table) names that owner, since a statement's tables are not read from
+	// its text, and the run otherwise orders such owners by name. Each name
+	// is the owner of another contribution of the run; validation refuses an
+	// empty name, the owner itself and an owner no contribution has, and two
+	// owners that must each come first (through After, foreign keys or
+	// extensions) are ErrOwnerCycle. Like Requires it is only checked and
+	// followed, not part of the owner's state, so changing it needs no new
+	// Generation.
+	After []string
 	// Migrations are the owner's hand-written migrations, run before its
 	// definitions, in their order, and recorded in the same ledger as
 	// Ledger.Apply records them: the bridge for a library moving from
