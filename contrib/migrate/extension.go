@@ -278,11 +278,11 @@ type extensionPhase struct {
 
 // extensionPlan plans the extension phase from what q sees: nothing, and no
 // read, when the application declares no extension.
-func (s *session) extensionPlan(ctx context.Context, q execQuerier) (extensionPhase, error) {
+func (s *session) extensionPlan(ctx context.Context, src source) (extensionPhase, error) {
 	if len(s.cfg.Extensions) == 0 {
 		return extensionPhase{}, nil
 	}
-	rows, err := s.ledger.applied(ctx, q)
+	rows, err := src.applied(ctx)
 	if err != nil {
 		return extensionPhase{}, err
 	}
@@ -292,7 +292,7 @@ func (s *session) extensionPlan(ctx context.Context, q execQuerier) (extensionPh
 			p.rows = append(p.rows, r)
 		}
 	}
-	live, err := catalog.Read(ctx, q, s.cfg.Dialect, nil)
+	live, err := src.read(ctx, nil)
 	if err != nil {
 		return extensionPhase{}, fmt.Errorf("migrate: reading the extensions: %w", err)
 	}
@@ -318,7 +318,7 @@ planning:
 	for {
 		var p extensionPhase
 		err := s.snapshot(ctx, func(q execQuerier) (err error) {
-			p, err = s.extensionPlan(ctx, q)
+			p, err = s.extensionPlan(ctx, s.live(q))
 			return err
 		})
 		if err != nil {
@@ -389,5 +389,5 @@ func (p extensionPhase) status() OwnerStatus {
 // for the app's rows, which belong to no contribution and so to no
 // generation, and gen for every other.
 func nullGeneration(k RowKind, gen int64) sql.NullInt64 {
-	return sql.NullInt64{Int64: gen, Valid: k != RowExtension}
+	return sql.NullInt64{Int64: gen, Valid: k != RowExtension && k != RowFile}
 }

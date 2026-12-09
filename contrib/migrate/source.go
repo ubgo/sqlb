@@ -1,0 +1,75 @@
+package migrate
+
+import (
+	"context"
+
+	"github.com/ubgo/sqlb/catalog"
+)
+
+// A plan reads six things: the ledger's rows, an owner's last recorded
+// state, the old ledgers Config.Legacy names, the catalogue of the tables it
+// compares, the owner's named enum types, and the engine's answers to what
+// text alone cannot judge. Auto,
+// PlanDB, Check and Inspect read them from the live database, inside the
+// snapshot session.snapshot opens; a versioned directory's diff reads them
+// from the state its files fold to (versioned.go), with no database at all.
+// Both go through source, so there is one planner and the two modes cannot
+// plan the same definitions differently.
+
+// source is what a plan reads.
+type source interface {
+	// applied is every ledger row, oldest first.
+	applied(ctx context.Context) ([]AppliedMigration, error)
+	// lastState is the owner's last state row: its encoding and generation,
+	// and whether there is one.
+	lastState(ctx context.Context, owner string) (text string, generation int64, found bool, err error)
+	// readLegacy is the old ledgers' rows.
+	readLegacy(ctx context.Context, legacy []LegacyLedger) ([]legacySource, error)
+	// read is the catalogue of the named tables (catalog.Read's contract).
+	read(ctx context.Context, names []string) (catalog.Snapshot, error)
+	// canonicalise is the engine's answers for o's tables against live.
+	canonicalise(ctx context.Context, o owned, live catalog.Snapshot) (canonical, error)
+	// enums is o's declared enum types as the database has them
+	// (catalog.Enums's contract); nil for an owner that declares none.
+	enums(ctx context.Context, o owned) (map[string]catalog.Enum, error)
+}
+
+// liveSource is a source reading the database through q, the run's
+// snapshot.
+type liveSource struct {
+	s *session
+	q execQuerier
+}
+
+// live is the source that reads the database through q.
+func (s *session) live(q execQuerier) source { return liveSource{s: s, q: q} }
+
+// applied reads the ledger's rows.
+func (l liveSource) applied(ctx context.Context) ([]AppliedMigration, error) {
+	return l.s.ledger.applied(ctx, l.q)
+}
+
+// lastState reads the owner's last state row.
+func (l liveSource) lastState(ctx context.Context, owner string) (string, int64, bool, error) {
+	return l.s.ledger.lastState(ctx, l.q, owner)
+}
+
+// readLegacy reads the old ledgers' rows.
+func (l liveSource) readLegacy(ctx context.Context, legacy []LegacyLedger) ([]legacySource, error) {
+	return l.s.ledger.readLegacy(ctx, l.q, legacy)
+}
+
+// read reads the catalogue.
+func (l liveSource) read(ctx context.Context, names []string) (catalog.Snapshot, error) {
+	return catalog.Read(ctx, l.q, l.s.cfg.Dialect, names)
+}
+
+// enums reads the owner's enum types.
+func (l liveSource) enums(ctx context.Context, o owned) (map[string]catalog.Enum, error) {
+	return readEnums(ctx, l.q, l.s.cfg.Dialect, o)
+}
+
+// canonicalise asks the engine.
+func (l liveSource) canonicalise(ctx context.Context, o owned, live catalog.Snapshot) (canonical, error) {
+	return canonicalise(ctx, l.q, l.s.cfg.Dialect, o, live)
+}

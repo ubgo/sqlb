@@ -1,0 +1,214 @@
+# Versioned mode: every change reviewed as a file
+
+Auto mode (`migrate.Auto`) reads the live database at start-up and applies what the definitions need. Versioned mode writes the same plan down first: a generated Go file per change set, reviewed in a pull request like any other code, checked in CI, and applied by a release job exactly as written. Use it when every change must be reviewed before production, when the production database is not reachable from the build, or when a DBA applies changes. It is the application's choice; a library never ships migration files, only its contribution.
+
+- [How it works](#how-it-works)
+- [Setup](#setup)
+- [The workflow](#the-workflow)
+- [The file](#the-file)
+- [What Up writes in the ledger](#what-up-writes-in-the-ledger)
+- [Two branches, one directory](#two-branches-one-directory)
+- [Moving between the modes](#moving-between-the-modes)
+- [A library's hand-written migrations](#a-librarys-hand-written-migrations)
+- [The Go API](#the-go-api)
+- [Reference](#reference)
+- [What versioned mode does not know](#what-versioned-mode-does-not-know)
+
+## How it works
+
+There is one planner. `migrate.Diff` folds the directory, in memory and with no database, to the state its files reach, and plans every contribution against it with the same code `Auto` plans against a live catalogue. The result is the next file: each change, hand-written migration, statement, Go step and extension `Auto` would apply to a database at that state, in the order `Auto` runs them, each with its SQL rendered now for the application's engine.
+
+Each owner's last operation in a file is its **state**: the canonical encoding of its definitions that `Auto` writes into its state row. Folding reads those state operations back into tables, so the fold is exactly what the planner said the changes lead to. `migrate.Up` then writes exactly the rows `Auto` writes, which is why switching modes needs nothing but a different call.
+
+A directory is for one engine and one application: `migrations/<UTC yyyymmddhhmmss>_<name>.go`, a generated `index.go` listing every file in version order, and `migrations.sum`.
+
+## Setup
+
+The definitions are the application's Go code, so the command line is the application's own binary (see [the command line](../../contrib/migrate/README.md#the-command-line)). Versioned mode adds one field: the compiled directory, the `Directory` variable the generated `index.go` declares. On the first `diff` the directory does not exist yet; start with an empty `migrate.Directory` and switch to the generated one once it is there.
+
+```go
+import (
+	"context"
+	"database/sql"
+	"os"
+
+	"github.com/ubgo/sqlb/contrib/migrate"
+	"github.com/ubgo/sqlb/contrib/migrate/cli"
+	"github.com/ubgo/sqlb/pg"
+)
+
+var (
+	contributions []migrate.Contribution
+	config        = migrate.Config{Dialect: pg.Dialect{}}
+	// directory is migrations.Directory once the first diff wrote it.
+	directory = migrate.Directory{}
+)
+
+func main() {
+	os.Exit(cli.Main(context.Background(), os.Args[1:], cli.Config{
+		Open:          func(url string) (*sql.DB, error) { return sql.Open("pgx", url) },
+		Contributions: contributions,
+		Migrate:       config,
+		Migrations:    &directory,
+		MigrationsDir: "migrations",
+	}))
+}
+```
+
+## The workflow
+
+```text
+$ go run ./cmd/migrate diff widgets_color
+wrote migrations/20261209143010_widgets_color.go (2 operations); build the binary again before the next command
+acme/widgets generation 2
+  table "widgets" column "color": add column, nullable
+    ALTER TABLE "widgets" ADD COLUMN "color" text
+```
+
+1. **Change a definition** and raise the owner's generation, as in auto mode.
+2. **`migrate diff <name>`** writes the next file, `index.go` and `migrations.sum`. A file with nothing to write is not written. The binary must be built again before the next command, because the directory is compiled into it; `diff`, `check` and `rebase` refuse a binary whose directory does not match `migrations.sum` on disk.
+3. **Review** the file in the pull request: it holds the SQL that will run.
+4. **`migrate check`** in CI, with no database. It fails when `migrations.sum` does not match the compiled files (a stale build, an edited file, a merge that kept both sides), when the directory is out of order or for another engine, when an operation names a Go step no contribution registers, when the definitions need something no file holds (exit 1: run `diff`), and when the newest file is not what `diff` writes now from the same definitions (exit 1: a sqlb upgrade renders it differently, or it was edited). Only the newest file is rendered again: every older one passed this gate when it was the newest, and SQL every database already ran must not fail CI for ever.
+5. **`migrate up`** in the release job applies the pending files in version order, each operation in its own transaction with its ledger row, under the migration lock. With the contributions given (the command line always gives them) it then plans them against the database as `Auto` would, and fails with exit 1 when that plan is not empty.
+
+| Command | What | Exit codes |
+|---|---|---|
+| `diff NAME [--baseline] [--dir DIR]` | write the next file, `index.go` and `migrations.sum` | 0 written or nothing to write, 2 refused |
+| `check [--dir DIR]` | the CI gate, no database | 0 ok, 1 pending or renders differently, 2 the directory or sum is wrong |
+| `up [--baseline VERSION] [--allow-out-of-order]` | apply the pending files | 0 done, 1 the database is not what the definitions declare once every file ran, 2 refused, 3 locked, 4 a database error |
+| `rebase VERSION [--dir DIR]` | write that file again after every other file, under a new version | 0 written, 2 refused |
+
+## The file
+
+```go
+// Code generated by sqlb migrate diff; DO NOT EDIT.
+
+package migrations
+
+import (
+	"github.com/ubgo/sqlb/contrib/migrate"
+	"github.com/ubgo/sqlb/ddl"
+)
+
+// m20261209143010 is the migration file 20261209143010_widgets_color.
+var m20261209143010 = migrate.File{
+	Version: "20261209143010",
+	Name:    "widgets_color",
+	Engine:  migrate.EnginePostgres,
+	Ops: []migrate.Op{
+		{
+			Owner:      "acme/widgets",
+			Row:        migrate.RowChange,
+			Kind:       migrate.ChangeAddColumn,
+			Object:     `table "widgets" column "color"`,
+			Table:      `"widgets"`,
+			Effect:     migrate.EffectAdditive,
+			Generation: 2,
+			Detail:     "add column, nullable",
+			SQL: ddl.Script{
+				{
+					SQL:           `ALTER TABLE "widgets" ADD COLUMN "color" text`,
+					Transactional: true,
+				},
+			},
+		},
+		{
+			Owner:      "acme/widgets",
+			Row:        migrate.RowState,
+			Generation: 2,
+			State:      "sqlb-def 1\n...",
+		},
+	},
+}
+```
+
+An `Op` is one ledger row a run would write, with everything `Up` needs to apply it: the statements with the flags the runner honours (`Transactional`, `OutsideTransaction`, `SkipIf`, `MustReturnNoRows`), the data checks that run first (`[]migrate.DataCheck`: duplicate keys before a unique index, orphan rows before a foreign key, rows a check refuses, NULLs before `SET NOT NULL`, values that do not convert before a type change, what references a SQLite table before it is dropped), and for a SQLite table rebuild the rebuild's own data (`migrate.Rebuild`). A Go step is stored as its owner, name and version; `Up` runs the function the contribution registers under them. Nothing is rendered at apply time, so a sqlb upgrade between review and deploy cannot change what runs.
+
+`migrations.sum` is a total line, then each file's name and hash, `h1:` and SHA-256 over every field of the compiled `File` (`File.Hash`, `Directory.Sum`):
+
+```text
+h1:0b1c...
+20261209110000_initial.go h1:9e3f...
+20261209143010_widgets_color.go h1:51aa...
+```
+
+## What Up writes in the ledger
+
+Every operation writes the row `Auto` writes for the same change: `change/<seq>`, `state/<seq>`, the migration's own name, `statement/<name>`, `step/<name>/<version>`, `extension/<name>`. Each file also has one row of kind `file` under the owner `app`, named `file/<version>`, its checksum the file's hash, its detail `file "<version>_<name>": <k> of <n> operations`. It is written in the transaction of the file's first operation and updated in each later one's, so a run stopped in the middle of a file (a data check refusing, a lock timeout, a crash) resumes after the last operation it counts. A file row is neither a migration row nor a breaking change row, so a release from before versioned mode never judges it.
+
+`Up` refuses:
+
+- **`ErrChecksumMismatch`**: a recorded file whose hash differs from the compiled one. A file is never edited once applied.
+- **`ErrNewerDatabase`**: the ledger records a file the directory does not have.
+- **`ErrOutOfOrder`**: a pending file older than the newest applied one, unless `--allow-out-of-order` (`UpOptions.AllowOutOfOrder`). Rebase it instead.
+- **`ErrNotClean`**: a first `up` (no file recorded) on a database that already holds a table the files create, unless the first file is a baseline the database already reached (below). `--baseline VERSION` (`UpOptions.Baseline`) records every file up to that version, every row written and no SQL run, on a database made by hand or by another tool whose tables are already what those files make.
+
+On MySQL a DDL statement commits on its own, before its row, as in auto mode; a crash between the two runs that operation again on resume, which fails loudly (a duplicate column) rather than doing something else.
+
+## Two branches, one directory
+
+Two branches that each add a file change the total line of `migrations.sum`, so git stops their merge there. After the merge, resolve `index.go` to list both files, build, and run `migrate rebase <version>` on the branch's file: it removes it, folds every other file (the target branch's), plans the definitions again and writes the result under a new version after every file, with the same name, rewriting `index.go` and the sum. When the other files already hold everything it made, the file is removed. Rebase a file only while no database has applied it; a database that did sees a file it does not have (`ErrNewerDatabase`).
+
+When the two branches changed different owners, the merged directory already folds to both, `check` passes without a rebase, and a database that applied one branch's file applies the other with `--allow-out-of-order`.
+
+## Moving between the modes
+
+**Auto to versioned.** Run `migrate diff initial --baseline` on an empty directory. It writes the whole current state as one file marked `Baseline`. `up` records that file without running it on every database whose ledger already holds the states it reaches (each one `Auto` brought to this release), runs it on a database without its tables (a new environment), and refuses any other database with `ErrNotClean`. Adopt old ledgers with `Auto` or `migrate.AdoptLedger` before the switch: versioned mode refuses `Config.Legacy`.
+
+**Versioned to auto.** Call `migrate.Auto` instead of `migrate.Up`. The file rows stay as history; every other row is what `Auto` reads.
+
+## A library's hand-written migrations
+
+A library moving off numbered migrations may still list `Contribution.Migrations`. `diff` copies every one the folded rows lack into the application's next file, with its owner, name and checksum, so its row matches the one `Auto` writes. What such a migration makes cannot be known without running it, so `diff` takes it to make the owner's definitions, which is the premise of a library's move. `up` checks it once every file has run: if the migration made other tables than the definitions declare, `up` fails with exit 1 and names the difference. Run `migrate apply` once to make it, then `diff`.
+
+## The Go API
+
+```go
+func Diff(ctx context.Context, cfg Config, dir Directory, opt DiffOptions, cs ...Contribution) (File, error)
+func CheckFiles(ctx context.Context, cfg Config, dir Directory, sum []byte, cs ...Contribution) error
+func Up(ctx context.Context, db *sql.DB, cfg Config, dir Directory, opt UpOptions, cs ...Contribution) (UpResult, error)
+func Rebase(ctx context.Context, cfg Config, dir Directory, version string, opt DiffOptions, cs ...Contribution) (File, error)
+func Fold(dir Directory) (State, error)
+
+func GenerateFile(f File, pkg string) ([]byte, error)
+func GenerateIndex(dir Directory, pkg string) ([]byte, error)
+func (f File) Hash() string
+func (dir Directory) Sum() []byte
+```
+
+`migrate.Diff` reads no database; a file with no operations means the directory holds every change. `migrate.DiffOptions` takes the file's `Name`, its time `Now` (moved to one second after the newest file when it is not later) and `Baseline`. `migrate.Up` takes `migrate.UpOptions` and returns `migrate.UpResult`: the files `Applied` and `Recorded`, the `Changes` it applied, and, under `Config.DryRun`, the files `Pending`.
+
+The engine tests climb six generations (a column added, an index and a check added, a column renamed, an index and a column dropped, a statement and a Go step) on SQLite, Postgres 17, Postgres 18 and MySQL 8.4, once with `Auto` and once with a file per generation and `Up`, and require the same columns, the same ledger rows (file rows aside) and nothing left for `Auto` after every step (`TestVersioned_UpIsAuto`); out-of-order and an edited file (`TestVersioned_OutOfOrder`), two branches merged and rebased (`TestVersioned_TwoBranchesMerge`), the baseline, `ErrNotClean` and `--baseline` (`TestVersioned_BaselineAndNotClean`), an interrupted file resumed (`TestVersioned_ResumesAfterAFailedOperation`), a library's migration copied (`TestVersioned_CopiesALibrarysMigrations`) and the command line (`TestCLI_UpOnEveryEngine`). `enginetest/versioneddir` is a generated directory the module compiles, held byte for byte to what `diff` writes.
+
+## Reference
+
+**`migrate.File`**: `Version`, `Name`, `Engine`, `Baseline`, `Ops`. **`migrate.Directory`**: `Engine` and `Files`, in version order. A `migrate.Op` mirrors the change it records: `Owner`, `Row` (`RowChange`, `RowMigration`, `RowStatement`, `RowStep`, `RowExtension`, `RowState`), `Kind` (a `ChangeKind`), `Object`, `Table`, `Effect`, `Generation`, `Detail`, `Rewrites`, `Name`, `Version`, `Replaces` (a row updated rather than inserted: an `OnChange` statement run again, an extension created again), `DoneBy` and `Text` (a `Once` statement a hand-written migration already did, recorded over its text without running), `Rows` (the operation only writes rows, so MySQL runs it in one transaction with its row), `CheckViews` (a SQLite drop after which every view must still prepare), `SQL`, `Checks`, `Rebuild` and `State`. `migrate.RowFile` is the kind of a file's own ledger row.
+
+**`migrate.Rebuild`**: a SQLite rebuild's `Table`, the `DeclaredIndexes` it builds from the declaration (every other index of the table is saved and created again) and the columns it `Loses` on purpose.
+
+**`migrate.DataCheck`** is one check a change runs before its statements, as data, of a closed `migrate.CheckKind`:
+
+| Kind | Refuses while | Fields read | Error |
+|---|---|---|---|
+| `CheckDuplicates` | two rows hold one key of a unique index | `Table`, `Name`, `Columns`, `Where` | `ErrDuplicateKeys` |
+| `CheckOrphans` | a row references nothing | `Table`, `Name`, `Columns`, `RefTable`, `RefColumns` | `ErrOrphanRows` |
+| `CheckViolations` | a row breaks a check | `Table`, `Name`, `Expr`, `Key` | `ErrCheckViolated` |
+| `CheckNulls` | the column holds a NULL, before `SET NOT NULL` | `Table`, `Column`, `Key` | `ErrColumnHoldsNull` |
+| `CheckConvertsPostgres` | a value is not valid input for the new type (`pg_input_is_valid`) | `Table`, `Column`, `Spelling` | `ErrValueDoesNotConvert` |
+| `CheckConvertsMySQL` | a value does not fit the new type, copied into a temporary column | `Table`, `Column`, `Spelling` | `ErrValueDoesNotConvert` |
+| `CheckConvertsSQLite` | a value does not survive a round trip through the new `Affinity` | `Table`, `Column`, `Affinity`, `Spelling` | `ErrValueDoesNotConvert` |
+| `CheckNotReferenced` | another table's foreign key references a table being dropped | `Table` | `ErrDropReferenced` |
+
+A check of no kind refuses its change with `ErrUnknownDataCheck` rather than letting it run unchecked.
+
+**`migrate.State`** is what `Fold` reads: `Files`, the number folded, and `Owners`, each a `migrate.FoldedOwner` with its `Owner`, `Generation`, the `Tables` it declares, the tables it `Extends` (only its columns and indexes) and its state's `Encoding`.
+
+**Errors**: `ErrOutOfOrder`, `ErrNotClean` and `ErrChecksumMismatch` from `Up`; `ErrBadDirectory` for a directory that is not as `Diff` writes one (a version or name of the wrong shape, files out of order or of another engine, a file with no operations, a state operation that does not read back, a sum that does not match); `ErrRendersDifferently` from `CheckFiles`; `ErrPending` from `CheckFiles` and from `Up`'s final check.
+
+## What versioned mode does not know
+
+`diff` reads no database, so three things `Auto` measures are not measured:
+
+- **Whether a Postgres column's default rewrites the table.** `Auto` probes it; `diff` marks every column added with a default as rewriting the table, "not measured". A plan says more than it must, never less.
+- **A table's row estimate**, which a drop's detail names in auto mode; a file's says it was planned without the database.
+- **What a hand-written migration makes**, taken to be the owner's definitions and checked by `up` afterwards.

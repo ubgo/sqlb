@@ -21,6 +21,14 @@
 //	prune   drop what one owner no longer contributes (migrate.PlanPrune, migrate.Prune),
 //	        after the operator types the owner's name
 //
+// and, for an application in versioned mode, which reviews every change as
+// a generated Go file before it reaches a database:
+//
+//	diff <name>       write the next migration file (migrate.Diff), index.go and migrations.sum
+//	check             the CI gate (migrate.CheckFiles), with no database
+//	up                apply the pending files (migrate.Up)
+//	rebase <version>  write a merged branch's file again after the target's files (migrate.Rebase)
+//
 // Adopting the old ledgers named in migrate.Config.Legacy needs no command
 // of its own: status lists the rows they would adopt (OwnerStatus.Adopting),
 // which is the adoption's dry run, and apply adopts them. The two ledger
@@ -71,6 +79,18 @@ type Config struct {
 	// --lock-timeout LockTimeout and --direct-url Direct; a flag not given
 	// leaves the field as the application set it.
 	Migrate migrate.Config
+	// Migrations is the application's versioned directory as it compiles it,
+	// the Directory variable of the generated index.go, which diff, check,
+	// up and rebase read; nil refuses those commands. diff and rebase write
+	// the next files to disk, and the binary must be built again before the
+	// next command reads them; diff, rebase and check refuse a binary whose
+	// directory does not match migrations.sum on disk.
+	Migrations *migrate.Directory
+	// MigrationsDir is where the directory's files are on disk, which diff
+	// and rebase write into and check reads migrations.sum from; empty is
+	// "migrations". --dir overrides it. The package name of a file written
+	// is index.go's when it exists, otherwise the directory's base name.
+	MigrationsDir string
 	// Stdout receives a command's output, text or JSON; nil is os.Stdout.
 	Stdout io.Writer
 	// Stderr receives usage and errors; nil is os.Stderr.
@@ -88,12 +108,15 @@ const (
 	// database to the definitions or found nothing to do, plan, sql and
 	// status printed what they read, drift found no difference, lint reported nothing it was not told
 	// to ignore, prune dropped what the operator confirmed or found nothing
-	// to drop.
+	// to drop, diff and rebase wrote their file or found nothing to write,
+	// check passed, up applied the pending files or found none.
 	ExitOK = 0
 	// ExitDifference is drift finding a difference, lint reporting a code
 	// not passed to --ignore, or status --strict
 	// finding an owner behind this release (changes pending) or ahead of it
-	// (the database newer). Legacy rows to adopt and statements to record
+	// (the database newer), or check finding definitions no file holds or a
+	// newest file that renders differently now, or up finding the database
+	// other than the definitions once every file ran. Legacy rows to adopt and statements to record
 	// without running are not behind: apply writes only their ledger rows,
 	// so status --strict judges a database as migrate.Check does.
 	ExitDifference = 1
@@ -197,6 +220,12 @@ commands:
   lint     print the plan's safety findings (SB codes); exit 1 on any not ignored
   prune    drop the tables one owner left behind, after you type the owner to confirm
 
+versioned mode (cli.Config.Migrations, the generated index.go's Directory):
+  diff NAME        write the next migration file, index.go and migrations.sum; rebuild before the next command
+  check            the CI gate, no database: the sum, the order, nothing left to diff, the newest file renders the same
+  up               apply the pending migration files, each operation with its ledger row
+  rebase VERSION   write that file again after every other file, under a new version (after a merge); rebuild after
+
 flags:
   --url URL              the database (default $DATABASE_URL)
   --direct-url URL       a connection without a transaction pooler, for CREATE INDEX CONCURRENTLY
@@ -216,10 +245,14 @@ flags:
                          repeatable, default every one (ledger split); the one to drop, required (ledger drop-source)
   --dry-run              print what would be written or dropped; nothing is (ledger split, ledger drop-source)
   --confirm TABLE        the table to drop, typed again; required unless --dry-run (ledger drop-source)
+  --dir DIR              the migration directory on disk (default the application's, or migrations) (diff, check, rebase)
+  --baseline             write the first file as a baseline for databases apply already brought to these definitions (diff)
+  --baseline VERSION     record every file up to VERSION without running it, on a database that records none (up)
+  --allow-out-of-order   apply a pending file older than the newest applied one (up)
 
 exit codes:
   0  done, or nothing to do
-  1  drift found a difference, lint a code not ignored, or status --strict found changes pending or an owner ahead
+  1  drift found a difference, lint a code not ignored, status --strict found changes pending or an owner ahead, check failed on pending changes or a file that renders differently, or up left the database other than the definitions
   2  refused: the command line, the definitions, the plan or the data, or a prune not confirmed; nothing of that owner changed;
      or drop-source found rows the ledger does not record, and dropped nothing
   3  locked: another process holds the migration lock, or a table's lock was not taken in time
@@ -242,6 +275,11 @@ type command struct {
 	// whether or not a contribution has it, and --drop-extensions; ignore
 	// reads --ignore.
 	prune, ignore bool
+	// versioned is a versioned-mode command, refused without
+	// Config.Migrations; noDB opens no database and reads no --url; arg
+	// names the one positional argument it takes, empty for none.
+	versioned, noDB bool
+	arg             string
 	// refuseOwner defines --owner only to refuse it with the reason: apply
 	// is always the whole application.
 	refuseOwner bool
@@ -259,6 +297,10 @@ var commands = []command{
 	{name: "ledger drop-source", format: true, lockWait: true, from: true, oneFrom: true, dryRun: true, confirm: true, run: runDropSource},
 	{name: "lint", format: true, owner: true, allow: true, ignore: true, run: runLint},
 	{name: "prune", prune: true, lockWait: true, lockTimeout: true, run: runPrune},
+	{name: "diff", versioned: true, noDB: true, arg: "NAME", allow: true, run: runDiff},
+	{name: "check", versioned: true, noDB: true, allow: true, run: runCheck},
+	{name: "up", versioned: true, lockWait: true, lockTimeout: true, run: runUp},
+	{name: "rebase", versioned: true, noDB: true, arg: "VERSION", allow: true, run: runRebase},
 }
 
 // commandNamed is the command called name.
@@ -290,6 +332,14 @@ type invocation struct {
 	dropExtensions bool
 	// ignore is lint's --ignore codes.
 	ignore []migrate.LintCode
+	// arg is the command's positional argument; dir is --dir or the
+	// configured directory; baseline and baselineVersion are diff's and
+	// up's --baseline; outOfOrder is --allow-out-of-order.
+	arg             string
+	dir             string
+	baseline        bool
+	baselineVersion string
+	outOfOrder      bool
 }
 
 // owners is a repeatable flag, --owner or --ignore: one value per use.
@@ -355,11 +405,39 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 	if cmd.confirm {
 		fs.StringVar(&confirm, "confirm", "", "")
 	}
+	inv.dir = cfg.MigrationsDir
+	if inv.dir == "" {
+		inv.dir = "migrations"
+	}
+	switch cmd.name {
+	case "diff":
+		fs.BoolVar(&inv.baseline, "baseline", false, "")
+		fs.StringVar(&inv.dir, "dir", inv.dir, "")
+	case "check", "rebase":
+		fs.StringVar(&inv.dir, "dir", inv.dir, "")
+	case "up":
+		fs.StringVar(&inv.baselineVersion, "baseline", "", "")
+		fs.BoolVar(&inv.outOfOrder, "allow-out-of-order", false, "")
+	}
+	if cmd.arg != "" && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		inv.arg, args = args[0], args[1:]
+	}
 	if err := fs.Parse(args); err != nil {
 		return invocation{}, err
 	}
-	if fs.NArg() > 0 {
+	if fs.NArg() > 0 && cmd.arg != "" && inv.arg == "" {
+		inv.arg = fs.Arg(0)
+		if fs.NArg() > 1 {
+			return invocation{}, fmt.Errorf("unexpected argument %q", fs.Arg(1))
+		}
+	} else if fs.NArg() > 0 {
 		return invocation{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if cmd.arg != "" && inv.arg == "" {
+		return invocation{}, fmt.Errorf("%s needs its %s", cmd.name, cmd.arg)
+	}
+	if cmd.versioned && cfg.Migrations == nil {
+		return invocation{}, errors.New("cli.Config.Migrations is nil; an application in versioned mode passes its migration directory's Directory")
 	}
 	if cmd.refuseOwner && len(only) > 0 {
 		return invocation{}, errors.New("--owner is refused on apply: an apply always runs every owner, because the ledger is judged as a whole")
@@ -393,6 +471,13 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 		inv.ignore = append(inv.ignore, migrate.LintCode(code))
 	}
 	inv.owners = only
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	inv.runConfig.AllowDrop = inv.runConfig.AllowDrop || allowDrop
+	inv.runConfig.AllowTypeChange = inv.runConfig.AllowTypeChange || allowTypeChange
+	if cmd.noDB {
+		return inv, nil
+	}
 	if cfg.Open == nil {
 		return invocation{}, errors.New("cli.Config.Open is nil; the application passes its driver's opener")
 	}
@@ -402,10 +487,6 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 	if inv.url == "" {
 		return invocation{}, errors.New("no database: pass --url or set DATABASE_URL")
 	}
-	given := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
-	inv.runConfig.AllowDrop = inv.runConfig.AllowDrop || allowDrop
-	inv.runConfig.AllowTypeChange = inv.runConfig.AllowTypeChange || allowTypeChange
 	if given["ledger-table"] {
 		inv.runConfig.Ledger.Table = *ledgerTable
 	}
@@ -445,6 +526,14 @@ func knownOwners(given []string, cfg Config) error {
 // run opens the databases, runs cmd and closes them, returning the exit
 // code; an error is printed to stderr and decides the code.
 func (inv invocation) run(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
+	if cmd.noDB {
+		code, err := cmd.run(ctx, nil, inv, stdout)
+		if err != nil {
+			say(stderr, "%v\n", err)
+			return exitCode(err)
+		}
+		return code
+	}
 	db, err := inv.cfg.Open(inv.url)
 	if err != nil {
 		say(stderr, "migrate %s: opening --url: %v\n", cmd.name, err)
@@ -478,6 +567,8 @@ func exitCode(err error) int {
 		return ExitOK
 	case errors.Is(err, migrate.ErrLocked), errors.Is(err, migrate.ErrLockTimeout):
 		return ExitLocked
+	case errors.Is(err, migrate.ErrPending), errors.Is(err, migrate.ErrRendersDifferently):
+		return ExitDifference
 	case slices.ContainsFunc(refusals, func(r error) bool { return errors.Is(err, r) }):
 		return ExitRefused
 	default:
@@ -494,4 +585,5 @@ var refusals = []error{
 	migrate.ErrNewerDatabase, migrate.ErrUnknownMigration, migrate.ErrChecksumMismatch, migrate.ErrPruneChanged,
 	migrate.ErrExtensionPrivilege, migrate.ErrLedgerSourceNotRecorded,
 	migrate.ErrColumnHoldsNull, migrate.ErrDuplicateKeys, migrate.ErrValueDoesNotConvert, migrate.ErrCheckFailed,
+	migrate.ErrOutOfOrder, migrate.ErrNotClean, migrate.ErrBadDirectory, errSumMismatch,
 }

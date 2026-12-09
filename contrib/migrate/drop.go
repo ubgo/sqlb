@@ -386,9 +386,16 @@ func (t dropTarget) change(d render.Dialect, lt catalog.Table) (change, error) {
 	}, nil
 }
 
+// estimateNotRead is the row estimate of a table a versioned diff planned
+// from its migration files, where no catalogue was read.
+const estimateNotRead = -2
+
 // rowsText is a table's estimated row count for a drop's detail.
 func rowsText(estimate int64) string {
-	if estimate < 0 {
+	switch {
+	case estimate == estimateNotRead:
+		return "no row estimate, planned from migration files without the database"
+	case estimate < 0:
 		return "no row estimate, the table was never analysed"
 	}
 	return fmt.Sprintf("about %d rows, estimated", estimate)
@@ -444,16 +451,16 @@ func (s *session) toDrop(owners []owned) []dropTarget {
 
 // dropPlan plans the drop phase for owners from what q sees: nothing unless
 // Config.AllowDrop is set and an owner retired something.
-func (s *session) dropPlan(ctx context.Context, q execQuerier, owners []owned) (dropPhase, error) {
+func (s *session) dropPlan(ctx context.Context, src source, owners []owned) (dropPhase, error) {
 	targets := s.toDrop(owners)
 	if len(targets) == 0 {
 		return dropPhase{}, nil
 	}
-	rows, err := s.ledger.applied(ctx, q)
+	rows, err := src.applied(ctx)
 	if err != nil {
 		return dropPhase{}, err
 	}
-	live, err := catalog.Read(ctx, q, s.cfg.Dialect, dropTables(targets))
+	live, err := src.read(ctx, dropTables(targets))
 	if err != nil {
 		return dropPhase{}, fmt.Errorf("migrate: reading the catalogue for the drops: %w", err)
 	}
@@ -489,7 +496,7 @@ planning:
 	for {
 		var p dropPhase
 		err := s.snapshot(ctx, func(q execQuerier) (err error) {
-			p, err = s.dropPlan(ctx, q, owners)
+			p, err = s.dropPlan(ctx, s.live(q), owners)
 			return err
 		})
 		if err != nil {

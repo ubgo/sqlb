@@ -374,7 +374,7 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 	defer s.close()
 	out := make([]OwnerStatus, 0, len(s.owners)+1)
 	err = s.snapshot(ctx, func(q execQuerier) error {
-		ext, err := s.extensionPlan(ctx, q)
+		ext, err := s.extensionPlan(ctx, s.live(q))
 		if err != nil {
 			return err
 		}
@@ -383,7 +383,7 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 		}
 		var plans []ownerPlan
 		for _, o := range s.owners {
-			p, err := s.plan(ctx, q, o)
+			p, err := s.plan(ctx, s.live(q), o)
 			if err != nil {
 				return err
 			}
@@ -394,7 +394,7 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 			// Auto would stop before its drops.
 			return nil
 		}
-		drops, err := s.dropPlan(ctx, q, current(plans))
+		drops, err := s.dropPlan(ctx, s.live(q), current(plans))
 		if err != nil {
 			return err
 		}
@@ -433,6 +433,22 @@ func open(ctx context.Context, db *sql.DB, cfg Config, cs []Contribution) (*sess
 	if db == nil {
 		return nil, errNoDatabase
 	}
+	s, err := prepare(cfg, cs)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := s.ledger.pinConn(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("migrate: a connection for the run: %w", err)
+	}
+	s.conn, s.runner = conn, newRunner(s.ledger, conn, cfg)
+	return s, nil
+}
+
+// prepare validates cs for cfg, orders the owners by their foreign keys and
+// builds the ledger Config names: a session with no connection, which plans
+// from any source and applies nothing until open pins one.
+func prepare(cfg Config, cs []Contribution) (*session, error) {
 	if !cfg.Newer.valid() {
 		return nil, fmt.Errorf("%w: %d", errUnknownNewerPolicy, cfg.Newer)
 	}
@@ -461,12 +477,8 @@ func open(ctx context.Context, db *sql.DB, cfg Config, cs []Contribution) (*sess
 	if err := validLegacy(cfg.Legacy, l, owners); err != nil {
 		return nil, err
 	}
-	conn, err := l.pinConn(ctx, db)
-	if err != nil {
-		return nil, fmt.Errorf("migrate: a connection for the run: %w", err)
-	}
 	cl, _ := claimsOf(owners)
-	return &session{cfg: cfg, ledger: l, owners: owners, refs: referencesOf(owners), claims: cl, conn: conn, runner: newRunner(l, conn, cfg), report: reporter{cfg.Report}}, nil
+	return &session{cfg: cfg, ledger: l, owners: owners, refs: referencesOf(owners), claims: cl, report: reporter{cfg.Report}}, nil
 }
 
 // validLegacy refuses an entry of Config.Legacy AdoptLedger would refuse,
@@ -562,7 +574,7 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 		for {
 			var p ownerPlan
 			err := s.snapshot(ctx, func(q execQuerier) (err error) {
-				p, err = s.plan(ctx, q, o)
+				p, err = s.plan(ctx, s.live(q), o)
 				return err
 			})
 			if err != nil {
@@ -700,28 +712,34 @@ type runPlan struct {
 func (s *session) plans(ctx context.Context) (runPlan, error) {
 	var rp runPlan
 	err := s.snapshot(ctx, func(q execQuerier) (err error) {
-		if rp.extensions, err = s.extensionPlan(ctx, q); err != nil {
-			return err
-		}
-		if rp.extensions.stop != nil {
-			return rp.extensions.stop
-		}
-		for _, o := range s.owners {
-			p, err := s.plan(ctx, q, o)
-			if err != nil {
-				return err
-			}
-			rp.owners = append(rp.owners, p)
-			if p.stop != nil {
-				return p.stop
-			}
-		}
-		if rp.drops, err = s.dropPlan(ctx, q, current(rp.owners)); err != nil {
-			return err
-		}
-		return rp.drops.stop
+		rp, err = s.planAll(ctx, s.live(q))
+		return err
 	})
 	return rp, err
+}
+
+// planAll is plans reading from src.
+func (s *session) planAll(ctx context.Context, src source) (rp runPlan, err error) {
+	if rp.extensions, err = s.extensionPlan(ctx, src); err != nil {
+		return rp, err
+	}
+	if rp.extensions.stop != nil {
+		return rp, rp.extensions.stop
+	}
+	for _, o := range s.owners {
+		p, err := s.plan(ctx, src, o)
+		if err != nil {
+			return rp, err
+		}
+		rp.owners = append(rp.owners, p)
+		if p.stop != nil {
+			return rp, p.stop
+		}
+	}
+	if rp.drops, err = s.dropPlan(ctx, src, current(rp.owners)); err != nil {
+		return rp, err
+	}
+	return rp, rp.drops.stop
 }
 
 // snapshot runs fn with what a plan reads from: on Postgres a REPEATABLE
@@ -836,6 +854,10 @@ type ownerPlan struct {
 	// migrations and before changes, which were planned as the catalogue
 	// will read once they ran.
 	renames []change
+	// renamed is the catalogue of the owner's tables as it reads once its
+	// renames ran, which a versioned diff folds in before it plans the
+	// owner again.
+	renamed catalog.Snapshot
 	// changes are the diff's changes, then the owner's statements and steps
 	// that must run, in the order written, then the owner's state row when
 	// its definitions or its generation moved since the last one.
@@ -851,9 +873,9 @@ type ownerPlan struct {
 
 // plan plans owner o from the ledger and the catalogue as q sees them, the
 // snapshot session.snapshot opened.
-func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, error) {
-	owner, d := o.c.Owner, s.cfg.Dialect
-	rows, err := s.ledger.applied(ctx, q)
+func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, error) {
+	owner := o.c.Owner
+	rows, err := src.applied(ctx)
 	if err != nil {
 		return ownerPlan{}, err
 	}
@@ -872,7 +894,7 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	// sources is the owner's legacy ledgers as q reads them.
 	var sources []legacySource
 	if legacy := s.legacy(o); len(legacy) > 0 {
-		sources, err = s.ledger.readLegacy(ctx, q, legacy)
+		sources, err = src.readLegacy(ctx, legacy)
 		if err != nil {
 			return ownerPlan{}, err
 		}
@@ -947,7 +969,7 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 		}
 	}
 
-	text, gen, hasState, err := s.ledger.lastState(ctx, q, owner)
+	text, gen, hasState, err := src.lastState(ctx, owner)
 	if err != nil {
 		return ownerPlan{}, err
 	}
@@ -959,16 +981,17 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("%w (owner %s)", err, owner)
 	}
-	live, err := catalog.Read(ctx, q, d, liveNames(o, h))
+	live, err := src.read(ctx, liveNames(o, h))
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("migrate: %s: reading the catalogue: %w", owner, err)
 	}
 	renames := planRenames(o, live, h, s.refs, s.cfg)
+	p.renamed = renames.after
 	// The owner compares only what is its own on a table another owner
 	// extends, or on one it extends (claims.view).
-	o.shared = sharedTables(render.DialectName(d), s.owners, o, renames.after)
+	o.shared = sharedTables(render.DialectName(s.cfg.Dialect), s.owners, o, renames.after)
 	renames.after = s.claims.view(o, renames.after)
-	canon, err := canonicalise(ctx, q, d, o, renames.after)
+	canon, err := src.canonicalise(ctx, o, renames.after)
 	if err != nil {
 		return ownerPlan{}, err
 	}
@@ -977,7 +1000,7 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 	// The owner's enums come before its table changes, each committed on
 	// its own, since a table, a column or a default may use a type or a
 	// label they make.
-	liveEnums, err := readEnums(ctx, q, d, o)
+	liveEnums, err := src.enums(ctx, o)
 	if err != nil {
 		return ownerPlan{}, err
 	}
@@ -1014,7 +1037,7 @@ func (s *session) plan(ctx context.Context, q execQuerier, o owned) (ownerPlan, 
 			return ownerPlan{}, err
 		}
 	}
-	state, err := stateChange(d, o.c)
+	state, err := stateChange(s.cfg.Dialect, o.c)
 	if err != nil {
 		return ownerPlan{}, err
 	}

@@ -1,11 +1,9 @@
 package migrate
 
 import (
-	"context"
 	"errors"
 	"time"
 
-	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
 )
 
@@ -53,7 +51,7 @@ type change struct {
 	// returning an error: a unique index on a column holding duplicates, a
 	// narrowing over values that do not fit. It runs where the statements do,
 	// so what it read is what they change.
-	check func(ctx context.Context, q sqlb.DBTX) error
+	check checks
 	// rewrites is true when the engine rewrites the whole table to make
 	// the change, holding its strongest lock throughout, which a plan says
 	// beside the change; detail says why.
@@ -80,6 +78,10 @@ type change struct {
 	// below the declared one, or a SQLite drop's check that every view still
 	// prepares, each of which fails the change; nil for every other kind.
 	step StepFunc
+	// checkViews is true when step is viewsPrepare, a SQLite drop's check
+	// that every view still prepares: what a versioned file records in
+	// place of the function.
+	checkViews bool
 	// replaces is true for an OnChange statement that ran before and runs
 	// again, and for an extension created before and dropped since: its row
 	// exists, and is updated rather than inserted, since the row is named by
@@ -94,6 +96,9 @@ type change struct {
 	// its row is checksummed over though it does not run; nil for every
 	// other change.
 	text ddl.Script
+	// file is the versioned file the change is an operation of, whose row
+	// the runner writes beside the change's own; nil in auto mode.
+	file *fileProgress
 	// rows is true when the change only writes rows, a Go step or a
 	// statement of Write scripts. MySQL runs every other change alone,
 	// because it commits DDL implicitly, but such a change it rolls back, so

@@ -164,9 +164,10 @@ func failQuery(match string, q fakeQuery) func(pinned, direct *faultDB, c *plann
 	}
 }
 
-// refuse is a change's check that refuses it.
+// refuse is a change's check that refuses it: a check of no kind, which
+// refuses rather than passes.
 func refuse(_, _ *faultDB, c *plannedChange) {
-	c.check = func(context.Context, sqlb.DBTX) error { return errBoom }
+	c.check = checks{{}}
 }
 
 // plannedChange is a change with where the ledger stood when it was
@@ -237,7 +238,7 @@ func TestChangeRunner_InOneTransactionRollsBackOnEveryFailure(t *testing.T) {
 			pinned: "BEGIN | try-xact-lock | read-ledger | ROLLBACK"},
 		{name: "setting lock_timeout fails", edit: failExec("set_config", errBoom), want: errBoom,
 			pinned: "BEGIN | try-xact-lock | read-ledger | ROLLBACK"},
-		{name: "the check refuses", edit: refuse, want: errBoom, pinned: before + " | ROLLBACK"},
+		{name: "the check refuses", edit: refuse, want: ErrUnknownDataCheck, pinned: before + " | ROLLBACK"},
 		{name: "a statement fails", edit: failExec("ALTER", errBoom), want: errBoom, pinned: before + " | ROLLBACK", says: "ALTER A"},
 		{name: "the row fails", edit: failExec("INSERT INTO", errBoom), want: errBoom, pinned: before + " | ALTER A | ROLLBACK"},
 		{name: "COMMIT fails", edit: func(p, _ *faultDB, _ *plannedChange) { p.commitErr = errBoom }, want: errBoom,
@@ -286,7 +287,7 @@ func TestChangeRunner_AloneReleasesEverythingOnEveryFailure(t *testing.T) {
 			onDial: "try-session-lock | read-ledger | unlock"},
 		{name: "setting lock_timeout fails", direct: true, edit: failExec("set_config", errBoom), want: errBoom,
 			onDial: "try-session-lock | read-ledger | unlock"},
-		{name: "the check refuses", direct: true, edit: refuse, want: errBoom, onDial: locked + " | " + after},
+		{name: "the check refuses", direct: true, edit: refuse, want: ErrUnknownDataCheck, onDial: locked + " | " + after},
 		{name: "the statement fails", direct: true, edit: failExec("CREATE INDEX", errBoom), want: errBoom, onDial: locked + " | " + after},
 		{name: "the row's BEGIN fails", direct: true, edit: func(_, d *faultDB, _ *plannedChange) { d.beginErr = errBoom }, want: errBoom,
 			onDial: locked + " | CREATE INDEX CONCURRENTLY widgets_note | " + after},

@@ -1,14 +1,12 @@
 package migrate
 
 import (
-	"context"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/render"
 )
@@ -30,7 +28,7 @@ func lintCombos(k ChangeKind) []change {
 						effect: effect, generation: 2, detail: k.String(), rewrites: rewrites,
 						script: ddl.Script{{SQL: "x", Transactional: tx}}}
 					if check {
-						c.check = func(context.Context, sqlb.DBTX) error { return nil }
+						c.check = checks{{Kind: CheckNulls, Table: "t", Column: "c"}}
 					}
 					out = append(out, c)
 				}

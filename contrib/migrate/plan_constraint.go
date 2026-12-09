@@ -165,12 +165,12 @@ func (p *planner) validateConstraint(c constraintChange, table sqlb.Table, why s
 
 // rowsCheck is the check of the rows c's constraint would refuse, run in the
 // change's transaction before its statements.
-func (p *planner) rowsCheck(c constraintChange) func(context.Context, sqlb.DBTX) error {
-	d, table := p.cfg.Dialect, tableRef(c.t.desc).Qualified(p.cfg.Dialect)
+func (p *planner) rowsCheck(c constraintChange) checks {
+	table := tableRef(c.t.desc).Qualified(p.cfg.Dialect)
 	if c.fk != nil {
-		return orphansCheck(d, table, *c.fk)
+		return orphansCheck(table, *c.fk)
 	}
-	return violationsCheck(d, table, c.t.desc.PrimaryKey, *c.check)
+	return violationsCheck(table, c.t.desc.PrimaryKey, *c.check)
 }
 
 // postgresConstraint is one foreign key or check of a Postgres table as its
@@ -242,24 +242,6 @@ func orphansQuery(d render.Dialect, table string, fk schema.ForeignKey) string {
 		" AND NOT EXISTS (SELECT 1 FROM " + ref + " AS " + parent + " WHERE " + strings.Join(match, " AND ") + ") LIMIT 1"
 }
 
-// orphansCheck is the check of a change that adds or validates the foreign
-// key fk on table: ErrOrphanRows naming one row's key when a row references
-// nothing.
-func orphansCheck(d render.Dialect, table string, fk schema.ForeignKey) func(context.Context, sqlb.DBTX) error {
-	query := orphansQuery(d, table, fk)
-	return func(ctx context.Context, q sqlb.DBTX) error {
-		values, found, err := firstRow(ctx, q, query, len(fk.Columns))
-		if err != nil {
-			return fmt.Errorf("checking %s for rows foreign key %q refuses: %w", table, fk.Name, err)
-		}
-		if !found {
-			return nil
-		}
-		return fmt.Errorf("%w: foreign key %q on %s: a row holds (%s) = (%s), which %s%s does not have; delete or change such rows, or add the rows they reference, then run again",
-			ErrOrphanRows, fk.Name, table, strings.Join(fk.Columns, ", "), quoteEach(values), fk.RefTable, cols(fk.RefColumns))
-	}
-}
-
 // violationsQuery finds one row of table the check's predicate is false for,
 // named by its primary key as one row value written as text, (7) or
 // (7,"a b"), or by its ctid, (0,3), when the table has no primary key, so the
@@ -292,27 +274,6 @@ func violationsQuery(d render.Dialect, table string, key []string, check schema.
 		id = "CAST(ROW(" + strings.Join(quoted, ", ") + ") AS text)"
 	}
 	return "SELECT " + id + " FROM " + table + " WHERE NOT (" + check.Expr + ") LIMIT 1"
-}
-
-// violationsCheck is the check of a change that adds or validates check on
-// table, whose primary key is key: ErrCheckViolated naming one row the
-// predicate is false for.
-func violationsCheck(d render.Dialect, table string, key []string, check schema.Check) func(context.Context, sqlb.DBTX) error {
-	query := violationsQuery(d, table, key, check)
-	return func(ctx context.Context, q sqlb.DBTX) error {
-		values, found, err := firstRow(ctx, q, query, 1)
-		if err != nil {
-			return fmt.Errorf("checking %s for rows check %q refuses: %w", table, check.Name, err)
-		}
-		if !found {
-			return nil
-		}
-		row := "the row at " + physicalRowID(d) + " " + values[0]
-		if len(key) > 0 {
-			row = "the row with " + cols(key) + " = " + values[0]
-		}
-		return fmt.Errorf("%w: check %q on %s: %s breaks %s; change such rows, then run again", ErrCheckViolated, check.Name, table, row, check.Expr)
-	}
 }
 
 // physicalRowID is the column that names a row of a table with no primary

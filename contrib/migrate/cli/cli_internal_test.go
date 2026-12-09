@@ -7,6 +7,9 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,6 +57,8 @@ type harness struct {
 	opened       []string
 	stdout       bytes.Buffer
 	stderr       bytes.Buffer
+	// dir is Config.MigrationsDir; empty is the default.
+	dir string
 }
 
 // config is the Config Main runs with: widgets on Postgres, and an Open
@@ -67,13 +72,16 @@ func (h *harness) config() Config {
 		},
 		Contributions: []migrate.Contribution{widgets()},
 		Migrate:       migrate.Config{Dialect: pg.Dialect{}},
+		Migrations:    &migrate.Directory{},
+		MigrationsDir: h.dir,
 		Stdout:        &h.stdout, Stderr: &h.stderr,
 	}
 }
 
-// commandLine is c's command line up to its flags, with the flags it cannot
-// run without: the words of its name, for ledger drop-source the table and
-// its confirmation, and for prune the owner.
+// commandLine is c's command line up to its flags, with the flags and the
+// argument it cannot run without: the words of its name, for ledger
+// drop-source the table and its confirmation, for prune the owner, and a
+// versioned command's positional argument.
 func commandLine(c command) []string {
 	args := strings.Fields(c.name)
 	if c.oneFrom {
@@ -81,6 +89,12 @@ func commandLine(c command) []string {
 	}
 	if c.prune {
 		args = append(args, "--owner", "acme/search")
+	}
+	switch c.arg {
+	case "NAME":
+		args = append(args, "next")
+	case "VERSION":
+		args = append(args, "20261209100000")
 	}
 	return args
 }
@@ -169,10 +183,16 @@ func TestMain_Help(t *testing.T) {
 // --direct-url names.
 func TestMain_ADatabaseThatCannotBeReachedIsExitDatabase(t *testing.T) {
 	for _, c := range commands {
+		if c.noDB {
+			// diff, check and rebase read no database.
+			continue
+		}
 		t.Run(c.name, func(t *testing.T) {
 			var h harness
 			cfg := h.config()
-			cfg.Migrate.Legacy = []migrate.LegacyLedger{{Table: "old_migrations", Owner: "acme/widgets"}}
+			if c.from {
+				cfg.Migrate.Legacy = []migrate.LegacyLedger{{Table: "old_migrations", Owner: "acme/widgets"}}
+			}
 			code := Main(t.Context(), append(commandLine(c), "--url", "postgres://db/shop", "--direct-url", "postgres://direct/shop"), cfg)
 			if code != ExitDatabase || !strings.Contains(h.stderr.String(), errNoServer.Error()) || h.tries.Load() == 0 {
 				t.Errorf("exit %d after %d tries, stderr %q", code, h.tries.Load(), h.stderr.String())
@@ -207,13 +227,18 @@ func TestMain_ADatabaseThatCannotBeReachedIsExitDatabase(t *testing.T) {
 // is theirs.
 func TestMain_AnInvalidContributionIsRefused(t *testing.T) {
 	for _, c := range commands {
-		if c.from {
+		if c.from || c.name == "rebase" {
+			// rebase refuses a version the directory lacks first.
 			continue
 		}
-		var h harness
+		h := harness{dir: t.TempDir()}
 		cfg := h.config()
 		cfg.Contributions = []migrate.Contribution{{Owner: "app", Generation: 1}}
-		code := Main(t.Context(), append(commandLine(c), "--url", "x"), cfg)
+		rest := []string{"--url", "x"}
+		if c.noDB {
+			rest = nil
+		}
+		code := Main(t.Context(), append(commandLine(c), rest...), cfg)
 		if code != ExitRefused || !strings.Contains(h.stderr.String(), "migrate: refused") || h.tries.Load() > 0 {
 			t.Errorf("%s: exit %d, stderr %q, %d tries", c.name, code, h.stderr.String(), h.tries.Load())
 		}
@@ -525,5 +550,110 @@ func TestMain_PruneAndLintFlags(t *testing.T) {
 	var h harness
 	if code := Main(t.Context(), []string{"lint", "--url", "x", "--ignore", "SB101", "--ignore", "SB402"}, h.config()); code != ExitDatabase || h.tries.Load() == 0 {
 		t.Errorf("known codes: exit %d, stderr %q", code, h.stderr.String())
+	}
+}
+
+// widgetsAt is widgets at gen, a nullable note added from generation 2.
+func widgetsAt(gen int) migrate.Contribution {
+	t := sqlb.Table{Name: "widgets"}
+	id := sqlb.Col[int64](t, "id")
+	cols := []ddl.ColumnSpec{ddl.Column(id)}
+	if gen >= 2 {
+		cols = append(cols, ddl.Column(sqlb.Col[*string](t, "note")))
+	}
+	return migrate.Contribution{Owner: "acme/widgets", Generation: gen, Tables: []migrate.Table{pg.CreateTable(t).Columns(cols).Clause(pg.PrimaryKey(id))}}
+}
+
+// rebuilt is the directory a binary built from dir's files on disk would
+// compile: each file Diff wrote, read back by planning it again at the time
+// its version names, which gives the same value.
+func rebuilt(t *testing.T, dir string, cs ...[]migrate.Contribution) *migrate.Directory {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".go") && e.Name() != "index.go" {
+			names = append(names, e.Name())
+		}
+	}
+	d := &migrate.Directory{Engine: migrate.EnginePostgres}
+	for i, n := range names {
+		version, name, _ := strings.Cut(strings.TrimSuffix(n, ".go"), "_")
+		at, err := time.Parse("20060102150405", version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := migrate.Diff(t.Context(), migrate.Config{Dialect: pg.Dialect{}}, *d, migrate.DiffOptions{Name: name, Now: at}, cs[i]...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Files = append(d.Files, f)
+	}
+	return d
+}
+
+// TestMain_VersionedCommands runs diff, check and rebase as a developer
+// does, rebuilding between them: diff writes a file, index.go and the sum;
+// check refuses a binary built before it and passes once rebuilt; check
+// fails with exit 1 on definitions no file holds; diff with nothing to write
+// says so.
+func TestMain_VersionedCommands(t *testing.T) {
+	h := harness{dir: filepath.Join(t.TempDir(), "migrations")}
+	cfg := h.config()
+	cfg.Contributions = []migrate.Contribution{widgetsAt(1)}
+	if code := Main(t.Context(), []string{"diff", "initial"}, cfg); code != ExitOK || !strings.Contains(h.stdout.String(), "wrote ") {
+		t.Fatalf("diff: exit %d, stdout %q, stderr %q", code, h.stdout.String(), h.stderr.String())
+	}
+	for _, f := range []string{"index.go", "migrations.sum"} {
+		if _, err := os.Stat(filepath.Join(h.dir, f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx, _ := os.ReadFile(filepath.Join(h.dir, "index.go"))
+	if !strings.Contains(string(idx), "package migrations") {
+		t.Fatalf("index.go:\n%s", idx)
+	}
+	h.stdout.Reset()
+	if code := Main(t.Context(), []string{"check"}, cfg); code != ExitRefused || !strings.Contains(h.stderr.String(), "does not match the compiled files") {
+		t.Fatalf("check before the rebuild: exit %d, stderr %q", code, h.stderr.String())
+	}
+	h.stderr.Reset()
+	cfg.Migrations = rebuilt(t, h.dir, []migrate.Contribution{widgetsAt(1)})
+	if code := Main(t.Context(), []string{"check"}, cfg); code != ExitOK || !strings.Contains(h.stdout.String(), "ok: 1 migration files") {
+		t.Fatalf("check after the rebuild: exit %d, stdout %q, stderr %q", code, h.stdout.String(), h.stderr.String())
+	}
+	h.stdout.Reset()
+	if code := Main(t.Context(), []string{"diff", "again"}, cfg); code != ExitOK || !strings.Contains(h.stdout.String(), "nothing to write") {
+		t.Fatalf("diff with nothing new: exit %d, stdout %q, stderr %q", code, h.stdout.String(), h.stderr.String())
+	}
+	cfg.Contributions = []migrate.Contribution{widgetsAt(2)}
+	if code := Main(t.Context(), []string{"check"}, cfg); code != ExitDifference || !strings.Contains(h.stderr.String(), `column "note"`) {
+		t.Fatalf("check with definitions ahead: exit %d, stderr %q", code, h.stderr.String())
+	}
+	h.stdout.Reset()
+	if code := Main(t.Context(), []string{"diff", "note", "--dir", h.dir}, cfg); code != ExitOK || !strings.Contains(h.stdout.String(), "add column") {
+		t.Fatalf("diff note: exit %d, stdout %q, stderr %q", code, h.stdout.String(), h.stderr.String())
+	}
+	cfg.Migrations = rebuilt(t, h.dir, []migrate.Contribution{widgetsAt(1)}, []migrate.Contribution{widgetsAt(2)})
+	h.stdout.Reset()
+	if code := Main(t.Context(), []string{"rebase", cfg.Migrations.Files[1].Version}, cfg); code != ExitOK || !strings.Contains(h.stdout.String(), "rebased ") {
+		t.Fatalf("rebase: exit %d, stdout %q, stderr %q", code, h.stdout.String(), h.stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, cfg.Migrations.Files[1].Version+"_note.go")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the rebased file's old version is still on disk: %v", err)
+	}
+	after := rebuilt(t, h.dir, []migrate.Contribution{widgetsAt(1)}, []migrate.Contribution{widgetsAt(2)})
+	if len(after.Files) != 2 || after.Files[1].Name != "note" || after.Files[1].Version <= cfg.Migrations.Files[1].Version {
+		t.Fatalf("after the rebase: %+v", after.Files)
+	}
+	sum, _ := os.ReadFile(filepath.Join(h.dir, "migrations.sum"))
+	if !bytes.Equal(sum, after.Sum()) {
+		t.Fatalf("migrations.sum after the rebase:\n%s\nwant:\n%s", sum, after.Sum())
+	}
+	if code := Main(t.Context(), []string{"up"}, Config{Migrate: cfg.Migrate, Stderr: io.Discard}); code != ExitRefused {
+		t.Fatalf("up without Migrations: exit %d", code)
 	}
 }

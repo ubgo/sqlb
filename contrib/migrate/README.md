@@ -12,6 +12,7 @@ It exists as much to prove that `schema` carries its weight as to be used. A sch
 
 - [Example](#example)
 - [Auto mode](#auto-mode)
+- [Versioned mode](#versioned-mode)
 - [Moving from numbered migrations](#moving-from-numbered-migrations)
 - [Start-up gate](#start-up-gate)
 - [The command line](#the-command-line)
@@ -167,6 +168,10 @@ The ledger's own API (`Ledger.Apply`, `Adopt`, `Script`, `Applied`) stays for an
 
 The generation rule, the fingerprint check, the unknown-migration rule, the state row written only when the state moved, and the replan after hand-written migrations were each broken with the package still compiling, and each failed a named test.
 
+## Versioned mode
+
+Versioned mode is auto mode's plan written down: `migrate.Diff` plans the contributions against the state a directory of generated Go files reaches, folded in memory with no database, and writes the next file, each operation with its SQL rendered now; `migrate.CheckFiles` is the CI gate; `migrate.Up` applies the pending files as written, each operation in its own transaction with the ledger row `Auto` writes for it, and a row of kind `file` counting its progress; `migrate.Rebase` writes a merged branch's file again after the target's. There is one planner, and `Up` writes the rows `Auto` writes, so switching between the modes needs nothing but a different call; the engine tests require the two to leave the same tables and ledger after every generation on every engine. The guide is [Versioned mode](../../docs/migrate/versioned.md).
+
 ## Moving from numbered migrations
 
 A library used by applications it does not control has more to do than a module of one application: owners per instance, the `Legacy` entries and ledger it hands the application, the lock during the switch, plugins and its own start-up gate. [Moving a library onto auto mode](../../docs/migrate/moving-a-library.md) is that move, written from five libraries that made it; this section and [Moving from numbered migrations](../../docs/moving-from-numbered-migrations.md) are the mechanics both share.
@@ -300,6 +305,10 @@ func main() {
 | `ledger drop-source` | the legacy ledger table it dropped and how many rows it held, every one recorded in the ledger; with `--dry-run`, what it would drop | `DropLedgerSource` |
 | `lint` | the plan's safety findings, one line each under sqlb's codes (SB1xx destructive, SB2xx data-checked, SB3xx breaking for older releases, SB4xx long lock); exit 1 on any code not passed to `--ignore` ([Lint](#lint)) | `Lint` |
 | `prune` | what one owner left behind and what is kept and why, then, once the operator types the owner's name, the tables it dropped ([Pruning](#pruning-an-owners-leftovers)) | `PlanPrune`, `Prune` |
+| `diff NAME` | writes the next versioned file, `index.go` and `migrations.sum` (needs `cli.Config.Migrations`); no database | `Diff` |
+| `check` | the versioned CI gate; no database | `CheckFiles` |
+| `up` | applies the pending versioned files, naming each one applied or recorded | `Up` |
+| `rebase VERSION` | writes that versioned file again after every other file, under a new version; no database | `Rebase` |
 
 There is no `ledger merge` command: the old ledgers are named in `Config.Legacy`, `status` lists the rows they would adopt (`OwnerStatus.Adopting`, the adoption's dry run) and `apply` adopts them ([Moving from numbered migrations](#moving-from-numbered-migrations)). `ledger split` and `ledger drop-source` are the way back from that adoption and its end, in [After adoption: the way back and its end](../../docs/migrate/after-adoption.md):
 
@@ -335,6 +344,10 @@ Each command plans with every contribution. `--owner` only filters what is print
 | `--from TABLE` | `ledger split`, `ledger drop-source` | a legacy ledger table an entry of `Config.Legacy` names, spelt as `AdoptedRow.From` spells it (`schema.table` when the entry names a schema); repeatable for `ledger split`, which writes every one without it; exactly one for `ledger drop-source` |
 | `--dry-run` | `ledger split`, `ledger drop-source` | `Config.DryRun`: print what would be written or dropped; nothing is, and no lock is taken |
 | `--confirm TABLE` | `ledger drop-source` | the table to drop, typed again; without it, or with another name, nothing is dropped and the exit is 2 (not needed with `--dry-run`) |
+| `--dir DIR` | `diff`, `check`, `rebase` | the versioned directory on disk; `cli.Config.MigrationsDir`, or `migrations` |
+| `--baseline` | `diff` | writes the first file as a baseline for databases `apply` already brought to these definitions |
+| `--baseline VERSION` | `up` | `UpOptions.Baseline`: records every file up to `VERSION` without running it, on a database that records no file |
+| `--allow-out-of-order` | `up` | `UpOptions.AllowOutOfOrder` |
 | `--strict` | `status` | exit 1 when an owner has changes pending or the database is newer, 2 when `apply` would refuse; legacy rows to adopt and statements to record without running are printed and do not fail it, since `apply` writes only their ledger rows, so it answers as `Check` does |
 
 A flag changes a copy of `Config.Migrate` for one command; a flag not given leaves the application's value. A flag a command does not read is a usage error, not silently nothing. `help` prints every command and flag.
@@ -346,8 +359,8 @@ The JSON forms mirror the `migrate` types with snake_case names, kinds as names,
 | Code | Constant | When |
 |---|---|---|
 | 0 | `cli.ExitOK` | done, or nothing to do; `plan`, `sql` and `status` read the database |
-| 1 | `cli.ExitDifference` | `drift` found a difference, `lint` a code not ignored, or `status --strict` changes pending or an owner ahead |
-| 2 | `cli.ExitRefused` | refused, nothing of that owner changed: the command line (`ledger drop-source` without its `--confirm` included), a contribution or `Config` (`ErrInvalid`, `ErrBadMigration`, `ErrBadLock`, `ErrOwnerCycle`, `ErrNoLedgerDialect`), a plan (`ErrRefused`, `ErrNotInPhase1`, `ErrPoolerNeedsDirect`), a newer database (`ErrNewerDatabase`, `ErrUnknownMigration`), a legacy ledger (`ErrChecksumMismatch`, and `ErrLedgerSourceNotRecorded` for a table `ledger drop-source` will not drop), an extension (`ErrExtensionPrivilege`), a prune the operator did not confirm or whose list moved (`ErrPruneChanged`), or the rows (`ErrColumnHoldsNull`, `ErrDuplicateKeys`, `ErrValueDoesNotConvert`, `ErrCheckFailed`) |
+| 1 | `cli.ExitDifference` | `drift` found a difference, `lint` a code not ignored, or `status --strict` changes pending or an owner ahead, or `check` definitions no file holds (`ErrPending`) or a newest file that renders differently (`ErrRendersDifferently`), or `up` the database other than the definitions once every file ran |
+| 2 | `cli.ExitRefused` | refused, nothing of that owner changed: the command line (`ledger drop-source` without its `--confirm` included), a contribution or `Config` (`ErrInvalid`, `ErrBadMigration`, `ErrBadLock`, `ErrOwnerCycle`, `ErrNoLedgerDialect`), a plan (`ErrRefused`, `ErrNotInPhase1`, `ErrPoolerNeedsDirect`), a newer database (`ErrNewerDatabase`, `ErrUnknownMigration`), a legacy ledger (`ErrChecksumMismatch`, and `ErrLedgerSourceNotRecorded` for a table `ledger drop-source` will not drop), an extension (`ErrExtensionPrivilege`), a prune the operator did not confirm or whose list moved (`ErrPruneChanged`), or the rows (`ErrColumnHoldsNull`, `ErrDuplicateKeys`, `ErrValueDoesNotConvert`, `ErrCheckFailed`), or a versioned directory (`ErrOutOfOrder`, `ErrNotClean`, `ErrBadDirectory`, a compiled directory that does not match `migrations.sum`) |
 | 3 | `cli.ExitLocked` | another process holds the migration lock past `--lock-wait` (`ErrLocked`), or a change waited past `--lock-timeout` for a table (`ErrLockTimeout`) |
 | 4 | `cli.ExitDatabase` | any other error: the database could not be opened, reached or read, or a change failed there |
 

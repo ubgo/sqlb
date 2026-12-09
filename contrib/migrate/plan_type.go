@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -115,7 +114,7 @@ func viewsOn(lt catalog.Table, column string) []string {
 // without, Postgres's own cast widens the column and there is no check. It
 // names the table as the change locks it, and returns errNotAlterable for a
 // table that is not pg's CREATE TABLE builder.
-func alterPostgresType(def Table, c schema.Column, convert bool, d render.Dialect) (ddl.Script, string, func(context.Context, sqlb.DBTX) error, error) {
+func alterPostgresType(def Table, c schema.Column, convert bool, d render.Dialect) (ddl.Script, string, checks, error) {
 	ct, ok := def.(*ddl.CreateTableReady[pg.Dialect])
 	if !ok {
 		return nil, "", nil, errNotAlterable
@@ -129,40 +128,13 @@ func alterPostgresType(def Table, c schema.Column, convert bool, d render.Dialec
 	if c.Collation != "" {
 		alter = alter.Collate(c.Collation)
 	}
-	var check func(context.Context, sqlb.DBTX) error
+	var check checks
 	if convert {
 		alter = alter.Using(sqlb.Cast[any](sqlb.Cast[string](col, "text"), spelling))
 		check = valuesConvert(ct.Table().Qualified(d), d.QuoteIdent(c.Name), spelling)
 	}
 	script, err := pg.AlterTable(ct.Table()).Clause(alter).Build()
 	return script, ct.Table().Qualified(d), check, err
-}
-
-// valuesConvert is the check of a type change that is not a widening, run in
-// the change's transaction before it: it locks the table, so no row is
-// written between the check and the change, then reads one non-NULL value of
-// the column whose text pg_input_is_valid (Postgres 16 and later) says the
-// declared type does not take, and refuses the change naming it.
-func valuesConvert(table, column, spelling string) func(context.Context, sqlb.DBTX) error {
-	return func(ctx context.Context, q sqlb.DBTX) error {
-		if _, err := q.ExecContext(ctx, "LOCK TABLE "+table+" IN ACCESS EXCLUSIVE MODE"); err != nil {
-			return err
-		}
-		rows, err := q.QueryContext(ctx, "SELECT CAST("+column+" AS text) FROM "+table+
-			" WHERE "+column+" IS NOT NULL AND NOT pg_input_is_valid(CAST("+column+" AS text), $1) LIMIT 1", spelling)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rows.Close() }()
-		if !rows.Next() {
-			return rows.Err()
-		}
-		var bad string
-		if err := rows.Scan(&bad); err != nil {
-			return err
-		}
-		return fmt.Errorf("%w: the column holds %q, which is not a %s", ErrValueDoesNotConvert, bad, spelling)
-	}
 }
 
 // alterSQLiteType records the type change of column c, at path cp, for the
@@ -178,25 +150,4 @@ func (p *planner) alterSQLiteType(c schema.Column, _ catalog.Column, cp, what st
 	spelling := declaredType(p.engine, c)
 	p.needRebuild(ChangeAlterType, cp, "converts every value, allowed by AllowTypeChange, each checked first; "+what, EffectBreaking,
 		sqliteValuesConvert(tableRef(p.tableBeingCompared).Qualified(p.cfg.Dialect), p.cfg.Dialect.QuoteIdent(c.Name), catalog.SQLiteAffinity(spelling), spelling))
-}
-
-// sqliteValuesConvert is the check of a SQLite type change that is not a
-// widening, run in the rebuild's transaction before it: one non-NULL value of
-// the column that does not survive the round trip through the declared
-// type's affinity, CAST to it and back to text, is refused with
-// ErrValueDoesNotConvert naming it. SQLite never refuses a value its column's
-// affinity cannot hold, it stores it as it is, so without this check text
-// that is not a number would stay text in an INTEGER column.
-func sqliteValuesConvert(table, column, affinity, spelling string) func(context.Context, sqlb.DBTX) error {
-	query := "SELECT CAST(" + column + " AS TEXT) FROM " + table + " WHERE " + column + " IS NOT NULL AND CAST(CAST(" + column + " AS " + affinity + ") AS TEXT) IS NOT CAST(" + column + " AS TEXT) LIMIT 1"
-	return func(ctx context.Context, q sqlb.DBTX) error {
-		values, found, err := firstRow(ctx, q, query, 1)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return nil
-		}
-		return fmt.Errorf("%w: the column holds %q, which is not a %s", ErrValueDoesNotConvert, values[0], spelling)
-	}
 }

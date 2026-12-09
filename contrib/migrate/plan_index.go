@@ -1,12 +1,10 @@
 package migrate
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
@@ -110,7 +108,7 @@ func (p *planner) planIndex(c indexChange) {
 		// A unique index refuses the writes of a release that does not
 		// know it, so it is breaking (Effect's own definition).
 		ch.effect = EffectBreaking
-		ch.check = duplicatesCheck(p.cfg.Dialect, ix.table.Qualified(p.cfg.Dialect), *c.desc)
+		ch.check = duplicatesCheck(ix.table.Qualified(p.cfg.Dialect), *c.desc)
 	}
 	p.changes = append(p.changes, ch)
 }
@@ -211,46 +209,4 @@ func duplicatesQuery(d render.Dialect, table string, ix schema.Index) string {
 	return "SELECT " + strings.Join(texts, ", ") + ", count(*) FROM " + table +
 		" WHERE " + strings.Join(conds, " AND ") +
 		" GROUP BY " + strings.Join(cols, ", ") + " HAVING count(*) > 1 LIMIT 1"
-}
-
-// duplicatesCheck is the data check of a change that builds the unique index
-// ix on table: ErrDuplicateKeys naming one duplicated key and its count when
-// the rows hold one, before any statement of the change runs.
-func duplicatesCheck(d render.Dialect, table string, ix schema.Index) func(ctx context.Context, q sqlb.DBTX) error {
-	query := duplicatesQuery(d, table, ix)
-	// what names the index, or an unnamed key by its columns, which is all
-	// it has until the engine names it.
-	what := fmt.Sprintf("index %q", ix.Name)
-	if ix.Name == "" {
-		what = fmt.Sprintf("the unique key on (%s)", strings.Join(ix.Columns, ", "))
-	}
-	return func(ctx context.Context, q sqlb.DBTX) error {
-		rows, err := q.QueryContext(ctx, query)
-		if err != nil {
-			return fmt.Errorf("checking %s for duplicate keys of %s: %w", table, what, err)
-		}
-		values := make([]string, len(ix.Columns))
-		var count int64
-		dest := make([]any, 0, len(values)+1)
-		for i := range values {
-			dest = append(dest, &values[i])
-		}
-		dest = append(dest, &count)
-		found := rows.Next()
-		if found {
-			err = rows.Scan(dest...)
-		}
-		if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("checking %s for duplicate keys of %s: %w", table, what, err)
-		}
-		if !found {
-			return nil
-		}
-		quoted := make([]string, len(values))
-		for i, v := range values {
-			quoted[i] = fmt.Sprintf("%q", v)
-		}
-		return fmt.Errorf("%w: %s on %s: %d rows hold (%s) = (%s); remove or change the duplicates, then run again",
-			ErrDuplicateKeys, what, table, count, strings.Join(ix.Columns, ", "), strings.Join(quoted, ", "))
-	}
 }
