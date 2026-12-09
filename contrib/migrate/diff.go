@@ -948,7 +948,7 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 				// phase (plan_rename.go).
 				matched[old] = true
 				p.needRebuild(ChangeRenameConstraint, cp, fmt.Sprintf("from %q; breaking: a release from before it still uses %q", old, old), EffectBreaking,
-					violationsCheck(p.cfg.Dialect, tableRef(t).Qualified(p.cfg.Dialect), t.PrimaryKey, c))
+					violationsCheck(tableRef(t).Qualified(p.cfg.Dialect), t.PrimaryKey, c))
 				continue
 			}
 			p.planConstraint(constraintChange{kind: ChangeAddCheck, t: ot, name: c.Name, path: cp, why: "the database does not have it", check: &c})

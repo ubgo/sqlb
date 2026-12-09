@@ -66,6 +66,14 @@ const (
 	RowStatement RowKind = "statement"
 	// RowStep is a Go step that ran, named step/<name>/<version>.
 	RowStep RowKind = "step"
+	// RowFile is a versioned migration file Up applied, or is applying,
+	// under the owner "app", named file/<version>, checksummed by the file's
+	// hash, its detail `file "<version>_<name>": <k> of <n> operations`:
+	// written in the transaction of the file's first operation and updated
+	// in each later one's, so an interrupted file resumes after the last
+	// operation it counts. Neither a migration row nor a change row, so a
+	// release before versioned mode never judges it.
+	RowFile RowKind = "file"
 )
 
 // Effect is what a change row's change does to code that does not know it: an

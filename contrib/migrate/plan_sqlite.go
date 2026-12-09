@@ -54,7 +54,7 @@ type rebuildDifference struct {
 	// it.
 	effect Effect
 	// check is the difference's data check, nil for none.
-	check func(context.Context, sqlb.DBTX) error
+	check checks
 }
 
 // rebuildSpec is what the runner needs to know of a rebuild beyond its
@@ -73,7 +73,7 @@ type rebuildSpec struct {
 
 // needRebuild records a difference of the table being compared that only a
 // rebuild makes on SQLite.
-func (p *planner) needRebuild(k ChangeKind, path, what string, effect Effect, check func(context.Context, sqlb.DBTX) error) {
+func (p *planner) needRebuild(k ChangeKind, path, what string, effect Effect, check checks) {
 	p.rebuild = append(p.rebuild, rebuildDifference{kind: k, path: path, what: what, effect: effect, check: check})
 }
 
@@ -137,28 +137,15 @@ func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Di
 	for _, ix := range ct.CarriedIndexes() {
 		ch.rebuild.declaredIndexes = append(ch.rebuild.declaredIndexes, ix.IndexName())
 	}
-	var checks []func(context.Context, sqlb.DBTX) error
 	constraint := false
 	for _, d := range diffs {
 		if d.effect == EffectBreaking {
 			ch.effect = EffectBreaking
 		}
-		if d.check != nil {
-			checks = append(checks, d.check)
-		}
+		ch.check = append(ch.check, d.check...)
 		switch d.kind {
 		case ChangeAddForeignKey, ChangeAddCheck, ChangeReplaceCheck:
 			constraint = true
-		}
-	}
-	if len(checks) > 0 {
-		ch.check = func(ctx context.Context, q sqlb.DBTX) error {
-			for _, c := range checks {
-				if err := c(ctx, q); err != nil {
-					return err
-				}
-			}
-			return nil
 		}
 	}
 	if constraint {
@@ -316,11 +303,11 @@ func (p *planner) planSQLiteIndex(c indexChange) {
 	}
 	table := ct.Table().Qualified(p.cfg.Dialect)
 	effect, detail := EffectAdditive, indexDetail(c, false)
-	var check func(context.Context, sqlb.DBTX) error
+	var check checks
 	if c.desc != nil && c.desc.Unique {
 		// A unique index refuses the writes of a release that does not
 		// know it, so it is breaking (Effect's own definition).
-		effect, check = EffectBreaking, duplicatesCheck(p.cfg.Dialect, table, *c.desc)
+		effect, check = EffectBreaking, duplicatesCheck(table, *c.desc)
 	}
 	var carried ddl.CarriedIndex[sqliteddl.Dialect]
 	for _, ix := range ct.CarriedIndexes() {
@@ -399,12 +386,12 @@ func (t dropTarget) sqliteChange(d render.Dialect, lt catalog.Table) (change, er
 	case t.kind == ChangeDropTable:
 		c.script, err = sqliteddl.DropTable(t.table).Build()
 		c.check = notReferenced(t.table.Name)
-		c.step = viewsPrepare
+		c.step, c.checkViews = viewsPrepare, true
 	case t.kind == ChangeDropIndex:
 		c.script, err = sqliteddl.DropIndex(sqliteddl.Index{Schema: t.table.Schema, Name: t.name}).Build()
 	case t.kind == ChangeDropColumn && !columnInUse(lt, t.name):
 		c.script, err = sqliteddl.AlterTable(t.table).Action(ddl.DropColumn(sqlb.Col[any](t.table, t.name))).Build()
-		c.step = viewsPrepare
+		c.step, c.checkViews = viewsPrepare, true
 	default:
 		return t.sqliteRebuild(d, lt, c)
 	}
@@ -503,31 +490,6 @@ func columnInUse(lt catalog.Table, name string) bool {
 // the table's rows first and fail, or cascade into the other table's. The
 // error names the other table; retire it too, or drop its key first.
 var ErrDropReferenced = errors.New("migrate: another table's foreign key references a table being dropped")
-
-// notReferenced is the check of a SQLite table drop: ErrDropReferenced when
-// a foreign key of another table references table.
-func notReferenced(table string) func(context.Context, sqlb.DBTX) error {
-	const query = `SELECT m.name FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS f
-WHERE m.type = 'table' AND m.name <> ?1 AND f."table" = ?1 LIMIT 1`
-	return func(ctx context.Context, q sqlb.DBTX) error {
-		rows, err := q.QueryContext(ctx, query, table)
-		if err != nil {
-			return fmt.Errorf("checking what references %s: %w", table, err)
-		}
-		var other string
-		found := rows.Next()
-		if found {
-			err = rows.Scan(&other)
-		}
-		if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("checking what references %s: %w", table, err)
-		}
-		if found {
-			return fmt.Errorf("%w: %s references %s; retire %s too, or drop its foreign key first", ErrDropReferenced, other, table, other)
-		}
-		return nil
-	}
-}
 
 // ErrBrokenView is a SQLite drop after which a view no longer prepares,
 // because it names what was dropped: SQLite drops it and leaves the view

@@ -109,7 +109,7 @@ func (r runner) rebuildInTx(ctx context.Context, tx txn, c change, body ddl.Scri
 		return replan, nil
 	}
 	if c.check != nil {
-		if err := c.check(ctx, tx); err != nil {
+		if err := c.check.run(ctx, r.ledger.dialect, tx); err != nil {
 			return 0, err
 		}
 	}

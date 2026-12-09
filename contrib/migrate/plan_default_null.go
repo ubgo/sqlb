@@ -1,13 +1,11 @@
 package migrate
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/catalog"
@@ -228,7 +226,7 @@ func (p *planner) compareNullability(t schema.Table, lt catalog.Table, c schema.
 		// Resumed at this step, the rows were not checked in this run: a
 		// NULL written before the check was added fails VALIDATE, so the
 		// check names it first.
-		var check func(context.Context, sqlb.DBTX) error
+		var check checks
 		if first == 2 {
 			check = n.nullsCheck()
 		}
@@ -241,7 +239,7 @@ func (p *planner) compareNullability(t schema.Table, lt catalog.Table, c schema.
 
 // addNotNullStep appends one change of n's column's nullability, or refuses
 // it when its statements do not build.
-func (p *planner) addNotNullStep(n notNull, cp string, k ChangeKind, effect Effect, detail string, check func(context.Context, sqlb.DBTX) error, build func() (ddl.Script, error)) {
+func (p *planner) addNotNullStep(n notNull, cp string, k ChangeKind, effect Effect, detail string, check checks, build func() (ddl.Script, error)) {
 	script, err := build()
 	if err != nil {
 		p.refuse(cp, fmt.Sprintf("%s does not build: %v", k, err), nil)
@@ -312,53 +310,4 @@ func (n notNull) dropNotNull(notNull, leftover bool) (ddl.Script, error) {
 		out = append(out, s...)
 	}
 	return out, nil
-}
-
-// nullsCheck is the data check of SET NOT NULL, run in the change's
-// transaction before its statements: it reads one row whose column is NULL,
-// by its primary key, or by ctid or rowid when the table has none (on MySQL,
-// which has neither, by nothing, so the row is not named), and refuses the
-// change with ErrColumnHoldsNull naming it. It takes no lock beyond reading,
-// so writes go on while it reads.
-func (n notNull) nullsCheck() func(context.Context, sqlb.DBTX) error {
-	table := tableRef(n.t).Qualified(n.d)
-	keys := n.t.PrimaryKey
-	if len(keys) == 0 {
-		keys = []string{physicalRowID(n.d)}
-	}
-	texts := make([]string, len(keys))
-	for i, k := range keys {
-		texts[i] = textOf(n.d, k)
-		if k != physicalRowID(n.d) {
-			texts[i] = textOf(n.d, n.d.QuoteIdent(k))
-		}
-	}
-	query := "SELECT " + strings.Join(texts, ", ") + " FROM " + table + " WHERE " + n.d.QuoteIdent(n.column) + " IS NULL LIMIT 1"
-	return func(ctx context.Context, q sqlb.DBTX) error {
-		rows, err := q.QueryContext(ctx, query)
-		if err != nil {
-			return fmt.Errorf("checking %s column %q for NULL: %w", table, n.column, err)
-		}
-		values := make([]string, len(keys))
-		dest := make([]any, len(values))
-		for i := range values {
-			dest[i] = &values[i]
-		}
-		found := rows.Next()
-		if found {
-			err = rows.Scan(dest...)
-		}
-		if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("checking %s column %q for NULL: %w", table, n.column, err)
-		}
-		if !found {
-			return nil
-		}
-		quoted := make([]string, len(values))
-		for i, v := range values {
-			quoted[i] = fmt.Sprintf("%q", v)
-		}
-		return fmt.Errorf("%w: %s column %q is NULL in the row (%s) = (%s); fill it, or keep the column nullable, then run again",
-			ErrColumnHoldsNull, table, n.column, strings.Join(keys, ", "), strings.Join(quoted, ", "))
-	}
 }

@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -63,7 +62,7 @@ type columnDifference struct {
 	// effect is what the difference does to a release that does not know
 	// it; check is its data check, nil for none.
 	effect Effect
-	check  func(context.Context, sqlb.DBTX) error
+	check  checks
 	// rewrites says MySQL rebuilds the table to make it.
 	rewrites bool
 }
@@ -131,17 +130,15 @@ func (p *planner) planMySQLColumn(t ownedTable, c schema.Column, lc catalog.Colu
 		effect: EffectAdditive, generation: int64(p.o.c.Generation), script: script,
 		detail: "modify column, restating it from its declaration: " + columnWhat(diffs),
 	}
-	var checks []func(context.Context, sqlb.DBTX) error
+	var all checks
 	for _, d := range diffs {
 		if d.effect == EffectBreaking {
 			ch.effect = EffectBreaking
 		}
-		if d.check != nil {
-			checks = append(checks, d.check)
-		}
+		all = append(all, d.check...)
 		ch.rewrites = ch.rewrites || d.rewrites
 	}
-	ch.check = allChecks(checks)
+	ch.check = all
 	p.changes = append(p.changes, ch)
 }
 
@@ -196,22 +193,6 @@ func columnWhat(diffs []columnDifference) string {
 	return strings.Join(parts, "; ")
 }
 
-// allChecks runs every check in order and stops at the first that refuses;
-// nil for none.
-func allChecks(checks []func(context.Context, sqlb.DBTX) error) func(context.Context, sqlb.DBTX) error {
-	if len(checks) == 0 {
-		return nil
-	}
-	return func(ctx context.Context, q sqlb.DBTX) error {
-		for _, c := range checks {
-			if err := c(ctx, q); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-}
-
 // alterMySQLType records the type change of column c for its column's
 // MODIFY COLUMN: a widening of mysqlWidening's table keeps every
 // value; any other change, allowed by Config.AllowTypeChange, is checked
@@ -234,39 +215,6 @@ func (p *planner) alterMySQLType(c schema.Column, _, what string, widening catal
 // into. A temporary table belongs to its session alone, and creating or
 // dropping one commits nothing.
 const mysqlConvertTable = "sqlb_convert"
-
-// mysqlValuesConvert is the check of a MySQL type change that is not a
-// widening, run on the change's connection before it: every non-NULL value
-// of the column is copied into a temporary table whose one column has the
-// declared type, which converts each the way the column's own MODIFY would,
-// and a value that does not convert is refused with ErrValueDoesNotConvert
-// carrying MySQL's own words for it, the error a strict sql_mode raises or
-// the first warning another mode leaves. The temporary table is dropped
-// however it ends.
-func mysqlValuesConvert(table, column, spelling string) func(context.Context, sqlb.DBTX) error {
-	tmp := "`" + mysqlConvertTable + "`"
-	return func(ctx context.Context, q sqlb.DBTX) (err error) {
-		if _, err := q.ExecContext(ctx, "DROP TEMPORARY TABLE IF EXISTS "+tmp); err != nil {
-			return err
-		}
-		if _, err := q.ExecContext(ctx, "CREATE TEMPORARY TABLE "+tmp+" (v "+spelling+")"); err != nil {
-			return fmt.Errorf("a temporary column of the declared type %s: %w", spelling, err)
-		}
-		defer func() {
-			if _, derr := q.ExecContext(context.WithoutCancel(ctx), "DROP TEMPORARY TABLE IF EXISTS "+tmp); derr != nil && err == nil {
-				err = derr
-			}
-		}()
-		if _, err := q.ExecContext(ctx, "INSERT INTO "+tmp+" (v) SELECT "+column+" FROM "+table+" WHERE "+column+" IS NOT NULL"); err != nil {
-			return fmt.Errorf("%w: %s %s as a %s: %v", ErrValueDoesNotConvert, table, column, spelling, err)
-		}
-		warning, found, err := firstRow(ctx, q, "SHOW WARNINGS LIMIT 1", 3)
-		if err != nil || !found {
-			return err
-		}
-		return fmt.Errorf("%w: %s %s as a %s: %s", ErrValueDoesNotConvert, table, column, spelling, warning[2])
-	}
-}
 
 // mysqlTableComment plans ALTER TABLE ... COMMENT for a MySQL table whose
 // declared comment differs from the live one.
@@ -429,7 +377,7 @@ func (p *planner) planMySQLIndex(c indexChange) {
 		effect: EffectAdditive, generation: int64(p.o.c.Generation), detail: indexDetail(c, false), script: script,
 	}
 	if c.desc != nil && c.desc.Unique {
-		ch.effect, ch.check = EffectBreaking, duplicatesCheck(p.cfg.Dialect, table, *c.desc)
+		ch.effect, ch.check = EffectBreaking, duplicatesCheck(table, *c.desc)
 	}
 	p.changes = append(p.changes, ch)
 }

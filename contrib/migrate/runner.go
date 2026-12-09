@@ -170,7 +170,7 @@ func (r runner) inTx(ctx context.Context, tx txn, c change, planned fingerprint)
 		}
 	}
 	if c.check != nil {
-		if err := c.check(ctx, tx); err != nil {
+		if err := c.check.run(ctx, r.ledger.dialect, tx); err != nil {
 			return 0, err
 		}
 	}
@@ -228,7 +228,7 @@ func (r runner) applyAlone(ctx context.Context, c change, planned fingerprint) (
 		}()
 	}
 	if c.check != nil {
-		if err := c.check(ctx, conn); err != nil {
+		if err := c.check.run(ctx, r.ledger.dialect, conn); err != nil {
 			return 0, r.failed(ctx, conn, c, err)
 		}
 	}
@@ -350,6 +350,11 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 			return err
 		}
 		name, sum = extensionRowName(c.name), v
+	}
+	if c.file != nil {
+		if err := r.recordFile(ctx, q, *c.file, seq+1); err != nil {
+			return err
+		}
 	}
 	if c.replaces {
 		return r.rerecord(ctx, q, c, name, sum, detail, seq)

@@ -69,7 +69,7 @@ func (p *planner) planCarriedIndex(c indexChange) {
 	}
 	if c.desc != nil && c.desc.Unique {
 		ch.effect = EffectBreaking
-		ch.check = duplicatesCheck(p.cfg.Dialect, qualified, *c.desc)
+		ch.check = duplicatesCheck(qualified, *c.desc)
 	}
 	p.changes = append(p.changes, ch)
 }
