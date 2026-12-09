@@ -68,7 +68,7 @@ acme/widgets generation 2
 1. **Change a definition** and raise the owner's generation, as in auto mode.
 2. **`migrate diff <name>`** writes the next file, `index.go` and `migrations.sum`. A file with nothing to write is not written. The binary must be built again before the next command, because the directory is compiled into it; `diff`, `check` and `rebase` refuse a binary whose directory does not match `migrations.sum` on disk.
 3. **Review** the file in the pull request: it holds the SQL that will run.
-4. **`migrate check`** in CI, with no database. It fails when `migrations.sum` does not match the compiled files (a stale build, an edited file, a merge that kept both sides), when the directory is out of order or for another engine, when an operation names a Go step no contribution registers, when the definitions need something no file holds (exit 1: run `diff`), and when the newest file is not what `diff` writes now from the same definitions (exit 1: a sqlb upgrade renders it differently, or it was edited). Only the newest file is rendered again: every older one passed this gate when it was the newest, and SQL every database already ran must not fail CI for ever.
+4. **`migrate check`** in CI, with no database. It fails when `migrations.sum` does not match the compiled files (a stale build, an edited file, a merge that kept both sides), when the directory is out of order or for another engine, when an operation names a Go step no contribution registers, when the definitions need something no file holds (exit 1: run `diff`), and when the newest file is not what `diff` writes now from the same definitions (exit 1: a sqlb upgrade renders it differently, or it was edited). Only the newest file is rendered again: every older one passed this gate when it was the newest, and SQL every database already ran must not fail CI for ever. Beside it, **`migrate lint --files`** lints the newest file against sqlb's safety codes, with no database either ([Lint](lint.md#versioned-files)).
 5. **`migrate up`** in the release job applies the pending files in version order, each operation in its own transaction with its ledger row, under the migration lock. With the contributions given (the command line always gives them) it then plans them against the database as `Auto` would, and fails with exit 1 when that plan is not empty.
 
 | Command | What | Exit codes |
@@ -77,6 +77,7 @@ acme/widgets generation 2
 | `check [--dir DIR]` | the CI gate, no database | 0 ok, 1 pending or renders differently, 2 the directory or sum is wrong |
 | `up [--baseline VERSION] [--allow-out-of-order]` | apply the pending files | 0 done, 1 the database is not what the definitions declare once every file ran, 2 refused, 3 locked, 4 a database error |
 | `rebase VERSION [--dir DIR]` | write that file again after every other file, under a new version | 0 written, 2 refused |
+| `lint --files [--file VERSION] [--stale-hints]` | the newest file (or each named) against the safety codes, and rename hints no longer needed | 0 nothing not ignored, 1 a code not ignored |
 
 ## The file
 

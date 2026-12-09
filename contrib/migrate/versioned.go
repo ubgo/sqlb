@@ -220,14 +220,7 @@ var errOpStep = errors.New("migrate: an operation's Go function is not registere
 // one: a step's in the contributions, an extension's version check in
 // cfg.Extensions, a SQLite drop's view check.
 func (op Op) change(cfg Config, owners []owned) (change, error) {
-	c := change{
-		owner: op.Owner, kind: op.Row, changeKind: op.Kind, path: op.Object, table: op.Table, effect: op.Effect,
-		generation: int64(op.Generation), detail: op.Detail, rewrites: op.Rewrites, name: op.Name, version: op.Version,
-		replaces: op.Replaces, doneBy: op.DoneBy, text: op.Text, rows: op.Rows, checkViews: op.CheckViews, script: op.SQL, check: op.Checks, state: op.State,
-	}
-	if op.Rebuild != nil {
-		c.rebuild = &rebuildSpec{table: op.Rebuild.Table, declaredIndexes: op.Rebuild.DeclaredIndexes, loses: op.Rebuild.Loses}
-	}
+	c := op.planned()
 	switch {
 	case op.Row == RowStep:
 		for _, o := range owners {
@@ -256,4 +249,18 @@ func (op Op) change(cfg Config, owners []owned) (change, error) {
 		c.step = viewsPrepare
 	}
 	return c, nil
+}
+
+// planned is the change op records, as the planner made it, with no Go
+// function: what lint reads.
+func (op Op) planned() change {
+	c := change{
+		owner: op.Owner, kind: op.Row, changeKind: op.Kind, path: op.Object, table: op.Table, effect: op.Effect,
+		generation: int64(op.Generation), detail: op.Detail, rewrites: op.Rewrites, name: op.Name, version: op.Version,
+		replaces: op.Replaces, doneBy: op.DoneBy, text: op.Text, rows: op.Rows, checkViews: op.CheckViews, script: op.SQL, check: op.Checks, state: op.State,
+	}
+	if op.Rebuild != nil {
+		c.rebuild = &rebuildSpec{table: op.Rebuild.Table, declaredIndexes: op.Rebuild.DeclaredIndexes, loses: op.Rebuild.Loses}
+	}
+	return c
 }

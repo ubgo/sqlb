@@ -17,7 +17,7 @@
 //	apply   migrate.Auto, for a release job
 //	ledger split        migrate.SplitLedger: write old ledger tables back from the central ledger
 //	ledger drop-source  migrate.DropLedgerSource: drop an old ledger table once the central ledger records every row
-//	lint    the plan against sqlb's safety codes (migrate.Lint); fails on any not --ignore'd
+//	lint    the plan, or with --files the versioned files, against sqlb's safety codes (migrate.Lint, migrate.LintFiles); --stale-hints adds SB501; fails on any not --ignore'd
 //	prune   drop what one owner no longer contributes (migrate.PlanPrune, migrate.Prune),
 //	        after the operator types the owner's name
 //
@@ -235,6 +235,9 @@ flags:
                          prune: the one owner to prune, required, "app" for extensions
   --drop-extensions      drop the extensions a run created that nothing declares (prune, with --owner app)
   --ignore CODE          a lint code not to fail on, repeatable (lint)
+  --files                lint the versioned directory's newest file instead of the plan; no database (lint)
+  --file VERSION         lint this versioned file, repeatable; implies --files (lint)
+  --stale-hints          also report rename hints no longer needed, SB501 (lint)
   --format text|json     the output's form (default text; not sql or prune)
   --ledger-table NAME    the ledger table (default the application's)
   --ledger-schema NAME   the ledger table's schema, Postgres and MySQL (default the application's)
@@ -340,6 +343,12 @@ type invocation struct {
 	baseline        bool
 	baselineVersion string
 	outOfOrder      bool
+	// files is lint's --files or --file: the versioned directory's files
+	// are linted, with no database; fileVersions are the --file versions,
+	// none meaning the newest; staleHints is --stale-hints.
+	files        bool
+	fileVersions owners
+	staleHints   bool
 }
 
 // owners is a repeatable flag, --owner or --ignore: one value per use.
@@ -378,6 +387,9 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 	var ignored owners
 	if cmd.ignore {
 		fs.Var(&ignored, "ignore", "")
+		fs.BoolVar(&inv.files, "files", false, "")
+		fs.Var(&inv.fileVersions, "file", "")
+		fs.BoolVar(&inv.staleHints, "stale-hints", false, "")
 	}
 	var allowDrop, allowTypeChange bool
 	if cmd.allow {
@@ -471,11 +483,15 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 		inv.ignore = append(inv.ignore, migrate.LintCode(code))
 	}
 	inv.owners = only
+	inv.files = inv.files || len(inv.fileVersions) > 0
+	if inv.files && cfg.Migrations == nil {
+		return invocation{}, errors.New("--files lints the versioned directory, and cli.Config.Migrations is nil")
+	}
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 	inv.runConfig.AllowDrop = inv.runConfig.AllowDrop || allowDrop
 	inv.runConfig.AllowTypeChange = inv.runConfig.AllowTypeChange || allowTypeChange
-	if cmd.noDB {
+	if cmd.noDB || inv.files {
 		return inv, nil
 	}
 	if cfg.Open == nil {
@@ -526,7 +542,7 @@ func knownOwners(given []string, cfg Config) error {
 // run opens the databases, runs cmd and closes them, returning the exit
 // code; an error is printed to stderr and decides the code.
 func (inv invocation) run(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	if cmd.noDB {
+	if cmd.noDB || inv.files {
 		code, err := cmd.run(ctx, nil, inv, stdout)
 		if err != nil {
 			say(stderr, "%v\n", err)
