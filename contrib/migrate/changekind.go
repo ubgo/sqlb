@@ -118,6 +118,12 @@ const (
 	// change of its own, committed before any change that may use it:
 	// Postgres refuses a label in the transaction that added it.
 	ChangeAddEnumValue
+	// ChangeDropExtension drops an extension a run created that nothing
+	// declares or requires any more, only from Prune with
+	// Pruning.DropExtensions, recorded under the ledger owner "app". It never
+	// cascades, so Postgres refuses it while an object uses the extension,
+	// and the change rolls back. Auto never makes it.
+	ChangeDropExtension
 )
 
 // changeKindNames is each kind's name as a plan, a refusal and a ledger row's
@@ -149,6 +155,7 @@ var changeKindNames = map[ChangeKind]string{
 	ChangeCreateExtension:    "create extension",
 	ChangeCreateEnum:         "create enum",
 	ChangeAddEnumValue:       "add enum value",
+	ChangeDropExtension:      "drop extension",
 }
 
 // String is the kind's name, "add column"; a value outside the set is
@@ -178,7 +185,8 @@ const (
 	// from before it still uses the old name.
 	classRename
 	// classDrop runs only on an object the owner retired, with
-	// Config.AllowDrop, and is breaking.
+	// Config.AllowDrop, or on what Prune drops after an operator confirmed
+	// it, and is breaking.
 	classDrop
 )
 
@@ -210,6 +218,7 @@ var changeClasses = map[ChangeKind]changeClass{
 	ChangeCreateExtension:    classSafe,
 	ChangeCreateEnum:         classSafe,
 	ChangeAddEnumValue:       classSafe,
+	ChangeDropExtension:      classDrop,
 }
 
 // support is what one engine does with one kind of change.
@@ -255,8 +264,8 @@ func (s engineSupport) on(engine string) support {
 // statements, a column's changes by one MODIFY COLUMN, plan_mysql.go). Both
 // skip rebuild index and validate constraint, which never arise there:
 // neither engine leaves an index invalid or holds a constraint NOT VALID. A
-// comment is skipped on SQLite, which has none, and an extension outside
-// Postgres. A kind runs on an engine only with its engine case there, which
+// comment is skipped on SQLite, which has none, and an extension, created or
+// dropped, outside Postgres. A kind runs on an engine only with its engine case there, which
 // the ratchet (TestChangeKinds_HaveEngineCases) holds every supportRuns
 // entry to.
 var changeEngines = map[ChangeKind]engineSupport{
@@ -286,6 +295,7 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateExtension:    {supportRuns, supportSkipped, supportSkipped},
 	ChangeCreateEnum:         {supportRuns, supportSkipped, supportSkipped},
 	ChangeAddEnumValue:       {supportRuns, supportSkipped, supportSkipped},
+	ChangeDropExtension:      {supportRuns, supportSkipped, supportSkipped},
 }
 
 // ErrNotInPhase1 is something a run on SQLite or MySQL does not make there:

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"slices"
 	"time"
 
 	"github.com/ubgo/sqlb/contrib/migrate"
@@ -192,6 +193,30 @@ func jsonOlder(older []migrate.OwnerBehind) []jsonBehind {
 	out := make([]jsonBehind, 0, len(older))
 	for _, o := range older {
 		out = append(out, jsonBehind{Owner: o.Owner, Generation: o.Generation, Recorded: o.Recorded, Breaking: jsonRows(o.Breaking), Unknown: jsonRows(o.Unknown)})
+	}
+	return out
+}
+
+// jsonDiagnostic is a migrate.Diagnostic, with whether --ignore names its
+// code.
+type jsonDiagnostic struct {
+	Code    string `json:"code"`
+	Owner   string `json:"owner"`
+	Object  string `json:"object"`
+	Kind    string `json:"kind,omitempty"`
+	Message string `json:"message"`
+	Ignored bool   `json:"ignored"`
+}
+
+// jsonDiagnostics is diagnostics in their JSON form.
+func jsonDiagnostics(diags []migrate.Diagnostic, ignore []migrate.LintCode) []jsonDiagnostic {
+	out := make([]jsonDiagnostic, 0, len(diags))
+	for _, d := range diags {
+		jd := jsonDiagnostic{Code: string(d.Code), Owner: d.Owner, Object: d.Object, Message: d.Message, Ignored: slices.Contains(ignore, d.Code)}
+		if d.Kind != 0 {
+			jd.Kind = d.Kind.String()
+		}
+		out = append(out, jd)
 	}
 	return out
 }

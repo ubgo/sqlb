@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 
@@ -437,5 +440,105 @@ func runDropSource(ctx context.Context, db *sql.DB, inv invocation, out io.Write
 		line = fmt.Sprintf("dropped %s: %d rows, every one recorded in the ledger\n", found.Table, found.Rows)
 	}
 	_, err = io.WriteString(out, line)
+	return ExitOK, err
+}
+
+// runLint prints the plan's safety findings, migrate.Lint's diagnostics of
+// the owners --owner names, as one line each or as JSON, and returns
+// ExitDifference when one has a code not passed to --ignore. An ignored code
+// is still printed, so the output says what was accepted.
+func runLint(ctx context.Context, db *sql.DB, inv invocation, out io.Writer) (int, error) {
+	all, err := migrate.Lint(ctx, db, inv.runConfig, inv.cfg.Contributions...)
+	if err != nil {
+		return 0, err
+	}
+	var diags []migrate.Diagnostic
+	for _, d := range all {
+		if len(inv.owners) == 0 || slices.Contains(inv.owners, d.Owner) {
+			diags = append(diags, d)
+		}
+	}
+	code := ExitOK
+	for _, d := range diags {
+		if !slices.Contains(inv.ignore, d.Code) {
+			code = ExitDifference
+		}
+	}
+	if inv.json {
+		return code, writeJSON(out, struct {
+			Diagnostics []jsonDiagnostic `json:"diagnostics"`
+		}{jsonDiagnostics(diags, inv.ignore)})
+	}
+	_, err = io.WriteString(out, lintText(diags, inv.ignore))
+	return code, err
+}
+
+// lintText is the diagnostics one per line, each ignored one marked, or
+// "no findings".
+func lintText(diags []migrate.Diagnostic, ignore []migrate.LintCode) string {
+	if len(diags) == 0 {
+		return "no findings\n"
+	}
+	var b strings.Builder
+	for _, d := range diags {
+		b.WriteString(d.String())
+		if slices.Contains(ignore, d.Code) {
+			b.WriteString(" (ignored)")
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// runPrune prints what migrate.PlanPrune would drop for the one --owner,
+// with each table's estimated rows and what it keeps and why, then reads a
+// line from Stdin and drops only when the line is the owner's name, through
+// migrate.Prune with the list printed, so what is dropped is what was read.
+// Any other answer drops nothing and returns ExitRefused; nothing to drop
+// returns ExitOK without asking.
+func runPrune(ctx context.Context, db *sql.DB, inv invocation, out io.Writer) (int, error) {
+	p := migrate.Pruning{Owner: inv.owners[0], DropExtensions: inv.dropExtensions}
+	plan, err := migrate.PlanPrune(ctx, db, inv.runConfig, p, inv.cfg.Contributions...)
+	var b strings.Builder
+	for _, f := range plan.Kept {
+		b.WriteString(findingLine(f))
+		b.WriteString("\n")
+	}
+	if err != nil {
+		_, werr := io.WriteString(out, b.String())
+		return 0, errors.Join(err, werr)
+	}
+	if len(plan.Drops) == 0 {
+		b.WriteString("nothing to prune for " + p.Owner + "\n")
+		_, err = io.WriteString(out, b.String())
+		return ExitOK, err
+	}
+	b.WriteString("will drop:\n")
+	b.WriteString(plan.Drops.Text())
+	fmt.Fprintf(&b, "Type %s to drop the above; anything else drops nothing: ", p.Owner)
+	if _, err := io.WriteString(out, b.String()); err != nil {
+		return 0, err
+	}
+	in := inv.cfg.Stdin
+	if in == nil {
+		in = os.Stdin
+	}
+	line, rerr := bufio.NewReader(in).ReadString('\n')
+	if strings.TrimSpace(line) != p.Owner {
+		_, err := io.WriteString(out, "\nnothing dropped\n")
+		if rerr != nil && rerr != io.EOF {
+			err = errors.Join(err, fmt.Errorf("reading the confirmation: %w", rerr))
+		}
+		return ExitRefused, err
+	}
+	dropped, err := migrate.Prune(ctx, db, inv.runConfig, p, plan.Drops, inv.cfg.Contributions...)
+	var done strings.Builder
+	done.WriteString("\n")
+	for _, c := range dropped {
+		done.WriteString("dropped " + c.Owner + ": " + changeLine(c) + "\n")
+	}
+	if _, werr := io.WriteString(out, done.String()); werr != nil && err == nil {
+		err = werr
+	}
 	return ExitOK, err
 }

@@ -17,6 +17,9 @@
 //	apply   migrate.Auto, for a release job
 //	ledger split        migrate.SplitLedger: write old ledger tables back from the central ledger
 //	ledger drop-source  migrate.DropLedgerSource: drop an old ledger table once the central ledger records every row
+//	lint    the plan against sqlb's safety codes (migrate.Lint); fails on any not --ignore'd
+//	prune   drop what one owner no longer contributes (migrate.PlanPrune, migrate.Prune),
+//	        after the operator types the owner's name
 //
 // Adopting the old ledgers named in migrate.Config.Legacy needs no command
 // of its own: status lists the rows they would adopt (OwnerStatus.Adopting),
@@ -72,6 +75,10 @@ type Config struct {
 	Stdout io.Writer
 	// Stderr receives usage and errors; nil is os.Stderr.
 	Stderr io.Writer
+	// Stdin is where prune reads the owner's name the operator types to
+	// confirm the drops; nil is os.Stdin. A script confirms by piping the
+	// name in.
+	Stdin io.Reader
 }
 
 // The exit codes Main returns. A script decides on the code; the output says
@@ -79,9 +86,12 @@ type Config struct {
 const (
 	// ExitOK is a command that did what it was asked: apply brought the
 	// database to the definitions or found nothing to do, plan, sql and
-	// status printed what they read, drift found no difference.
+	// status printed what they read, drift found no difference, lint reported nothing it was not told
+	// to ignore, prune dropped what the operator confirmed or found nothing
+	// to drop.
 	ExitOK = 0
-	// ExitDifference is drift finding a difference, or status --strict
+	// ExitDifference is drift finding a difference, lint reporting a code
+	// not passed to --ignore, or status --strict
 	// finding an owner behind this release (changes pending) or ahead of it
 	// (the database newer). Legacy rows to adopt and statements to record
 	// without running are not behind: apply writes only their ledger rows,
@@ -96,7 +106,9 @@ const (
 	// (migrate.ErrRefused), a database a newer release migrated, a legacy
 	// ledger that does not adopt, a missing extension privilege, or a change
 	// whose rows refused it (a NULL, a duplicate key, a value that does not
-	// convert). The code or the data must change, not the timing.
+	// convert), a prune the operator did not confirm or whose drop list
+	// moved since it was printed (migrate.ErrPruneChanged). The code or the
+	// data must change, not the timing.
 	ExitRefused = 2
 	// ExitLocked is another process holding the migration lock past
 	// --lock-wait (migrate.ErrLocked), or a change that waited longer than
@@ -182,14 +194,19 @@ commands:
   apply    bring the database to the definitions, adopting legacy ledgers first
   ledger split        write the legacy ledger tables back from the ledger, so an older release that reads one can run again
   ledger drop-source  drop a legacy ledger table once the ledger records every row it holds
+  lint     print the plan's safety findings (SB codes); exit 1 on any not ignored
+  prune    drop the tables one owner left behind, after you type the owner to confirm
 
 flags:
   --url URL              the database (default $DATABASE_URL)
   --direct-url URL       a connection without a transaction pooler, for CREATE INDEX CONCURRENTLY
   --allow-drop           drop what the contributions retired
   --allow-type-change    change a column's type in a way that is not a widening
-  --owner OWNER          only this owner's output, repeatable (plan, sql, status, drift; never apply)
-  --format text|json     the output's form (default text; not sql)
+  --owner OWNER          only this owner's output, repeatable (plan, sql, status, drift, lint; never apply);
+                         prune: the one owner to prune, required, "app" for extensions
+  --drop-extensions      drop the extensions a run created that nothing declares (prune, with --owner app)
+  --ignore CODE          a lint code not to fail on, repeatable (lint)
+  --format text|json     the output's form (default text; not sql or prune)
   --ledger-table NAME    the ledger table (default the application's)
   --ledger-schema NAME   the ledger table's schema, Postgres and MySQL (default the application's)
   --lock-wait DURATION   how long the command waits for the migration lock; negative tries once (apply, ledger split, ledger drop-source)
@@ -202,8 +219,8 @@ flags:
 
 exit codes:
   0  done, or nothing to do
-  1  drift found a difference, or status --strict found changes pending or an owner ahead
-  2  refused: the command line, the definitions, the plan or the data; nothing of that owner changed;
+  1  drift found a difference, lint a code not ignored, or status --strict found changes pending or an owner ahead
+  2  refused: the command line, the definitions, the plan or the data, or a prune not confirmed; nothing of that owner changed;
      or drop-source found rows the ledger does not record, and dropped nothing
   3  locked: another process holds the migration lock, or a table's lock was not taken in time
   4  a database error
@@ -221,6 +238,10 @@ type command struct {
 	format, owner, allow, lockWait, lockTimeout, strict, from, dryRun, confirm bool
 	// oneFrom requires exactly one --from: the table a command acts on.
 	oneFrom bool
+	// prune reads --owner once, as the owner to prune rather than a filter,
+	// whether or not a contribution has it, and --drop-extensions; ignore
+	// reads --ignore.
+	prune, ignore bool
 	// refuseOwner defines --owner only to refuse it with the reason: apply
 	// is always the whole application.
 	refuseOwner bool
@@ -236,6 +257,8 @@ var commands = []command{
 	{name: "apply", format: true, refuseOwner: true, allow: true, lockWait: true, lockTimeout: true, run: runApply},
 	{name: "ledger split", format: true, lockWait: true, from: true, dryRun: true, run: runSplit},
 	{name: "ledger drop-source", format: true, lockWait: true, from: true, oneFrom: true, dryRun: true, confirm: true, run: runDropSource},
+	{name: "lint", format: true, owner: true, allow: true, ignore: true, run: runLint},
+	{name: "prune", prune: true, lockWait: true, lockTimeout: true, run: runPrune},
 }
 
 // commandNamed is the command called name.
@@ -263,9 +286,13 @@ type invocation struct {
 	from []string
 	// dryRun is --dry-run: Config.DryRun for a ledger command.
 	dryRun bool
+	// dropExtensions is prune's --drop-extensions.
+	dropExtensions bool
+	// ignore is lint's --ignore codes.
+	ignore []migrate.LintCode
 }
 
-// owners is the --owner flag: one value per use.
+// owners is a repeatable flag, --owner or --ignore: one value per use.
 type owners []string
 
 // String is the values given, for the flag package.
@@ -292,8 +319,15 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 		fs.StringVar(&format, "format", "text", "")
 	}
 	var only owners
-	if cmd.owner || cmd.refuseOwner {
+	if cmd.owner || cmd.refuseOwner || cmd.prune {
 		fs.Var(&only, "owner", "")
+	}
+	if cmd.prune {
+		fs.BoolVar(&inv.dropExtensions, "drop-extensions", false, "")
+	}
+	var ignored owners
+	if cmd.ignore {
+		fs.Var(&ignored, "ignore", "")
 	}
 	var allowDrop, allowTypeChange bool
 	if cmd.allow {
@@ -344,8 +378,19 @@ func parse(cmd command, args []string, cfg Config) (invocation, error) {
 	default:
 		return invocation{}, fmt.Errorf("--format is text or json, not %q", format)
 	}
-	if err := knownOwners(only, cfg); err != nil {
-		return invocation{}, err
+	switch {
+	case cmd.prune && len(only) != 1:
+		return invocation{}, errors.New("prune needs one --owner: the owner whose leftover tables are dropped, or app with --drop-extensions")
+	case !cmd.prune:
+		if err := knownOwners(only, cfg); err != nil {
+			return invocation{}, err
+		}
+	}
+	for _, code := range ignored {
+		if !slices.Contains(migrate.LintCodes(), migrate.LintCode(code)) {
+			return invocation{}, fmt.Errorf("--ignore %q: not a lint code; the codes are SB101 to SB402, each in docs/migrate/lint.md", code)
+		}
+		inv.ignore = append(inv.ignore, migrate.LintCode(code))
 	}
 	inv.owners = only
 	if cfg.Open == nil {
@@ -446,7 +491,7 @@ func exitCode(err error) int {
 var refusals = []error{
 	migrate.ErrInvalid, migrate.ErrBadMigration, migrate.ErrBadLock, migrate.ErrOwnerCycle, migrate.ErrNoLedgerDialect,
 	migrate.ErrRefused, migrate.ErrNotInPhase1, migrate.ErrPoolerNeedsDirect,
-	migrate.ErrNewerDatabase, migrate.ErrUnknownMigration, migrate.ErrChecksumMismatch,
+	migrate.ErrNewerDatabase, migrate.ErrUnknownMigration, migrate.ErrChecksumMismatch, migrate.ErrPruneChanged,
 	migrate.ErrExtensionPrivilege, migrate.ErrLedgerSourceNotRecorded,
 	migrate.ErrColumnHoldsNull, migrate.ErrDuplicateKeys, migrate.ErrValueDoesNotConvert, migrate.ErrCheckFailed,
 }

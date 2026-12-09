@@ -126,3 +126,14 @@ func ExampleSQLType() {
 	// sqlite:   TIMESTAMP
 	// engines:  [clickhouse mysql postgres sqlite]
 }
+
+// ExampleLintCodes lists every code Lint can report: SB1xx destructive,
+// SB2xx data-checked, SB3xx breaking for older releases, SB4xx long lock.
+func ExampleLintCodes() {
+	var codes []string
+	for _, code := range migrate.LintCodes() {
+		codes = append(codes, string(code))
+	}
+	fmt.Println(strings.Join(codes, " "))
+	// Output: SB101 SB102 SB103 SB104 SB105 SB201 SB202 SB203 SB204 SB205 SB206 SB301 SB302 SB303 SB304 SB401 SB402
+}
