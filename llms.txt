@@ -19,6 +19,7 @@ A library declares its tables as typed column values and exports them. An applic
 - [docs/execution.md](https://github.com/ubgo/sqlb/blob/main/docs/execution.md): DBTX, One, Each, and why nothing is passed for the destination
 - [contrib/migrate](https://github.com/ubgo/sqlb/blob/main/contrib/migrate/README.md): auto mode, the guide: contributions, generations, renames and drops, extensions, statements and steps, adoption, the command line, what each engine makes
 - [docs/moving-from-numbered-migrations.md](https://github.com/ubgo/sqlb/blob/main/docs/moving-from-numbered-migrations.md): switching a module from numbered migrations to declared tables and auto mode
+- [docs/migrate/after-adoption.md](https://github.com/ubgo/sqlb/blob/main/docs/migrate/after-adoption.md): after a switch adopted an old ledger: dropping the old table (ledger drop-source) and writing it back for an older release (ledger split)
 - [docs/connection-poolers.md](https://github.com/ubgo/sqlb/blob/main/docs/connection-poolers.md): contrib/migrate's ledger behind a transaction-mode pooler (PgBouncer): the transaction-level lock, each engine, the lock options and timeouts
 - [docs/conformance.md](https://github.com/ubgo/sqlb/blob/main/docs/conformance.md): the shared suite in sqlbtest and what each case proves
 - [docs/examples.md](https://github.com/ubgo/sqlb/blob/main/docs/examples.md): the compile-checked catalogues

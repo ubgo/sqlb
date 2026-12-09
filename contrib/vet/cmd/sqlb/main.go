@@ -2,15 +2,20 @@
 //
 //	sqlb vet [--dsn DSN] [packages]    run the analyzers the compiler cannot replace;
 //	                                   with --dsn, also diff every Col declaration against the database
+//	sqlb migrate init --engine E       write cmd/migrate/main.go, the application's migration
+//	                                   command line (github.com/ubgo/sqlb/contrib/migrate/cli)
 //
-// vet is the only subcommand today; migrate and schema are the shape of the
-// next ones, which is why this is a command with subcommands rather than a
-// single-purpose binary. The analyzers are standard analysis.Analyzer values
-// in github.com/ubgo/sqlb/contrib/vet, so an application can also run them
-// from its own test with vet.Check and no binary installed.
+// It is a command with subcommands rather than a single-purpose binary so
+// one install serves every tool. The analyzers are standard
+// analysis.Analyzer values in github.com/ubgo/sqlb/contrib/vet, so an
+// application can also run them from its own test with vet.Check and no
+// binary installed. migrate has init alone: plan, apply and the rest need
+// the application's definitions, so they run in the binary init writes.
 //
-// Exit status is 0 with no findings, 1 with findings, 2 on a usage or load
-// error. Findings are printed one per line as file:line:col: analyzer: message.
+// vet's exit status is 0 with no findings, 1 with findings, 2 on a usage or
+// load error. Findings are printed one per line as file:line:col: analyzer:
+// message. migrate's is 0 when it wrote the file or printed help, 2 when it
+// refused.
 package main
 
 import (
@@ -64,9 +69,20 @@ func openDSN(dsn string) (*sql.DB, string, error) {
 	return db, render.DialectSQLite, err
 }
 
+// usage is what sqlb prints for a command line it does not know.
+const usage = "usage: sqlb vet [--dsn DSN] [--escapes] [packages]\n       sqlb migrate init --engine postgres|mysql|sqlite [--dir cmd/migrate] [--force]"
+
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "migrate" {
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		os.Exit(runMigrate(os.Args[2:], wd, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) < 2 || os.Args[1] != "vet" {
-		fmt.Fprintln(os.Stderr, "usage: sqlb vet [packages]")
+		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet("sqlb vet", flag.ExitOnError)

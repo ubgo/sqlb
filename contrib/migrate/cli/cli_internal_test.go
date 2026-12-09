@@ -71,6 +71,17 @@ func (h *harness) config() Config {
 	}
 }
 
+// commandLine is c's command line up to its flags, with the flags it cannot
+// run without: the words of its name, and for ledger drop-source the table
+// and its confirmation.
+func commandLine(c command) []string {
+	args := strings.Fields(c.name)
+	if c.oneFrom {
+		args = append(args, "--from", "old_migrations", "--confirm", "old_migrations")
+	}
+	return args
+}
+
 // TestMain_RefusesACommandLineBeforeOpening is every command line Main cannot
 // run: each returns ExitRefused, says why on Stderr with the pointer to help,
 // prints nothing on Stdout and opens no database.
@@ -97,6 +108,15 @@ func TestMain_RefusesACommandLineBeforeOpening(t *testing.T) {
 		{"no database", []string{"plan"}, nil, "migrate plan: no database: pass --url or set DATABASE_URL"},
 		{"no opener", []string{"plan", "--url", "x"}, func(c *Config) { c.Open = nil }, "migrate plan: cli.Config.Open is nil"},
 		{"a bad duration", []string{"apply", "--url", "x", "--lock-timeout", "soon"}, nil, `migrate apply: invalid value "soon" for flag -lock-timeout`},
+		{"ledger alone", []string{"ledger"}, nil, "migrate ledger: no subcommand given: split or drop-source"},
+		{"an unknown ledger command", []string{"ledger", "merge", "--url", "x"}, nil, `migrate: unknown command "ledger merge"`},
+		{"--lock-timeout on ledger split", []string{"ledger", "split", "--url", "x", "--lock-timeout", "1s"}, nil, "migrate ledger split: flag provided but not defined: -lock-timeout"},
+		{"--owner on ledger split", []string{"ledger", "split", "--url", "x", "--owner", "acme/widgets"}, nil, "migrate ledger split: flag provided but not defined: -owner"},
+		{"--confirm on ledger split", []string{"ledger", "split", "--url", "x", "--confirm", "old"}, nil, "migrate ledger split: flag provided but not defined: -confirm"},
+		{"drop-source with no --from", []string{"ledger", "drop-source", "--url", "x", "--dry-run"}, nil, "migrate ledger drop-source: --from names the one legacy ledger table to drop, once"},
+		{"drop-source with two --from", []string{"ledger", "drop-source", "--url", "x", "--from", "a", "--from", "b", "--dry-run"}, nil, "migrate ledger drop-source: --from names the one legacy ledger table to drop, once"},
+		{"drop-source with no --confirm", []string{"ledger", "drop-source", "--url", "x", "--from", "old_migrations"}, nil, "migrate ledger drop-source: dropping old_migrations cannot be undone: type the table again with --confirm old_migrations"},
+		{"drop-source confirming another table", []string{"ledger", "drop-source", "--url", "x", "--from", "old_migrations", "--confirm", "old_migration"}, nil, "migrate ledger drop-source: dropping old_migrations cannot be undone"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var h harness
@@ -121,7 +141,7 @@ func TestMain_RefusesACommandLineBeforeOpening(t *testing.T) {
 // or as any command's flag; the usage names every command and every exit
 // code.
 func TestMain_Help(t *testing.T) {
-	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}, {"plan", "-h"}, {"apply", "--help"}} {
+	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}, {"plan", "-h"}, {"apply", "--help"}, {"ledger", "split", "-h"}} {
 		var h harness
 		if code := Main(t.Context(), args, h.config()); code != ExitOK || h.stdout.String() != usage || h.stderr.Len() > 0 {
 			t.Errorf("%q: exit %d, stdout %q, stderr %q", args, code, h.stdout.String(), h.stderr.String())
@@ -148,7 +168,9 @@ func TestMain_ADatabaseThatCannotBeReachedIsExitDatabase(t *testing.T) {
 	for _, c := range commands {
 		t.Run(c.name, func(t *testing.T) {
 			var h harness
-			code := Main(t.Context(), []string{c.name, "--url", "postgres://db/shop", "--direct-url", "postgres://direct/shop"}, h.config())
+			cfg := h.config()
+			cfg.Migrate.Legacy = []migrate.LegacyLedger{{Table: "old_migrations", Owner: "acme/widgets"}}
+			code := Main(t.Context(), append(commandLine(c), "--url", "postgres://db/shop", "--direct-url", "postgres://direct/shop"), cfg)
 			if code != ExitDatabase || !strings.Contains(h.stderr.String(), errNoServer.Error()) || h.tries.Load() == 0 {
 				t.Errorf("exit %d after %d tries, stderr %q", code, h.tries.Load(), h.stderr.String())
 			}
@@ -176,9 +198,15 @@ func TestMain_ADatabaseThatCannotBeReachedIsExitDatabase(t *testing.T) {
 
 // TestMain_AnInvalidContributionIsRefused is a contribution migrate
 // refuses: ExitRefused, with migrate's reason, and no connection tried, on
-// every command.
+// every command that plans. The ledger commands read Config.Legacy and no
+// contribution, so a contribution cannot stop them: they are the way back
+// from a release, whatever its definitions; TestMain_AnInvalidLegacyLedger
+// is theirs.
 func TestMain_AnInvalidContributionIsRefused(t *testing.T) {
 	for _, c := range commands {
+		if c.from {
+			continue
+		}
 		var h harness
 		cfg := h.config()
 		cfg.Contributions = []migrate.Contribution{{Owner: "app", Generation: 1}}
@@ -186,6 +214,38 @@ func TestMain_AnInvalidContributionIsRefused(t *testing.T) {
 		if code != ExitRefused || !strings.Contains(h.stderr.String(), "migrate: refused") || h.tries.Load() > 0 {
 			t.Errorf("%s: exit %d, stderr %q, %d tries", c.name, code, h.stderr.String(), h.tries.Load())
 		}
+	}
+}
+
+// TestMain_AnInvalidLegacyLedger is a Config.Legacy the ledger commands
+// refuse before a connection: an entry with no owner, a --from no entry
+// names, a Translate with no Complete.Row to split by, and a table an entry
+// keeps complete to drop. Each is ExitRefused with migrate's reason.
+func TestMain_AnInvalidLegacyLedger(t *testing.T) {
+	translate := func(r migrate.LegacyRow) (migrate.LegacyRow, error) { return r, nil }
+	known := []migrate.Migration{{Name: "0001", Script: ddl.Script{{SQL: "SELECT 1", Transactional: true}}}}
+	for _, c := range []struct {
+		name   string
+		args   []string
+		legacy []migrate.LegacyLedger
+		says   string
+	}{
+		{"no owner", []string{"ledger", "split"}, []migrate.LegacyLedger{{Table: "old_migrations"}}, "names no Owner"},
+		{"an unknown --from", []string{"ledger", "split", "--from", "other"}, []migrate.LegacyLedger{{Table: "old_migrations", Owner: "acme/widgets"}}, `"other": no entry of Config.Legacy names this table`},
+		{"a Translate with no inverse", []string{"ledger", "split"}, []migrate.LegacyLedger{{Table: "old_migrations", Owner: "acme/widgets", Translate: translate}}, "needs Complete.Row"},
+		{"a table kept complete", []string{"ledger", "drop-source", "--from", "old_migrations", "--confirm", "old_migrations"},
+			[]migrate.LegacyLedger{{Table: "old_migrations", Owner: "acme/widgets", Known: known, Complete: &migrate.LegacyCompletion{}}}, "remove Complete before dropping it"},
+		{"a table no entry names", []string{"ledger", "drop-source", "--from", "other", "--dry-run"}, []migrate.LegacyLedger{{Table: "old_migrations", Owner: "acme/widgets"}}, "no entry of Config.Legacy names this table"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var h harness
+			cfg := h.config()
+			cfg.Migrate.Legacy = c.legacy
+			code := Main(t.Context(), append(c.args, "--url", "x"), cfg)
+			if code != ExitRefused || !strings.Contains(h.stderr.String(), c.says) || h.tries.Load() > 0 {
+				t.Errorf("exit %d, stderr %q, %d tries", code, h.stderr.String(), h.tries.Load())
+			}
+		})
 	}
 }
 
@@ -257,6 +317,11 @@ func TestExitCode_EverySentinel(t *testing.T) {
 		if got := exitCode(wrap(err)); got != ExitLocked {
 			t.Errorf("%v: exit %d, want ExitLocked", err, got)
 		}
+	}
+	// An old ledger drop-source will not drop is the data's refusal: the
+	// rows must be adopted first, which running again later does not do.
+	if got := exitCode(wrap(migrate.ErrLedgerSourceNotRecorded)); got != ExitRefused {
+		t.Errorf("ErrLedgerSourceNotRecorded: exit %d, want ExitRefused", got)
 	}
 	if got := exitCode(wrap(errors.New("pq: relation does not exist"))); got != ExitDatabase {
 		t.Errorf("a database error: exit %d", got)

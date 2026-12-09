@@ -9,6 +9,7 @@ The analyzers behind `sqlb vet`: the checks the compiler cannot make, as standar
 - [Against the database](#against-the-database)
 - [The escape-hatch listing](#the-escape-hatch-listing)
 - [Running it](#running-it)
+- [sqlb migrate init](#sqlb-migrate-init)
 - [Why a contrib module](#why-a-contrib-module)
 
 ## Setup
@@ -164,6 +165,18 @@ go vet -vettool=./sqlbvet ./...
 The install script above puts a prebuilt `sqlbvet` beside `sqlb`, so it can be used without building it first; it is also published on its own as `sqlbvet_<version>_<os>_<arch>` archives on the [`sqlbvet` releases](https://github.com/ubgo/sqlb/releases?q=sqlbvet%2F&expanded=true).
 
 Programmatically, `Run(dir, patterns...)` returns the `Finding` values — each carrying `Pos`, `Analyzer`, `Message`, `Warning` and, for the index findings, a `Kind` — and `RunWith` takes the analyzer set; `Failing` says whether any finding is an error, which is what decides an exit code.
+
+## sqlb migrate init
+
+The `sqlb` command also writes an application's migration command line, the binary [`contrib/migrate/cli`](../migrate/README.md#the-command-line) runs in. That binary has to be the application's own, because the definitions it compares the database with are the application's Go code; a tool installed on its own cannot import them, so `init` is the one migrate command `sqlb` runs:
+
+```
+go run github.com/ubgo/sqlb/contrib/vet/cmd/sqlb migrate init --engine postgres
+```
+
+It writes `cmd/migrate/main.go` (`--dir` puts it elsewhere): the engine's driver imported for its side effect (`pgx`, `go-sql-driver/mysql` or `modernc.org/sqlite`), its dialect (`pg`, `mysql` or `sqlite`), and `cli.Main` handed an opener, `contributions()` and `config()`. Those two return nothing and the bare dialect until you fill them with what the application's start passes to `migrate.Auto`, ideally by calling the start's own code. Then `go run ./cmd/migrate status`, `plan`, `apply`, `ledger split` and the rest run as the start would. A file already there is refused unless `--force`; the same file again is fine. Any other `sqlb migrate <command>` exits 2 and names the `go run ./cmd/migrate <command>` to use. `--engine` is required, one of `postgres`, `mysql` and `sqlite`; the exit status is 0 when the file was written and 2 when the command line was refused.
+
+The module writes text only and depends on no part of `contrib/migrate` (no contrib module depends on a sibling). What keeps the file compiling is `contrib/migrate/enginetest/scaffold/<engine>/main.go`, a copy of each engine's output built against `cli` by that module, and `TestScaffold_IsTheCompiledCopy` here, which requires `init`'s output to equal the copy byte for byte. Each scaffold was also run (`status`, `apply`) on SQLite, Postgres 17 and MySQL 8.4.
 
 ## Why a contrib module
 

@@ -38,11 +38,11 @@ import (
 func (p *planner) planCarriedIndex(c indexChange) {
 	build, table, err := carriedIndex[mysql.Dialect](c.t.def, c.name, true)
 	detail := indexDetail(c, false)
-	switch {
-	case err == errNotAlterable:
+	switch err {
+	case errNotAlterable:
 		p.refuse(c.path, fmt.Sprintf("%s (%s): the table can be created but not altered: adding an index needs the engine's own CREATE TABLE builder (%s), which carries the index's statement, and this table is a %T", c.kind, c.why, builderName(p.engine), c.t.def), nil)
 		return
-	case err == errNoIndexBuilder:
+	case errNoIndexBuilder:
 		ct := c.t.def.(*ddl.CreateTableReady[mysql.Dialect])
 		key, ok := tableKey(ct, c)
 		if !ok {

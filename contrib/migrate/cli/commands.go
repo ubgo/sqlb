@@ -380,3 +380,62 @@ func writeJSON(out io.Writer, v any) error {
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
 }
+
+// runSplit runs migrate.SplitLedger over the --from tables (every legacy
+// ledger table without one) and prints each row it wrote, or would write
+// under --dry-run, into which table.
+func runSplit(ctx context.Context, db *sql.DB, inv invocation, out io.Writer) (int, error) {
+	rows, err := migrate.SplitLedger(ctx, db, inv.runConfig, inv.from...)
+	if err != nil {
+		return 0, err
+	}
+	if inv.json {
+		return ExitOK, writeJSON(out, struct {
+			DryRun bool               `json:"dry_run"`
+			Split  []jsonCompletedRow `json:"split"`
+		}{inv.dryRun, jsonCompleted(rows)})
+	}
+	if len(rows) == 0 {
+		_, err = io.WriteString(out, "nothing to split: every legacy ledger table records what the ledger holds for it\n")
+		return ExitOK, err
+	}
+	verb := "wrote"
+	if inv.dryRun {
+		verb = "would write"
+	}
+	var b strings.Builder
+	for _, r := range rows {
+		fmt.Fprintf(&b, "%s %s %s into %s\n", verb, r.Owner, r.Name, r.Into)
+	}
+	_, err = io.WriteString(out, b.String())
+	return ExitOK, err
+}
+
+// runDropSource runs migrate.DropLedgerSource on the one --from table and
+// prints what it found and did: nothing for a table that is not there, the
+// rows it held otherwise, every one recorded in the ledger.
+func runDropSource(ctx context.Context, db *sql.DB, inv invocation, out io.Writer) (int, error) {
+	found, err := migrate.DropLedgerSource(ctx, db, inv.runConfig, inv.from[0])
+	if err != nil {
+		return 0, err
+	}
+	if inv.json {
+		return ExitOK, writeJSON(out, struct {
+			Table   string `json:"table"`
+			There   bool   `json:"there"`
+			Rows    int    `json:"rows"`
+			Dropped bool   `json:"dropped"`
+		}{found.Table, found.There, found.Rows, found.There && !inv.dryRun})
+	}
+	var line string
+	switch {
+	case !found.There:
+		line = fmt.Sprintf("%s is not there: nothing to drop\n", found.Table)
+	case inv.dryRun:
+		line = fmt.Sprintf("would drop %s: %d rows, every one recorded in the ledger\n", found.Table, found.Rows)
+	default:
+		line = fmt.Sprintf("dropped %s: %d rows, every one recorded in the ledger\n", found.Table, found.Rows)
+	}
+	_, err = io.WriteString(out, line)
+	return ExitOK, err
+}

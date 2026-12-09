@@ -180,9 +180,11 @@ type LegacyCompletion struct {
 	Made func(m Migration) bool
 }
 
-// CompletedRow is one migration Auto recorded so a legacy ledger holds it
-// (LegacyLedger.Complete): the owner and name, and the table the row was
-// written into.
+// CompletedRow is one migration row written into a legacy ledger so the
+// numbered releases that read it find the migration done: by Auto, keeping
+// the ledger complete (LegacyLedger.Complete), or by SplitLedger, writing it
+// back from the central ledger. The owner and name, and the table the row
+// was written into.
 type CompletedRow struct {
 	Owner, Name string
 	// Into is the table the row was written into, schema-qualified when

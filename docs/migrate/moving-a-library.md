@@ -265,7 +265,7 @@ Before the first `Auto` a statement marked `IsMigration` that the old ledger sho
 
 ## What to delete, and what to keep
 
-Delete the library's own migration runner, its ledger code, its lock code and every hand-written `CREATE TABLE`. Keep the frozen history (it is `Known`), the old checksum function while old rows use it (`Translate` verifies with it), and the public entry points with their signatures. Stand-ins for a `sqlb` gap, kept while the fix was built, go when the release lands.
+Delete the library's own migration runner, its ledger code, its lock code and every hand-written `CREATE TABLE`. Keep the frozen history (it is `Known`), the old checksum function while old rows use it (`Translate` verifies with it), and the public entry points with their signatures. Stand-ins for a `sqlb` gap, kept while the fix was built, go when the release lands. The old ledger table itself stays in each database as the way back; an application drops it after its rollback window with `ledger drop-source`, and `ledger split` writes it back if an older release must run again, which for a `Translate` needs `Complete.Row` ([After adoption](./after-adoption.md)).
 
 ## Tests the moves ran
 

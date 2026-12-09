@@ -20,7 +20,7 @@ go get github.com/ubgo/sqlb/contrib/migrate        # auto mode: every module's t
 
 Every module is tagged together: the core as `v0.1.0`, each contrib module as `contrib/<name>/v0.1.0`. Inside the repository a committed `go.work` resolves the modules against each other.
 
-The `sqlb` command-line checker, and the `sqlbvet` tool for `go vet -vettool`, install with `go install github.com/ubgo/sqlb/contrib/vet/cmd/sqlb@latest`, or as prebuilt binaries for macOS and Linux with `curl -fsSL https://raw.githubusercontent.com/ubgo/sqlb/main/install.sh | sh` (`install.ps1` on Windows); see [contrib/vet](contrib/vet/README.md).
+The `sqlb` command-line checker, and the `sqlbvet` tool for `go vet -vettool`, install with `go install github.com/ubgo/sqlb/contrib/vet/cmd/sqlb@latest`, or as prebuilt binaries for macOS and Linux with `curl -fsSL https://raw.githubusercontent.com/ubgo/sqlb/main/install.sh | sh` (`install.ps1` on Windows); see [contrib/vet](contrib/vet/README.md). `sqlb migrate init --engine postgres` writes an application's migration command line, `cmd/migrate/main.go` ([sqlb migrate init](contrib/vet/README.md#sqlb-migrate-init)).
 
 ## Why it exists
 
