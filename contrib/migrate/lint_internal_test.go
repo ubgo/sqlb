@@ -89,11 +89,14 @@ func TestLint_EveryKindMapsToItsCodes(t *testing.T) {
 	for _, code := range lintAnyKind {
 		raisedBy[code] = true
 	}
+	// SB501 is about a hint, not a change: StaleHints raises it, and
+	// TestStaleHints_* holds it there.
+	raisedBy[LintStaleHint] = true
 	doc, err := os.ReadFile(lintDoc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	numbered := regexp.MustCompile(`^SB[1-4][0-9][0-9]$`)
+	numbered := regexp.MustCompile(`^SB[1-5][0-9][0-9]$`)
 	seen := map[LintCode]bool{}
 	for _, code := range LintCodes() {
 		if seen[code] {
@@ -101,7 +104,7 @@ func TestLint_EveryKindMapsToItsCodes(t *testing.T) {
 		}
 		seen[code] = true
 		if !numbered.MatchString(string(code)) {
-			t.Errorf("%s is not SB1xx to SB4xx", code)
+			t.Errorf("%s is not SB1xx to SB5xx", code)
 		}
 		if !raisedBy[code] {
 			t.Errorf("%s is raised by no kind and by no change", code)

@@ -338,6 +338,9 @@ Each command plans with every contribution. `--owner` only filters what is print
 | `--owner OWNER` | `prune` | the one owner to prune, required, whether or not a contribution has it; `app` for the application's extensions |
 | `--drop-extensions` | `prune` | with `--owner app`: drop the extensions a run created that nothing declares or requires (`Pruning.DropExtensions`) |
 | `--ignore CODE` | `lint` | a code not to fail on, repeatable; it is still printed, marked `(ignored)`; a code that does not exist is refused |
+| `--files` | `lint` | lints the versioned directory's newest file (`LintFiles`) instead of the plan; no database |
+| `--file VERSION` | `lint` | lints that versioned file, repeatable; implies `--files` |
+| `--stale-hints` | `lint` | adds SB501 for each rename hint the database (or, with `--files`, the folded state) no longer needs (`StaleHints`, `StaleHintsFiles`) |
 | `--format text\|json` | `plan`, `status`, `drift`, `apply`, `lint`, `ledger split`, `ledger drop-source` | the output's form; `sql` prints SQL only |
 | `--lock-wait DURATION` | `apply`, `prune`, `ledger split`, `ledger drop-source` | `Config.Ledger.Lock.Wait`; negative tries the lock once |
 | `--lock-timeout DURATION` | `apply`, `prune` | `Config.LockTimeout` |

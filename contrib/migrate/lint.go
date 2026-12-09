@@ -111,6 +111,7 @@ var lintCodeList = []LintCode{
 	LintSetNotNull, LintAddForeignKey, LintCheck, LintValidateConstraint, LintTypeChange, LintUniqueIndex,
 	LintOlderRefused, LintGenerationNotRaised, LintOlderBreaks, LintEnumLabel,
 	LintRewrite, LintPlainIndex,
+	LintStaleHint,
 }
 
 // LintCodes is every code Lint can report, in order: what a command line

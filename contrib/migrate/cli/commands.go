@@ -448,9 +448,27 @@ func runDropSource(ctx context.Context, db *sql.DB, inv invocation, out io.Write
 // ExitDifference when one has a code not passed to --ignore. An ignored code
 // is still printed, so the output says what was accepted.
 func runLint(ctx context.Context, db *sql.DB, inv invocation, out io.Writer) (int, error) {
-	all, err := migrate.Lint(ctx, db, inv.runConfig, inv.cfg.Contributions...)
+	var all []migrate.Diagnostic
+	var err error
+	if inv.files {
+		all, err = migrate.LintFiles(ctx, inv.runConfig, *inv.cfg.Migrations, inv.fileVersions...)
+	} else {
+		all, err = migrate.Lint(ctx, db, inv.runConfig, inv.cfg.Contributions...)
+	}
 	if err != nil {
 		return 0, err
+	}
+	if inv.staleHints {
+		var stale []migrate.Diagnostic
+		if inv.files {
+			stale, err = migrate.StaleHintsFiles(ctx, inv.runConfig, *inv.cfg.Migrations, inv.cfg.Contributions...)
+		} else {
+			stale, err = migrate.StaleHints(ctx, db, inv.runConfig, inv.cfg.Contributions...)
+		}
+		if err != nil {
+			return 0, err
+		}
+		all = append(all, stale...)
 	}
 	var diags []migrate.Diagnostic
 	for _, d := range all {

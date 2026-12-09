@@ -10,11 +10,14 @@ The codes are sqlb's own, `SB` and three digits, each a fixed number that never 
 | `SB2xx` | data-checked: a row can refuse the change, which stops the owner's run at start-up |
 | `SB3xx` | breaking for older releases, read from the ledger's `effect` and `generation` columns, and an enum label older releases do not know |
 | `SB4xx` | long lock: writes to the table wait while the change runs |
+| `SB5xx` | hints: a rename hint the database no longer needs (`--stale-hints`) |
 
 ## Contents
 
 - [Running it](#running-it)
 - [From Go](#from-go)
+- [Versioned files](#versioned-files)
+- [Stale hints](#stale-hints)
 - [The codes](#the-codes)
 - [What lint does not judge](#what-lint-does-not-judge)
 
@@ -48,6 +51,27 @@ for _, d := range diagnostics {
 ```
 
 `migrate.Lint` returns one `migrate.Diagnostic` per code and object, in plan order: `Code`, `Owner`, `Object` (the change's object path), `Kind` and `Message`. `migrate.LintCodes()` lists every code.
+
+## Versioned files
+
+In [versioned mode](versioned.md) the change set under review is a file, and `migrate lint --files` lints it with no database: the newest file by default, or each `--file VERSION` given. A file's operations are the planner's changes written down, so they raise the same codes through the same table as a plan. The SB3xx codes read the ledger the file meets, which is the rows the files before it fold to: every database that applied the directory in order holds them.
+
+```text
+$ go run ./cmd/migrate lint --files
+SB102 acme/widgets: table "widgets" column "color": drops the column and every value it holds (drop column, retired; ...)
+SB301 acme/widgets: table "widgets" column "color": breaking: once it runs, a release of acme/widgets below generation 2 refuses to start (every generation may start); ship the new shape in one release and its removal in the next
+```
+
+Two codes read what only a database has. SB402 needs the table's row estimate, so a file never raises it. SB401 follows the operation's recorded `Rewrites`, and on Postgres a file marks a column added with a default as rewriting the table without measuring it, so a file may raise SB401 where `Auto` would not. From Go: `migrate.LintFiles(ctx, cfg, dir, versions...)`.
+
+## Stale hints
+
+A rename hint (`RenameTable`, `RenameColumn`, `RenameIndex`, `RenameConstraint`) is needed until every database has run the rename. `--stale-hints` adds an SB501 for every hint the database read no longer needs: it has the declared name and none of the old ones. With `--files` it judges the state the directory folds to. Lint sees one database, so the message says the rename ran here; remove the hint once every database has run it, and raise the owner's generation, since the hints are part of its definitions. From Go: `migrate.StaleHints(ctx, db, cfg, contributions...)` and `migrate.StaleHintsFiles(ctx, cfg, dir, contributions...)`.
+
+```text
+$ go run ./cmd/migrate lint --stale-hints --ignore SB501
+SB501 acme/widgets: table "widgets" column "colour": the rename from "color" ran here: the database has the declared name and none of the old; remove the hint once every database has run it (a change of definitions: raise the Generation) (ignored)
+```
 
 ## The codes
 
@@ -187,10 +211,18 @@ SB401 acme/widgets: table "widgets" column "created": the engine rewrites the wh
 SB402 acme/notes: table "notes" index "notes_body": builds the index without CONCURRENTLY on a table of about 1000000 rows, estimated; writes wait for the whole build. Declare it Concurrently()
 ```
 
+### SB501
+
+**Stale rename hint** (`migrate.LintStaleHint`). Reported only under `--stale-hints`: a rename hint the database (or the directory's folded state) no longer needs, since it has the declared name and none of the old ones. A table or object under neither name is not reported. Retirement hints are not judged.
+
+```text
+SB501 acme/notes: table "memos": the rename from "notes" ran here: the database has the declared name and none of the old; remove the hint once every database has run it (a change of definitions: raise the Generation)
+```
+
 ## What lint does not judge
 
 - **Hand-written migrations, statements and steps.** Their effect is their author's; the plan cannot read it from the text. They raise nothing.
-- **Versioned files.** Lint reads the plan auto mode would run. Linting the files of versioned mode follows with versioned mode.
+- **A file's row estimates.** `--files` reads no database, so it never raises SB402.
 - **Other databases.** The SB3xx codes read this database's ledger. Another database at another generation may be judged otherwise.
 
-**Tests.** `TestLint_EveryKindMapsToItsCodes` is the detector: every change kind has a line in the lint table, raises only its own codes and the codes any change may raise, can raise each of its own, and every code is numbered in its family and has a section on this page. `TestLint_RaisesOnlyWhatTheChangeSays` pins each condition. `TestLint_EnumLabel_Postgres` raises SB304 for a label added to a native enum on Postgres 17 and 18. `TestLint_Engines` lints a retired table on SQLite, Postgres 17 and 18 and MySQL 8.4 (SB101, SB301, SB302 with the generation not raised, SB303 under `NewerAllow`), runs the command line's exit codes with and without `--ignore`, and on Postgres builds a million-row table to raise SB402 for a plain index and not for the same index declared `Concurrently()`. Each condition, the detector and the exit code were broken with the package still compiling, and each failed a named test.
+**Tests.** `TestLint_EveryKindMapsToItsCodes` is the detector: every change kind has a line in the lint table, raises only its own codes and the codes any change may raise, can raise each of its own, and every code is numbered in its family and has a section on this page. `TestLint_RaisesOnlyWhatTheChangeSays` pins each condition. `TestLint_EnumLabel_Postgres` raises SB304 for a label added to a native enum on Postgres 17 and 18. `TestLintFiles_LintsAsTheLivePlan` climbs six generations on SQLite, Postgres 17 and 18 and MySQL 8.4 and requires each generation's file to raise the codes the live plan raises before it runs (SB401 and SB402 aside); `TestLintFiles_ReadsTheLedgerTheFileMeets` raises SB302 from the state the earlier file folds to. `TestStaleHints_AfterTheRenameRan` finds no stale hint before a column and a table are renamed and both after, on the database and in the files, through the command line too; `TestHintStale_OnlyWhenTheOldNameIsGone` pins each case. `TestLint_Engines` lints a retired table on SQLite, Postgres 17 and 18 and MySQL 8.4 (SB101, SB301, SB302 with the generation not raised, SB303 under `NewerAllow`), runs the command line's exit codes with and without `--ignore`, and on Postgres builds a million-row table to raise SB402 for a plain index and not for the same index declared `Concurrently()`. Each condition, the detector and the exit code were broken with the package still compiling, and each failed a named test.
