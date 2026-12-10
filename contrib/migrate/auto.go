@@ -981,7 +981,7 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("%w (owner %s)", err, owner)
 	}
-	live, err := src.read(ctx, liveNames(o, h))
+	live, err := src.read(ctx, liveNames(o, h, s.refs))
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("migrate: %s: reading the catalogue: %w", owner, err)
 	}

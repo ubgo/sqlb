@@ -82,6 +82,9 @@ func planRenames(o owned, live catalog.Snapshot, h hints, refs references, cfg C
 	for _, t := range tables {
 		p.renameTable(t, after.Tables)
 	}
+	for _, t := range o.extends {
+		readExtendedRenamed(t, live, refs, after.Tables)
+	}
 	for key, lt := range after.Tables {
 		after.Tables[key] = refs.rewrite(lt, live.DefaultSchema)
 	}
@@ -432,6 +435,49 @@ func renameConstraintIn(lt *catalog.Table, from, to string) {
 		}
 	}
 	renamed(lt.NotValid, from, to)
+}
+
+// readExtendedRenamed makes after read table t, which the owner extends and
+// another owner renames (refs), under its declared name when the snapshot
+// has it only under its old one: in a plan made from one snapshot (PlanDB,
+// Check, Status) the table's owner's rename has not run, and the owner's
+// columns and indexes on it would read as missing. Auto plans each owner
+// after the ones before it ran, so it finds the table under its new name and
+// this does nothing. The table's owner plans the rename; this plans nothing.
+func readExtendedRenamed(t ownedTable, live catalog.Snapshot, refs references, after map[string]catalog.Table) {
+	key := catalog.Key(t.desc.Schema, t.desc.Name)
+	if _, ok := after[key]; ok {
+		return
+	}
+	for _, old := range extendedOldNames(t, refs) {
+		lt, ok := live.Tables[old]
+		if !ok {
+			continue
+		}
+		lt = cloneTable(lt)
+		lt.Name = t.desc.Name
+		after[key] = lt
+		return
+	}
+}
+
+// extendedOldNames is every name, as catalog.Key writes it, that another
+// owner's rename hint (refs) says extended table t had, sorted.
+func extendedOldNames(t ownedTable, refs references) []string {
+	var out []string
+	for old, to := range refs.tables {
+		// The key is catalog.Key(schema, old name): the extended table's
+		// schema, or bare in the default one.
+		sameSchema := !strings.Contains(old, ".")
+		if t.desc.Schema != "" {
+			sameSchema = strings.HasPrefix(old, t.desc.Schema+".")
+		}
+		if to == t.desc.Name && sameSchema {
+			out = append(out, old)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // references is every table and column rename the hints of a run's owners
