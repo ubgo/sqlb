@@ -32,9 +32,8 @@ var m20261209140000 = migrate.File{
 					Transactional: true,
 				},
 				{
-					SQL:           `ALTER TABLE "vg_memos" RENAME CONSTRAINT "vg_notes_id_not_null" TO "vg_memos_id_not_null"`,
+					SQL:           `DO $sqlb_not_null$ DECLARE r record; BEGIN FOR r IN SELECT con.conname, v.now FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1] JOIN (VALUES ('id', 'vg_notes_id_not_null', 'vg_memos_id_not_null')) AS v(col, was, now) ON v.col = a.attname WHERE con.conrelid = '"vg_memos"'::regclass AND con.contype = 'n' AND cardinality(con.conkey) = 1 AND left(con.conname, length(v.was)) = v.was AND substr(con.conname, length(v.was) + 1) ~ '^[0-9]*$' AND con.conname <> v.now LOOP EXECUTE format('ALTER TABLE %s RENAME CONSTRAINT %I TO %I', '"vg_memos"', r.conname, r.now); END LOOP; END $sqlb_not_null$`,
 					Transactional: true,
-					SkipIf:        `SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"vg_memos"'::regclass AND contype = 'n' AND conname = 'vg_notes_id_not_null')`,
 				},
 			},
 		},

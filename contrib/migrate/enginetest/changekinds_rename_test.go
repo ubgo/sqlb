@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -438,5 +439,55 @@ func TestPostgres_GetExprReadsPastAPlanSnapshot(t *testing.T) {
 	}
 	if got := read("SELECT pg_get_expr(conbin, conrelid) FROM pg_constraint WHERE conrelid = 'rx_widgets'::regclass AND contype = 'c'"); got != "(sku <> ''::text)" {
 		t.Errorf("pg_get_expr inside the snapshot prints %s after the rename; the rename step assumes it prints the new name, (sku <> ''::text)", got)
+	}
+}
+
+// TestChangeRenameTable_PostgresNumberedNotNull: nn_a has a column b_id and
+// nn_a_b a column id, so on Postgres 18 both NOT NULL constraints derive
+// nn_a_b_id_not_null and the second table's gets a number. Renamed to nn_c,
+// nn_a_b's constraint takes the name a fresh nn_c gives it, number or not;
+// a NOT NULL constraint named by hand keeps its name. On 17, which names no
+// NOT NULL constraint, the rename runs the same plan and finds nothing.
+func TestChangeRenameTable_PostgresNumberedNotNull(t *testing.T) {
+	e := autoEngines()[render.DialectPostgres]
+	db := e.open(t)
+	drop := func() {
+		for _, n := range []string{"nn_a", "nn_a_b", "nn_c", "nn_ledger", "nn_ledger_lock"} {
+			_, _ = db.Exec("DROP TABLE IF EXISTS " + n)
+		}
+	}
+	drop()
+	t.Cleanup(drop)
+	cfg := autoConfig(e, "nn")
+	a, ab, c := sqlb.Table{Name: "nn_a"}, sqlb.Table{Name: "nn_a_b"}, sqlb.Table{Name: "nn_c"}
+	tables := func(second sqlb.Table) []migrate.Table {
+		aID, bID := sqlb.Col[int64](a, "id"), sqlb.Col[int64](a, "b_id")
+		id, label := sqlb.Col[int64](second, "id"), sqlb.Col[string](second, "label")
+		return []migrate.Table{
+			pg.CreateTable(a).Column(ddl.Column(aID), ddl.Column(bID)).Clause(pg.PrimaryKey(aID)),
+			pg.CreateTable(second).Column(ddl.Column(id), ddl.Column(label)).Clause(pg.PrimaryKey(id)),
+		}
+	}
+	if _, err := migrate.Auto(t.Context(), db, cfg, migrate.Contribution{Owner: "acme/nn", Generation: 1, Tables: tables(ab)}); err != nil {
+		t.Fatal(err)
+	}
+	pg18 := scalarOf(t, db, "SHOW server_version_num") >= "180000"
+	if pg18 {
+		if got := scalarOf(t, db, `SELECT conname FROM pg_constraint WHERE conrelid = 'nn_a_b'::regclass AND contype = 'n' AND conkey = ARRAY[1]::int2[]`); got != "nn_a_b_id_not_null1" {
+			t.Fatalf("nn_a_b.id's NOT NULL constraint is %q; the case needs Postgres to number it", got)
+		}
+		mustExec(t, db, `ALTER TABLE nn_a_b RENAME CONSTRAINT nn_a_b_label_not_null TO label_given_by_hand`)
+	}
+	gen2 := migrate.Contribution{Owner: "acme/nn", Generation: 2, Tables: tables(c), Renames: []migrate.Rename{migrate.RenameTable(c, "nn_a_b")}}
+	if _, err := migrate.Auto(t.Context(), db, cfg, gen2); err != nil {
+		t.Fatal(err)
+	}
+	if !pg18 {
+		return
+	}
+	for col, want := range map[int]string{1: "nn_c_id_not_null", 2: "label_given_by_hand"} {
+		if got := scalarOf(t, db, fmt.Sprintf(`SELECT conname FROM pg_constraint WHERE conrelid = 'nn_c'::regclass AND contype = 'n' AND conkey = ARRAY[%d]::int2[]`, col)); got != want {
+			t.Errorf("column %d's NOT NULL constraint is %q, want %q", col, got, want)
+		}
 	}
 }

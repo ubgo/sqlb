@@ -562,41 +562,49 @@ func (r references) rewrite(lt catalog.Table, defaultSchema string) catalog.Tabl
 }
 
 // renameNotNullConstraints renames, after table from was renamed to tr, the
-// NOT NULL constraint of each of columns that has the name Postgres derives
-// from the table, <table>_<column>_not_null cut to fit
-// (postgresObjectName), to the name a fresh CREATE TABLE of tr gives it.
-// Postgres 18 catalogues NOT NULL as a named constraint and keeps its name
-// when the table is renamed, so without this a renamed table and a fresh
-// one differ in those names (pg_dump prints the old ones); Postgres 17 has
-// no such constraint, so each statement is skipped when the old name is not
-// in the catalogue (SkipIf), as it is when the constraint was named by hand.
+// NOT NULL constraint of each of columns whose name is the one Postgres
+// derived from the old table, <table>_<column>_not_null cut to fit
+// (postgresObjectName), or that name with the number Postgres appends when
+// another constraint in the schema already had it, to the name a fresh
+// CREATE TABLE of tr gives it. Postgres 18 catalogues NOT NULL as a named
+// constraint and keeps its name when the table is renamed, so without this a
+// renamed table and a fresh one differ in those names (pg_dump prints the
+// old ones). The constraint is found by its column in the catalogue, so a
+// name given by hand is left alone, and on Postgres 17, which has no such
+// constraint, the statement finds nothing. One DO block per table.
 func renameNotNullConstraints(d render.Dialect, tr sqlb.Table, from string, columns []string) (ddl.Script, error) {
 	lit, ok := d.(render.LiteralQuoting)
 	if !ok {
 		return nil, fmt.Errorf("%w: the Postgres dialect writes no literal", render.ErrUnsupportedDialect)
 	}
-	table, err := lit.QuoteLiteral(tr.Qualified(d))
-	if err != nil {
-		return nil, err
+	var firstErr error
+	q := func(v string) string {
+		out, err := lit.QuoteLiteral(v)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return out
 	}
-	var out ddl.Script
+	var rows []string
 	for _, c := range columns {
 		was, now := postgresObjectName(from, c, "not_null"), postgresObjectName(tr.Name, c, "not_null")
-		if was == now {
-			continue
+		if was != now {
+			rows = append(rows, "("+q(c)+", "+q(was)+", "+q(now)+")")
 		}
-		s, err := pg.AlterTable(tr).Clause(pg.RenameConstraint(pg.TableConstraint{Table: tr, Name: was}, pg.TableConstraint{Table: tr, Name: now})).Build()
-		if err != nil {
-			return nil, err
-		}
-		name, err := lit.QuoteLiteral(was)
-		if err != nil {
-			return nil, err
-		}
-		for i := range s {
-			s[i].SkipIf = "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = " + table + "::regclass AND contype = 'n' AND conname = " + name + ")"
-		}
-		out = append(out, s...)
 	}
-	return out, nil
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	table := q(tr.Qualified(d))
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	sql := "DO $sqlb_not_null$ DECLARE r record; BEGIN FOR r IN " +
+		"SELECT con.conname, v.now FROM pg_catalog.pg_constraint con " +
+		"JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1] " +
+		"JOIN (VALUES " + strings.Join(rows, ", ") + ") AS v(col, was, now) ON v.col = a.attname " +
+		"WHERE con.conrelid = " + table + "::regclass AND con.contype = 'n' AND cardinality(con.conkey) = 1 " +
+		"AND left(con.conname, length(v.was)) = v.was AND substr(con.conname, length(v.was) + 1) ~ '^[0-9]*$' AND con.conname <> v.now " +
+		"LOOP EXECUTE format('ALTER TABLE %s RENAME CONSTRAINT %I TO %I', " + table + ", r.conname, r.now); END LOOP; END $sqlb_not_null$"
+	return ddl.Script{{SQL: sql, Transactional: true}}, nil
 }
