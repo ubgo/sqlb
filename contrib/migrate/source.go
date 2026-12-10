@@ -4,11 +4,13 @@ import (
 	"context"
 
 	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/render"
 )
 
-// A plan reads six things: the ledger's rows, an owner's last recorded
+// A plan reads seven things: the ledger's rows, an owner's last recorded
 // state, the old ledgers Config.Legacy names, the catalogue of the tables it
-// compares, the owner's named enum types, and the engine's answers to what
+// compares, who holds the names the owner may make a table or an index
+// under, the owner's named enum types, and the engine's answers to what
 // text alone cannot judge. Auto,
 // PlanDB, Check and Inspect read them from the live database, inside the
 // snapshot session.snapshot opens; a versioned directory's diff reads them
@@ -27,6 +29,10 @@ type source interface {
 	readLegacy(ctx context.Context, legacy []LegacyLedger) ([]legacySource, error)
 	// read is the catalogue of the named tables (catalog.Read's contract).
 	read(ctx context.Context, names []string) (catalog.Snapshot, error)
+	// relations is the object holding each of names where the engine keeps
+	// tables and indexes in one namespace (catalog.Relations's contract);
+	// nil on MySQL, whose index names are per table, and for no names.
+	relations(ctx context.Context, names []string) (map[string]catalog.Relation, error)
 	// canonicalise is the engine's answers for o's tables against live.
 	canonicalise(ctx context.Context, o owned, live catalog.Snapshot) (canonical, error)
 	// enums is o's declared enum types as the database has them
@@ -62,6 +68,15 @@ func (l liveSource) readLegacy(ctx context.Context, legacy []LegacyLedger) ([]le
 // read reads the catalogue.
 func (l liveSource) read(ctx context.Context, names []string) (catalog.Snapshot, error) {
 	return catalog.Read(ctx, l.q, l.s.cfg.Dialect, names)
+}
+
+// relations reads who holds each name, on an engine that keeps tables and
+// indexes in one namespace.
+func (l liveSource) relations(ctx context.Context, names []string) (map[string]catalog.Relation, error) {
+	if len(names) == 0 || !sharesNamespace(render.DialectName(l.s.cfg.Dialect)) {
+		return nil, nil
+	}
+	return catalog.Relations(ctx, l.q, l.s.cfg.Dialect, names)
 }
 
 // enums reads the owner's enum types.
