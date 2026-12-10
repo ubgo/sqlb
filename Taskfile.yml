@@ -280,9 +280,9 @@ tasks:
       - go test -race -count=1 ./...
 
   test:pooler:
-    desc: Run contrib/migrate's connection pooler proofs (the ledger, its locks, the change runner and Auto) - each test starts Postgres 17 and PgBouncer (transaction mode) in Docker itself, removes them after, and skips without Docker
+    desc: Run contrib/migrate's connection pooler proofs (the ledger, its locks, the change runner, Auto and RunLocked) - each test starts Postgres 17 and PgBouncer (transaction mode) in Docker itself, removes them after, and skips without Docker
     cmds:
-      - testlock go test -race -count=1 -run 'TestLedger_BehindATransactionPooler|TestLocks_OnPostgres|TestChangeRunner_BehindATransactionPooler|TestAuto_ThreeProcessesBehindATransactionPooler' ./contrib/migrate/enginetest/...
+      - testlock go test -race -count=1 -run 'TestLedger_BehindATransactionPooler|TestLocks_OnPostgres|TestChangeRunner_BehindATransactionPooler|TestAuto_ThreeProcessesBehindATransactionPooler|TestRunLocked_BehindATransactionPooler' ./contrib/migrate/enginetest/...
 
   test:pg:
     desc: Run the Postgres proof against PG_DSN (default the scratch database) with the race detector - driver-pgx, vet's catalogue and drift checks, and the migration ledger

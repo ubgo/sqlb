@@ -4,6 +4,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Added
+
+- **`contrib/migrate`: `RunLocked` runs a function under the migration lock.** Use case: an application whose schema is changed both by contrib/migrate and by another tool's schema step (its own `CREATE` and `ALTER`, run at start-up) has to keep that step from running while a replica's `Auto` run changes the same database, and keep two replicas' steps apart. The lock and its waiting rules existed, but the waiting loop for the transaction-level lock was unexported, so such an application wrote its own retry loop around the advisory lock and had to copy the key and the wait policy by hand. `RunLocked(ctx, db, cfg, fn func(ctx, tx sqlb.DBTX) error)` runs `fn` in one transaction while the lock `Auto` takes for `cfg` is held (its default name, MySQL's per-database name and every `Config.Legacy` lock included), and `Ledger.RunLocked(ctx, db, fn)` does the same under a `Ledger`'s lock. A `TxLocker` is taken as the transaction's first statement and ends with it, so it works behind a transaction pooler, and a waiting replica holds no transaction between tries; a plain `Locker` is held on a pinned connection around the transaction and always released. `LockConfig.Wait` and `LockNoWait` apply as documented, with `ErrLocked` and `fn` not run when the wait runs out; `fn`'s error, a failed commit or a panic rolls back; on SQLite the transaction begins `IMMEDIATE`. A nil `db` or `fn` is `ErrInvalid` and a zero `Ledger` `ErrNoLedgerDialect`, never a panic. Tests: `TestRunLocked_WaitsForAHeldMigrationLock`, `_ASecondReplicaWaitsAndFindsTheWorkDone`, `_ExcludesAuto` and `_WaitAndNoWaitGiveErrLocked` on Postgres 17 and 18, MySQL 8.4 and SQLite, `_PostgresWaiterHoldsNoTransaction` (pg_stat_activity, both lock kinds) on Postgres 17 and 18, `_BehindATransactionPooler` (three replicas through PgBouncer in transaction mode), and the fault-driver tests of every exit path; each engine test fails with the lock removed, and the waiter test with a transaction held across the wait.
+
 ## [contrib/migrate 0.1.28] - 2026-12-10
 
 ### Fixed

@@ -611,10 +611,10 @@ SQLB_PG_DSN='{{.PG18_DSN}}' go test -race -count=1 ./contrib/driver-pgx/... ./co
 
 ### `task test:pooler`
 
-Run contrib/migrate's connection pooler proofs (the ledger, its locks, the change runner and Auto) - each test starts Postgres 17 and PgBouncer (transaction mode) in Docker itself, removes them after, and skips without Docker
+Run contrib/migrate's connection pooler proofs (the ledger, its locks, the change runner, Auto and RunLocked) - each test starts Postgres 17 and PgBouncer (transaction mode) in Docker itself, removes them after, and skips without Docker
 
 ```sh
-testlock go test -race -count=1 -run 'TestLedger_BehindATransactionPooler|TestLocks_OnPostgres|TestChangeRunner_BehindATransactionPooler|TestAuto_ThreeProcessesBehindATransactionPooler' ./contrib/migrate/enginetest/...
+testlock go test -race -count=1 -run 'TestLedger_BehindATransactionPooler|TestLocks_OnPostgres|TestChangeRunner_BehindATransactionPooler|TestAuto_ThreeProcessesBehindATransactionPooler|TestRunLocked_BehindATransactionPooler' ./contrib/migrate/enginetest/...
 ```
 
 ### `task test:race`
