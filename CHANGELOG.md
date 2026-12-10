@@ -4,6 +4,8 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.23] - 2026-12-10
+
 ### Fixed
 
 - **`contrib/migrate`: a plan made from one snapshot reads an extended table its owner renames under its old name.** A plugin that extends its library's table (`Contribution.Extend`) keeps naming the table by its new name when the library renames it with a `RenameTable` hint. `Auto` was right, since it plans the plugin after the library's rename ran, but `PlanDB`, `Check`, `Inspect` and a status read the table only under its new name, which the database did not have yet, and listed the plugin's existing columns and indexes as missing, so a dry run before the upgrade showed columns to add that the upgrade never adds. The plan now reads the extended table under the old name another owner's hint gives it, and plans nothing for the rename itself. Tests: `TestExtend_RenamedTable*` on SQLite, Postgres 17 and 18 and MySQL 8.4 (the plan before the rename lists only the library's renames, the run renames and adds nothing, the plugin's column keeps its rows, a second run is silent); without the change the plan lists the plugin's column as an add.
