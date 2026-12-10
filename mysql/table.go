@@ -104,8 +104,23 @@ type KeyClause struct {
 	unnamed bool
 }
 
-// ClauseTable is a unique key's declared table, empty for the other keys.
-func (k KeyClause) ClauseTable() sqlb.Table { return k.con.Table }
+// ClauseTable is the table the key is on: a unique key's declared table,
+// or for a named index (TableIndex, TableFulltext) the table of its
+// columns; empty for a primary key and an unnamed unique key, which name no
+// object of their own.
+func (k KeyClause) ClauseTable() sqlb.Table {
+	if k.con.Table.Name != "" || k.name == "" || len(k.cols) == 0 || k.cols[0] == nil {
+		return k.con.Table
+	}
+	return k.cols[0].Table()
+}
+
+// IndexName is the key's name: the index a TableIndex or TableFulltext
+// names, or a unique key's constraint name; empty for a primary key and an
+// unnamed unique key. With ClauseTable it makes a named key a
+// contrib/migrate NamedIndex, so a rename hint can take the declared key
+// itself: migrate.RenameIndex(mysql.TableIndex(...), "old_name").
+func (k KeyClause) IndexName() string { return k.name }
 
 // PrimaryKey makes the table's primary key. InnoDB stores the table in its
 // order, so a short, increasing key is the fast one. MySQL names every

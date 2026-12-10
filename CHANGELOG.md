@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-10
+
+### Added
+
+- **`mysql.KeyClause`: `IndexName`, and `ClauseTable` for a named index, so a key declared inside `CREATE TABLE` is a `contrib/migrate` `NamedIndex`.** A library that declares its MySQL indexes inside `CREATE TABLE` with `mysql.TableIndex` (one statement, because MySQL has no `CREATE INDEX IF NOT EXISTS`) could not write a rename hint for them: `migrate.RenameIndex(to, from)` takes a value with `IndexName()` and `ClauseTable()`, and `KeyClause` had no `IndexName` while its `ClauseTable` was empty for every key but a unique one. `IndexName` is the key's name (a `TableIndex`, `TableFulltext` or `Unique`), and `ClauseTable` is now, for a named index, the table of its columns; a primary key and an unnamed unique key still give neither, so `CREATE TABLE`'s table check skips them as before, and an index over another table's columns is still refused with `ddl.ErrForeignColumn`. `migrate.RenameIndex(mysql.TableIndex(mysql.Index{Name: "widgets_by_label"}, name), "widgets_by_name")` now renames the index with `RENAME INDEX`. Tests: `TestKeyClause_NamesItsIndexAndTable` (every key kind) and `TestTableIndex_OnAnotherTableIsRefused` in `mysql`; `TestChangeRenameIndex_MySQLTableKeys` in `contrib/migrate/enginetest` renames a `TableIndex` and a named `Unique` on MySQL 8.4 on a table holding rows, with the rows intact, an empty plan and a second run applying nothing. Break-verified: with `ClauseTable` empty for an index again, both fail (`renames index ... of table "", which the owner does not declare`).
+
 ## [contrib/migrate 0.1.25] - 2026-12-10
 
 ### Fixed

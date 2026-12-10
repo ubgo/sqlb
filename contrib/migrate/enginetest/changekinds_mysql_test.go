@@ -42,6 +42,12 @@ type myShop struct {
 	// name indexName when it is set; none when nil.
 	index     []string
 	indexName string
+	// tableIndex declares that index inside CREATE TABLE (mysql.TableIndex)
+	// rather than as a CREATE INDEX the table carries.
+	tableIndex bool
+	// unique is the name of a unique key on sku declared inside CREATE
+	// TABLE (mysql.Unique); none when empty.
+	unique string
 	// orderFK declares the orders foreign key to widgets, under the name
 	// fkName when it is set.
 	orderFK bool
@@ -98,7 +104,14 @@ func (s myShop) at(prefix string, gen int) migrate.Contribution {
 		for _, c := range s.index {
 			keys = append(keys, sqlb.Col[any](w, c))
 		}
-		widgets = widgets.Index(mysql.CreateIndex(mysql.Index{Name: ixName}, w).OnColumns(keys[0], keys[1:]...))
+		if s.tableIndex {
+			widgets = widgets.Clause(mysql.TableIndex(mysql.Index{Name: ixName}, keys[0], keys[1:]...))
+		} else {
+			widgets = widgets.Index(mysql.CreateIndex(mysql.Index{Name: ixName}, w).OnColumns(keys[0], keys[1:]...))
+		}
+	}
+	if s.unique != "" {
+		widgets = widgets.Clause(mysql.Unique(mysql.TableConstraint{Table: w, Name: s.unique}, sqlb.Col[*string](w, "sku")))
 	}
 	oid, widget := sqlb.Col[int64](o, "id"), sqlb.Col[*int64](o, "widget_id")
 	orders := mysql.CreateTable(o).Column(ddl.Column(oid), ddl.Column(widget)).Clause(mysql.PrimaryKey(oid))
@@ -448,6 +461,28 @@ func TestChangeRenameIndex_MySQL(t *testing.T) {
 	myApply(t, db, cfg, "mi", "", shop.at("mi", 2), migrate.ChangeRenameIndex)
 	if myIndexColumns(t, db, "mi_widgets", "mi_widgets_by_name") != "" || myIndexColumns(t, db, "mi_widgets", "mi_widgets_by_label") != "name" {
 		t.Error("the index was not renamed")
+	}
+}
+
+// TestChangeRenameIndex_MySQLTableKeys renames an index and a unique key
+// declared inside CREATE TABLE, each hint taking the declared key itself
+// (mysql.TableIndex, mysql.Unique) as RenameIndex's NamedIndex: a key names
+// its own table, so the hint is on the right table, and both go by RENAME
+// INDEX.
+func TestChangeRenameIndex_MySQLTableKeys(t *testing.T) {
+	db, cfg := myStart(t, "mx", myShop{index: []string{"name"}, tableIndex: true, unique: "mx_widgets_sku_key"})
+	w := widgetsT("mx")
+	shop := myShop{index: []string{"name"}, tableIndex: true, indexName: "mx_widgets_by_label", unique: "mx_widgets_sku_uq"}
+	shop.renames = []migrate.Rename{
+		migrate.RenameIndex(mysql.TableIndex(mysql.Index{Name: "mx_widgets_by_label"}, sqlb.Col[string](w, "name")), "mx_widgets_by_name"),
+		migrate.RenameIndex(mysql.Unique(mysql.TableConstraint{Table: w, Name: "mx_widgets_sku_uq"}, sqlb.Col[*string](w, "sku")), "mx_widgets_sku_key"),
+	}
+	myApply(t, db, cfg, "mx", "", shop.at("mx", 2), migrate.ChangeRenameIndex, migrate.ChangeRenameIndex)
+	if myIndexColumns(t, db, "mx_widgets", "mx_widgets_by_name") != "" || myIndexColumns(t, db, "mx_widgets", "mx_widgets_by_label") != "name" {
+		t.Error("the index was not renamed")
+	}
+	if myIndexColumns(t, db, "mx_widgets", "mx_widgets_sku_key") != "" || myIndexColumns(t, db, "mx_widgets", "mx_widgets_sku_uq") != "sku" {
+		t.Error("the unique key was not renamed")
 	}
 }
 
