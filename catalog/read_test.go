@@ -441,7 +441,7 @@ func TestRead_SQLite(t *testing.T) {
 	}
 }
 
-// TestRead_NothingNamedReadsNothing pins Ent's rule from the other side: an
+// TestRead_NothingNamedReadsNothing pins the rule from the other side: an
 // empty list asks no table question on any engine, only for the default
 // schema and, on Postgres, the extensions, which belong to the database.
 func TestRead_NothingNamedReadsNothing(t *testing.T) {
