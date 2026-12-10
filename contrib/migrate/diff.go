@@ -190,16 +190,21 @@ func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, c
 }
 
 // liveNames is every table name an owner's plan reads from the catalogue:
-// each declared or extended table, each name a rename hint says one had, and
-// each retired table, as catalog.Key writes them, sorted and without repeats.
+// each declared or extended table, each name a rename hint says one had (an
+// extended table's from another owner's hint, refs), and each retired table, as catalog.Key writes them, sorted and without repeats.
 // Nothing else is read, so a table no definition names is never judged.
-func liveNames(o owned, h hints) []string {
+func liveNames(o owned, h hints, refs references) []string {
 	var names []string
 	for _, t := range slices.Concat(o.tables, o.extends) {
 		names = append(names, catalog.Key(t.desc.Schema, t.desc.Name))
 		for _, old := range h.renamedFrom[tablePath(t.desc)] {
 			names = append(names, catalog.Key(t.desc.Schema, old))
 		}
+	}
+	// An extended table another owner renames is read under its old name
+	// too, for a plan made before that rename ran (readExtendedRenamed).
+	for _, t := range o.extends {
+		names = append(names, extendedOldNames(t, refs)...)
 	}
 	for _, t := range h.retiredTables {
 		names = append(names, catalog.Key(t.Schema, t.Name))

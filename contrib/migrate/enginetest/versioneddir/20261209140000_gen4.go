@@ -31,6 +31,11 @@ var m20261209140000 = migrate.File{
 					SQL:           `ALTER TABLE "vg_memos" RENAME CONSTRAINT "vg_notes_pkey" TO "vg_memos_pkey"`,
 					Transactional: true,
 				},
+				{
+					SQL:           `ALTER TABLE "vg_memos" RENAME CONSTRAINT "vg_notes_id_not_null" TO "vg_memos_id_not_null"`,
+					Transactional: true,
+					SkipIf:        `SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = '"vg_memos"'::regclass AND contype = 'n' AND conname = 'vg_notes_id_not_null')`,
+				},
 			},
 		},
 		{

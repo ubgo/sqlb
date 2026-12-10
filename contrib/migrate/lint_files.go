@@ -123,7 +123,7 @@ func (s *session) staleHints(ctx context.Context, src source) ([]Diagnostic, err
 		if len(h.renamedFrom) == 0 {
 			continue
 		}
-		live, err := src.read(ctx, liveNames(o, h))
+		live, err := src.read(ctx, liveNames(o, h, references{}))
 		if err != nil {
 			return nil, fmt.Errorf("migrate: %s: reading the catalogue: %w", o.c.Owner, err)
 		}
