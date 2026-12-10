@@ -120,8 +120,9 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 			detail += fmt.Sprintf(", and its primary key from %q to %q", lt.PrimaryKeyName, newKey)
 		}
 		liveKey := lt.PrimaryKeyName
-		var notNullColumns []string
+		var notNullColumns, allColumns []string
 		for _, c := range lt.Columns {
+			allColumns = append(allColumns, c.Name)
 			if !c.Nullable {
 				notNullColumns = append(notNullColumns, c.Name)
 			}
@@ -145,7 +146,12 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 				s = append(s, k...)
 			}
 			nn, err := renameNotNullConstraints(p.cfg.Dialect, tr, from, notNullColumns)
-			return append(s, nn...), err
+			if err != nil {
+				return nil, err
+			}
+			s = append(s, nn...)
+			sq, err := renameOwnedSequences(p.cfg.Dialect, tr, from, allColumns)
+			return append(s, sq...), err
 		})
 		lt.Name = t.desc.Name
 		if withKey {
@@ -559,6 +565,59 @@ func (r references) rewrite(lt catalog.Table, defaultSchema string) catalog.Tabl
 	}
 	lt.ForeignKeys = fks
 	return lt
+}
+
+// renameOwnedSequences renames, after table from was renamed to tr, the
+// sequence each of columns owns (a serial or bigserial column's, or an
+// identity column's) whose name is the one Postgres derived from the old
+// table, <table>_<column>_seq cut to fit (postgresObjectName), or that name
+// with the number Postgres appends when another relation of the schema
+// already had it, to the name a fresh CREATE TABLE of tr gives it. Postgres
+// keeps a sequence's name when its table is renamed, and the column's
+// default follows the sequence by its oid, so without this a renamed table
+// and a fresh one differ only in that name (pg_dump prints the old one). The
+// sequence is found by its ownership in pg_depend, so a sequence the column
+// does not own, or one named by hand, is left alone, and so is one whose new
+// name another relation of the schema already holds. One DO block per
+// table.
+func renameOwnedSequences(d render.Dialect, tr sqlb.Table, from string, columns []string) (ddl.Script, error) {
+	lit, ok := d.(render.LiteralQuoting)
+	if !ok {
+		return nil, fmt.Errorf("%w: the Postgres dialect writes no literal", render.ErrUnsupportedDialect)
+	}
+	var firstErr error
+	q := func(v string) string {
+		out, err := lit.QuoteLiteral(v)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return out
+	}
+	var rows []string
+	for _, c := range columns {
+		was, now := postgresObjectName(from, c, "seq"), postgresObjectName(tr.Name, c, "seq")
+		if was != now {
+			rows = append(rows, "("+q(c)+", "+q(was)+", "+q(now)+")")
+		}
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	table := q(tr.Qualified(d))
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	sql := "DO $sqlb_owned_seq$ DECLARE r record; BEGIN FOR r IN " +
+		"SELECT s.oid::regclass AS seq, v.now FROM pg_catalog.pg_depend dep " +
+		"JOIN pg_catalog.pg_class s ON s.oid = dep.objid AND s.relkind = 'S' " +
+		"JOIN pg_catalog.pg_attribute a ON a.attrelid = dep.refobjid AND a.attnum = dep.refobjsubid " +
+		"JOIN (VALUES " + strings.Join(rows, ", ") + ") AS v(col, was, now) ON v.col = a.attname " +
+		"WHERE dep.classid = 'pg_catalog.pg_class'::regclass AND dep.refclassid = 'pg_catalog.pg_class'::regclass " +
+		"AND dep.refobjid = " + table + "::regclass AND dep.deptype IN ('a', 'i') " +
+		"AND left(s.relname, length(v.was)) = v.was AND substr(s.relname, length(v.was) + 1) ~ '^[0-9]*$' AND s.relname <> v.now " +
+		"AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class o WHERE o.relname = v.now AND o.relnamespace = s.relnamespace) " +
+		"LOOP EXECUTE format('ALTER SEQUENCE %s RENAME TO %I', r.seq, r.now); END LOOP; END $sqlb_owned_seq$"
+	return ddl.Script{{SQL: sql, Transactional: true}}, nil
 }
 
 // renameNotNullConstraints renames, after table from was renamed to tr, the

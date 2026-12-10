@@ -35,6 +35,10 @@ var m20261209140000 = migrate.File{
 					SQL:           `DO $sqlb_not_null$ DECLARE r record; BEGIN FOR r IN SELECT con.conname, v.now FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1] JOIN (VALUES ('id', 'vg_notes_id_not_null', 'vg_memos_id_not_null')) AS v(col, was, now) ON v.col = a.attname WHERE con.conrelid = '"vg_memos"'::regclass AND con.contype = 'n' AND cardinality(con.conkey) = 1 AND left(con.conname, length(v.was)) = v.was AND substr(con.conname, length(v.was) + 1) ~ '^[0-9]*$' AND con.conname <> v.now LOOP EXECUTE format('ALTER TABLE %s RENAME CONSTRAINT %I TO %I', '"vg_memos"', r.conname, r.now); END LOOP; END $sqlb_not_null$`,
 					Transactional: true,
 				},
+				{
+					SQL:           `DO $sqlb_owned_seq$ DECLARE r record; BEGIN FOR r IN SELECT s.oid::regclass AS seq, v.now FROM pg_catalog.pg_depend dep JOIN pg_catalog.pg_class s ON s.oid = dep.objid AND s.relkind = 'S' JOIN pg_catalog.pg_attribute a ON a.attrelid = dep.refobjid AND a.attnum = dep.refobjsubid JOIN (VALUES ('id', 'vg_notes_id_seq', 'vg_memos_id_seq')) AS v(col, was, now) ON v.col = a.attname WHERE dep.classid = 'pg_catalog.pg_class'::regclass AND dep.refclassid = 'pg_catalog.pg_class'::regclass AND dep.refobjid = '"vg_memos"'::regclass AND dep.deptype IN ('a', 'i') AND left(s.relname, length(v.was)) = v.was AND substr(s.relname, length(v.was) + 1) ~ '^[0-9]*$' AND s.relname <> v.now AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class o WHERE o.relname = v.now AND o.relnamespace = s.relnamespace) LOOP EXECUTE format('ALTER SEQUENCE %s RENAME TO %I', r.seq, r.now); END LOOP; END $sqlb_owned_seq$`,
+					Transactional: true,
+				},
 			},
 		},
 		{

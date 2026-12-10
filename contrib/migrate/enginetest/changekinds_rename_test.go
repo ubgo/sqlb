@@ -491,3 +491,55 @@ func TestChangeRenameTable_PostgresNumberedNotNull(t *testing.T) {
 		}
 	}
 }
+
+// TestChangeRenameTable_PostgresOwnedSequences: sq_items has a bigserial key,
+// an identity column and a bigserial column whose sequence was renamed by
+// hand. Renamed to sq_entries, the two sequences Postgres named after the
+// old table, sq_items_id_seq and sq_items_n_seq, take the names a fresh
+// sq_entries gives them, the hand-named one keeps its name, the rows stay,
+// and the next insert continues each count. A second run plans nothing.
+func TestChangeRenameTable_PostgresOwnedSequences(t *testing.T) {
+	e := autoEngines()[render.DialectPostgres]
+	db := e.open(t)
+	drop := func() {
+		for _, n := range []string{"sq_items", "sq_entries", "sq_ledger", "sq_ledger_lock"} {
+			_, _ = db.Exec("DROP TABLE IF EXISTS " + n)
+		}
+	}
+	drop()
+	t.Cleanup(drop)
+	cfg := autoConfig(e, "sq")
+	tables := func(tbl sqlb.Table) []migrate.Table {
+		id, n, m := sqlb.Col[int64](tbl, "id"), sqlb.Col[int64](tbl, "n"), sqlb.Col[int64](tbl, "m")
+		return []migrate.Table{pg.CreateTable(tbl).
+			Column(ddl.Column(id).As(pg.BigSerial[int64]()), ddl.Column(n), ddl.Column(m).As(pg.BigSerial[int64]())).
+			Clause(pg.PrimaryKey(id), pg.Identity(n, pg.ByDefault))}
+	}
+	items, entries := sqlb.Table{Name: "sq_items"}, sqlb.Table{Name: "sq_entries"}
+	if _, err := migrate.Auto(t.Context(), db, cfg, migrate.Contribution{Owner: "acme/sq", Generation: 1, Tables: tables(items)}); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, `ALTER SEQUENCE sq_items_m_seq RENAME TO m_given_by_hand`)
+	mustExec(t, db, `INSERT INTO sq_items DEFAULT VALUES`)
+	mustExec(t, db, `INSERT INTO sq_items DEFAULT VALUES`)
+
+	gen2 := migrate.Contribution{Owner: "acme/sq", Generation: 2, Tables: tables(entries), Renames: []migrate.Rename{migrate.RenameTable(entries, "sq_items")}}
+	if _, err := migrate.Auto(t.Context(), db, cfg, gen2); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"sq_entries_id_seq": "id", "sq_entries_n_seq": "n", "m_given_by_hand": "m", "sq_items_id_seq": "absent", "sq_items_n_seq": "absent"} {
+		got := scalarOf(t, db, `SELECT COALESCE((SELECT a.attname FROM pg_depend d JOIN pg_class s ON s.oid = d.objid JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+			WHERE s.relkind = 'S' AND s.relname = '`+name+`' AND d.refobjid = 'sq_entries'::regclass AND d.deptype IN ('a', 'i')), 'absent')`)
+		if got != want {
+			t.Errorf("sequence %s is owned by %s, want %s", name, got, want)
+		}
+	}
+	mustExec(t, db, `INSERT INTO sq_entries DEFAULT VALUES`)
+	if got := scalarOf(t, db, `SELECT id || ',' || n || ',' || m FROM sq_entries ORDER BY id DESC LIMIT 1`); got != "3,3,3" {
+		t.Errorf("the insert after the rename is %s, want 3,3,3: each count continued", got)
+	}
+	if got := scalarOf(t, db, `SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'sq_entries'::regclass AND adnum = 1`); got != "nextval('sq_entries_id_seq'::regclass)" {
+		t.Errorf("the key's default reads %s", got)
+	}
+	emptyPlan(t, db, cfg, gen2)
+}
