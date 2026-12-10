@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.26] - 2026-12-10
+
+### Changed
+
+- **`contrib/migrate` requires the root v0.1.12**, whose `mysql.KeyClause` has `IndexName` and a table for a named index, so `RenameIndex` takes a MySQL key declared inside `CREATE TABLE` (`mysql.TableIndex`, `mysql.TableFulltext`, `mysql.Unique`) as its `NamedIndex` without the application requiring the newer root itself. No code change in the module.
+
 ## [0.1.12] - 2026-12-10
 
 ### Added
