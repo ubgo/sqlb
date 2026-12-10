@@ -23,9 +23,14 @@ import (
 // how it reads (ADR-0003).
 
 // createTable plans the creation of a table the database does not have: its
-// own Build, so the carried indexes are built with it.
+// own Build, so the carried indexes are built with it. It is refused when
+// another object holds the table's name or one its indexes are made under
+// (createdNamesTaken).
 func (p *planner) createTable(t ownedTable) {
 	tp := tablePath(t.desc)
+	if p.createdNamesTaken(t) {
+		return
+	}
 	script, err := t.def.Build()
 	if err != nil {
 		p.refuse(tp, "the table does not build: "+err.Error(), nil)

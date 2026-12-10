@@ -985,8 +985,18 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("migrate: %s: reading the catalogue: %w", owner, err)
 	}
+	engine := render.DialectName(s.cfg.Dialect)
+	rels, err := src.relations(ctx, madeNames(engine, o))
+	if err != nil {
+		return ownerPlan{}, fmt.Errorf("migrate: %s: reading who holds its names: %w", owner, err)
+	}
+	outside := outsideNamespace(engine, live, rels)
+	o.namespace = outside.with(live)
 	renames := planRenames(o, live, h, s.refs, s.cfg)
 	p.renamed = renames.after
+	// The diff judges a name against the tables as the renames leave them,
+	// every owner's objects on them included (before claims.view).
+	o.namespace = outside.with(renames.after)
 	// The owner compares only what is its own on a table another owner
 	// extends, or on one it extends (claims.view).
 	o.shared = sharedTables(render.DialectName(s.cfg.Dialect), s.owners, o, renames.after)

@@ -72,11 +72,16 @@ type indexChange struct {
 }
 
 // planIndex plans one index change, or refuses it: with the reason
-// notPlanned gives when the engine does not make the kind, and otherwise
-// when the table's declaration cannot render it.
+// notPlanned gives when the engine does not make the kind, when another
+// object holds the name of an index to add (nameTaken), and otherwise when
+// the table's declaration cannot render it.
 func (p *planner) planIndex(c indexChange) {
 	if changeEngines[c.kind].on(p.engine) != supportRuns {
 		p.notPlanned(c.kind, c.path, c.why)
+		return
+	}
+	if c.kind == ChangeAddIndex && p.madeNamed(c) && p.nameTaken(c.path, fmt.Sprintf("%s (%s)", c.kind, c.why), c.t.desc.Schema, c.name,
+		"CREATE INDEX would fail, or with IF NOT EXISTS be skipped and leave this table without the index") {
 		return
 	}
 	switch {

@@ -412,6 +412,32 @@ func (f *foldedSource) read(_ context.Context, names []string) (catalog.Snapshot
 	return snap, nil
 }
 
+// relations is who holds each of names in the folded catalogue, keyed as
+// catalog.Relations keys them: a table under its name, and an index, its
+// key's on Postgres included, under its own. Nil on MySQL, whose index
+// names are per table. A folded SQLite table cannot tell a UNIQUE
+// constraint's index from one its CREATE TABLE carries, so it holds the
+// constraint's name too, where the engine names that index itself: a
+// directory refuses that name where a live database would not.
+func (f *foldedSource) relations(_ context.Context, names []string) (map[string]catalog.Relation, error) {
+	if len(names) == 0 || !sharesNamespace(f.engine) {
+		return nil, nil
+	}
+	all := catalog.Snapshot{DefaultSchema: f.defaultSchema, Tables: f.catalogue()}
+	ns := namespace{engine: f.engine, defaultSchema: f.defaultSchema}.with(all)
+	out := map[string]catalog.Relation{}
+	for _, n := range names {
+		sch, name, ok := strings.Cut(n, ".")
+		if !ok {
+			sch, name = "", n
+		}
+		if h, ok := ns.holder(sch, name); ok {
+			out[n] = catalog.Relation{Schema: h.schema, Name: h.name, Kind: h.kind, Table: h.table}
+		}
+	}
+	return out, nil
+}
+
 // key is a table's key in the folded catalogue, its schema resolved.
 func (f *foldedSource) key(sch, name string) string {
 	if sch == "" {

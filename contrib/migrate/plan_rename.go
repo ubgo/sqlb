@@ -119,6 +119,11 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 		if withKey {
 			detail += fmt.Sprintf(", and its primary key from %q to %q", lt.PrimaryKeyName, newKey)
 		}
+		what := fmt.Sprintf("%s from %q", ChangeRenameTable, from)
+		taken := p.nameTaken(tp, what, t.desc.Schema, t.desc.Name, "renaming the table to it would fail")
+		if withKey && p.nameTaken(tp, what+fmt.Sprintf(", and its primary key from %q", lt.PrimaryKeyName), t.desc.Schema, newKey, "renaming the primary key to it would fail") {
+			taken = true
+		}
 		liveKey := lt.PrimaryKeyName
 		var notNullColumns, allColumns []string
 		for _, c := range lt.Columns {
@@ -127,7 +132,7 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 				notNullColumns = append(notNullColumns, c.Name)
 			}
 		}
-		p.renameChange(ChangeRenameTable, tp, old, from, detail, func() (ddl.Script, error) {
+		p.renameChangeUnless(taken, ChangeRenameTable, tp, old, from, detail, func() (ddl.Script, error) {
 			switch p.engine {
 			case render.DialectSQLite:
 				return sqliteddl.AlterTable(old).Clause(sqliteddl.RenameTo(tr)).Build()
@@ -188,7 +193,12 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 		for _, ix := range sortedNames(kind.names) {
 			ip := tp + " " + kind.word + " " + quote(ix)
 			if from, ok := p.oldName(ip, "index", ix, hasIndex); ok {
-				p.renameChange(ChangeRenameIndex, ip, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
+				failing := "ALTER INDEX ... RENAME TO it would fail"
+				if p.engine == render.DialectSQLite {
+					failing = "the rename, which SQLite makes by dropping the index and building it again, would fail, or with IF NOT EXISTS leave the table without the index"
+				}
+				taken := p.nameTaken(ip, fmt.Sprintf("%s from %q", ChangeRenameIndex, from), t.desc.Schema, ix, failing)
+				p.renameChangeUnless(taken, ChangeRenameIndex, ip, tr, from, fmt.Sprintf("from %q", from), func() (ddl.Script, error) {
 					switch p.engine {
 					case render.DialectSQLite:
 						return renameSQLiteIndex(t.def, from, ix)
@@ -269,6 +279,16 @@ func (p *planner) oldName(path, word, name string, has func(string) bool) (strin
 		return "", false
 	}
 	return olds[0], true
+}
+
+// renameChangeUnless is renameChange, unless the rename was refused
+// already (taken), when it plans nothing: the snapshot is still written as
+// the rename leaves it, as for any refused rename, so the diff meets no old
+// name.
+func (p *planner) renameChangeUnless(refused bool, k ChangeKind, path string, locks sqlb.Table, from, detail string, build func() (ddl.Script, error)) {
+	if !refused {
+		p.renameChange(k, path, locks, from, detail, build)
+	}
 }
 
 // renameChange plans the rename of kind k of the object at path from its old

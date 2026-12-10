@@ -20,6 +20,7 @@ It exists so the tools that compare declared tables with a database read that da
 - [Comparing a collation](#comparing-a-collation)
 - [Comparing types, key orders and references](#comparing-types-key-orders-and-references)
 - [Native enums](#native-enums)
+- [Who holds a name](#who-holds-a-name)
 - [Errors](#errors)
 - [Where it sits](#where-it-sits)
 
@@ -212,9 +213,21 @@ _, _ = cmp.Undeclared, cmp.Reordered // what adding labels cannot fix: Postgres 
 
 `CompareEnumLabels(declared, live)` compares a declaration's labels with a type's, as written, case included, and returns an `EnumComparison`: `Added`, each declared label the type lacks, in declared order, as an `EnumLabel` placed after the declared label before it, or, for the first declared label, before the first label the type has, so adding them in order gives the declared order; `Undeclared`, each label the type has and the declaration lacks; and `Reordered`, true when labels both have are in another order. `contrib/migrate` plans its `ALTER TYPE ... ADD VALUE` from `Added` and refuses the other two, and `contrib/vet`'s `CheckEnums` reports all three, so the two tools cannot disagree. Executed on Postgres 17 and 18 in `contrib/driver-pgx` (`TestCatalog_PostgresReadsEnumsAndTheirColumns`), which also reads `TypeSchema` for a column of an enum in the default schema and in a schema of its own.
 
+## Who holds a name
+
+On Postgres an index's name is not its table's own: the tables, indexes, sequences, views, materialized views, foreign tables and composite types of a schema share one namespace, and on SQLite the tables, indexes and views of a database do, compared without case. `CREATE INDEX IF NOT EXISTS` of a name another table's index holds is then skipped without an error, so a reader of its own tables alone believes it built an index it never did. `Relations` reads who holds each of the names given, in one query on Postgres:
+
+```go
+held, err := catalog.Relations(ctx, tx, pg.Dialect{}, []string{"widgets_by_name", "billing.invoices"})
+// held["widgets_by_name"] == catalog.Relation{Schema: "public", Name: "widgets_by_name", Kind: catalog.RelationIndex, Table: "orders"}
+```
+
+Each name is `"name"`, in the connection's default schema, or `"schema.name"`, as for `Read`. A `catalog.Relation` is the holder's `Schema`, its `Name` as the catalogue has it (on SQLite possibly in another case than asked), its `Kind`, a `RelationKind` (`RelationTable`, a partitioned one included, `RelationIndex`, `RelationView`, `RelationMaterializedView`, `RelationSequence`, `RelationForeignTable`, `RelationCompositeType`, `RelationTOASTTable`) and, for an index, the `Table` it is on. A name nothing holds is absent; a SQLite trigger is not read, since SQLite keeps trigger names apart. MySQL keeps index names per table, so no other table's object can hold one, and `Relations` fails there with `render.ErrUnsupportedDialect`. `contrib/migrate` reads it once per owner's plan and refuses a table, index or rename onto a name another object holds. Executed on Postgres 17 and 18 (`TestCatalog_PostgresRelationsHoldTheSchemasNames`) and SQLite (`TestCatalog_SQLiteRelationsHoldTheDatabasesNames`), each of which also pins the skipped `CREATE INDEX IF NOT EXISTS`.
+
 ## Errors
 
-- A dialect with no reader fails `Read` and `Tables` with `render.ErrUnsupportedDialect`, naming the engine.
+- A dialect with no reader fails `Read`, `Tables` and `Relations` with `render.ErrUnsupportedDialect`, naming the engine; `Relations` refuses MySQL too, whose index names are per table, and `Enums` every engine but Postgres.
+- A Postgres relation whose `relkind` this package has no name for fails `Relations`, rather than being read as another kind.
 - A Postgres foreign key with a referential action letter this package has no name for fails with `catalog.ErrUnknownAction`, rather than being read as another action.
 - A column whose identity or generated kind this package has no name for fails with `catalog.ErrUnknownColumnKind`, rather than being read as an ordinary column.
 - Every database error is returned, wrapped: a refused query, a row that fails mid-read, and a `Close` that fails. Nothing reads as an empty table because a query failed.

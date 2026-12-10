@@ -166,6 +166,9 @@ type owned struct {
 	// declares, which a rebuild makes from every owner's declaration
 	// (plan_sqlite_shared.go).
 	shared map[string]sharedTable
+	// namespace is, while the owner is planned, who holds each name its
+	// plan may make a table or an index under (plan_names.go).
+	namespace namespace
 }
 
 // ownedTable is one table with its description.
