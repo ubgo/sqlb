@@ -468,6 +468,33 @@ Both snippets are `ExampleNewLock` and `ExampleLockConfig_locker` in `lock_examp
 
 What happens behind a pooler with each choice, with long migrations, timeouts, two deploys at once, a deploy killed mid-migration, and migrations that cannot run in a transaction, is on [connection poolers](../../docs/connection-poolers.md).
 
+### Running another tool's step under the lock
+
+An application whose schema is not only contrib/migrate's, say another tool's schema step that writes its own `CREATE` and `ALTER` at start-up, has to keep that step from running beside a replica's `Auto` run and keep two replicas' steps apart. `RunLocked(ctx, db, cfg, fn)` runs `fn` in one transaction while the migration lock `Auto` takes for `cfg` is held, so the application writes no lock or retry loop of its own:
+
+```go
+err := migrate.RunLocked(ctx, db, cfg, func(ctx context.Context, tx sqlb.DBTX) error {
+	// Another tool's schema step, in the transaction that holds the lock.
+	_, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS acme_jobs (id bigint PRIMARY KEY)`)
+	return err
+})
+if errors.Is(err, migrate.ErrLocked) {
+	return err // another replica held the lock past cfg.Ledger.Lock.Wait
+}
+if err != nil {
+	return err
+}
+_, err = migrate.Auto(ctx, db, cfg, contributions...)
+```
+
+- **The same lock as `Auto`:** `RunLocked` builds the ledger `Auto` builds for `cfg` and takes its lock: `Config.Ledger.Lock`, whose default name is the ledger table's (on MySQL qualified by the connection's database), followed by the lock of every `Config.Legacy` entry. Passing the `Config` given to `Auto`, rather than a name, is what keeps the two from taking different keys. It reads only `Dialect`, `Ledger`, `Legacy` and `Clock`, and neither creates nor reads the ledger table. `Ledger.RunLocked(ctx, db, fn)` is the same for an application that runs `Ledger.Apply`, under that ledger's lock.
+- **Taken the way the ledger takes it:** a `TxLocker` (`PostgresXactLock`, the Postgres default) is the first statement of the transaction `fn` runs in and ends with it, so it works behind a connection pooler in transaction mode; while another process holds it, each attempt is a transaction of its own rolled back at once and the wait between attempts holds no transaction. A plain `Locker` (`LockSession`, `MySQLNamedLock`, `TableLock`, a lock of the app's own) is locked on a pinned connection before the transaction begins and unlocked after it ends, whatever `fn` returned.
+- **The wait is the lock's:** `LockConfig.Wait` as above: zero waits until the context ends (MySQL: its deadline or `DefaultLockWait`), a positive duration gives up after it, `LockNoWait` tries once. A lock not taken in time is `ErrLocked`, and `fn` has not run.
+- **One transaction:** `fn`'s error, a failed commit or a panic rolls back, and `fn`'s error is returned. `tx` is the transaction's `ExecContext` and `QueryContext`. On SQLite it begins `IMMEDIATE`, so a step that reads the catalogue before it writes waits for another writer instead of failing with `SQLITE_BUSY`. MySQL commits DDL implicitly, so there the transaction does not make the step atomic; the lock still serializes it.
+- **Refusals:** a nil `db` or `fn` is `ErrInvalid`, a zero `Ledger` `ErrNoLedgerDialect`, a `Config` the ledger cannot be built from the error `Auto` returns for it; none touches the database.
+
+The snippet is `startUp` in `run_locked_example_test.go`, compiled by `go test`. The proofs are `TestRunLocked_*` in `enginetest` on Postgres 17 and 18, MySQL 8.4 and SQLite: a held migration lock makes it wait, a second replica waits for the first and finds its row written, `Auto` waits for it and then finds the table the step created, `Wait` and `LockNoWait` give `ErrLocked`, on Postgres the waiting connection holds no transaction under either lock kind, and three replicas behind PgBouncer each run the step and `Auto` with one write and one change between them and no advisory lock left held.
+
 ### The ledger's table
 
 [Auto mode](#auto-mode) records its own rows in the same table as the migrations `Apply` writes: one per change it applies, the state each owner's definitions reached, the statements and steps it runs, and the extensions it creates. Those rows need more columns than the original four, and a released `Ledger` must not mistake them for migrations it does not know, so the table's shape is fixed now, before anything writes them:
