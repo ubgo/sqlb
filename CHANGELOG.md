@@ -4,13 +4,21 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
-### Added
-
-- **`catalog.Relations`: who holds a name in the namespace a table's or an index's name is made in.** On Postgres the tables, indexes, sequences, views, materialized views, foreign tables and composite types of a schema share one namespace, and on SQLite the tables, indexes and views of a database, compared without case; `CREATE INDEX IF NOT EXISTS` of a name another table's index holds is skipped without an error. `Relations(ctx, q, d, names)` reads, in one query on Postgres, the object holding each name (`Relation`: schema, name, kind, and for an index its table), so a tool that reads only its own tables can still tell a name is taken. MySQL keeps index names per table and is refused with `render.ErrUnsupportedDialect`. Tests: `TestRelations_*` (fault driver), `TestCatalog_PostgresRelationsHoldTheSchemasNames` on Postgres 17 and 18 and `TestCatalog_SQLiteRelationsHoldTheDatabasesNames`, each also pinning the skipped `CREATE INDEX IF NOT EXISTS`.
+## [contrib/migrate 0.1.28] - 2026-12-10
 
 ### Fixed
 
 - **`contrib/migrate`: an index whose name another table's index holds is refused, not recorded as made.** Two owners planned by separate `Auto` calls (a library's and an application's, or two libraries') can declare one index name on two tables; validation sees only one call's contributions, and a plan read only its owner's tables. On Postgres and SQLite the plan said "add index", the declared `CREATE INDEX IF NOT EXISTS` was skipped by the engine without an error, `Auto` returned nil and recorded the change, and every later run planned the same index again while the table never had it; without `IF NOT EXISTS` the statement failed part-way instead, and on SQLite a `RenameIndex` onto such a name dropped the index and skipped building it again. The plan now asks the catalogue once per owner who holds each name it may create (`catalog.Relations`) and refuses, with `ErrNameTaken` naming the holder, a table to create, an index to add (one a new table carries included) and a table or index rename onto a name another object holds, judged against the owner's tables as its renames leave them, so a name a rename frees can be reused in the same release. Versioned mode judges against the folded directory. MySQL, whose index names are per table, is unchanged. Tests: `TestIndexNameTaken_CreateTable`, `_AddIndex` (another owner's index, then a table no owner declares), `_RenameIndex` and `_FreedByARename` on Postgres 17 and 18, SQLite and MySQL 8.4 (without the change the first three return nil on Postgres and SQLite with the table left without its index), and `TestDiff_RefusesAnIndexWhoseNameAnotherTableHolds`, `TestNamespace_*`, `TestMadeNames_*`, `TestFoldedSource_RelationsAreTheFoldedTables`.
+
+### Changed
+
+- **`contrib/migrate` requires the root v0.1.13**, whose `catalog.Relations` the plan reads to find who holds a name. It builds with `GOWORK=off`.
+
+## [0.1.13] - 2026-12-10
+
+### Added
+
+- **`catalog.Relations`: who holds a name in the namespace a table's or an index's name is made in.** On Postgres the tables, indexes, sequences, views, materialized views, foreign tables and composite types of a schema share one namespace, and on SQLite the tables, indexes and views of a database, compared without case; `CREATE INDEX IF NOT EXISTS` of a name another table's index holds is skipped without an error. `Relations(ctx, q, d, names)` reads, in one query on Postgres, the object holding each name (`Relation`: schema, name, kind, and for an index its table), so a tool that reads only its own tables can still tell a name is taken. MySQL keeps index names per table and is refused with `render.ErrUnsupportedDialect`. Tests: `TestRelations_*` (fault driver), `TestCatalog_PostgresRelationsHoldTheSchemasNames` on Postgres 17 and 18 and `TestCatalog_SQLiteRelationsHoldTheDatabasesNames`, each also pinning the skipped `CREATE INDEX IF NOT EXISTS`.
 
 ## [contrib/migrate 0.1.27] - 2026-12-10
 
