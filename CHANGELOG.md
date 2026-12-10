@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.25] - 2026-12-10
+
+### Fixed
+
+- **`contrib/migrate`: a Postgres table rename renames a NOT NULL constraint Postgres numbered.** Postgres 18 names a NOT NULL constraint `<table>_<column>_not_null` and, when another constraint in the schema already has that name (`orders` with a column `item_id` and `orders_item` with `id` both derive `orders_item_id_not_null`), adds a number. 0.1.23 renamed only the exact derived name, so a numbered one kept the old table's name. The rename now finds each column's NOT NULL constraint in the catalogue and renames it when its name is the old table's derived name, with or without the number; one named by hand keeps its name. One DO block per table, which finds nothing on Postgres 17. Tests: `TestChangeRenameTable_PostgresNumberedNotNull` on Postgres 17 and 18 (break-verified: matching the exact name only leaves `nn_a_b_id_not_null1`), and the existing rename cases.
+
 ## [contrib/migrate 0.1.24] - 2026-12-10
 
 ### Added
