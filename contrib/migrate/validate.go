@@ -218,6 +218,7 @@ var rules = []struct {
 	{"statement engines", checkStatementEngines},
 	{"done by", checkDoneBy},
 	{"idempotent", checkIdempotent},
+	{"formerly", checkFormerly},
 	{"requires", checkRequires},
 	{"after", checkAfter},
 }
@@ -286,7 +287,16 @@ func validateContributions(cfg Config, cs []Contribution) ([]owned, error) {
 				errs = append(errs, refusedBy("renders", o.label, st.path(), err))
 				continue
 			}
-			o.statements = append(o.statements, ownedStatement{s: st, script: script, rows: rows})
+			var former []string
+			for i, alt := range st.formerly {
+				old, _, err := Statement{kind: st.kind, name: st.name, scripts: alt}.render(cfg.Dialect)
+				if err != nil {
+					errs = append(errs, refusedBy("renders", o.label, st.path(), fmt.Errorf("Formerly %d: %w", i+1, err)))
+					continue
+				}
+				former = append(former, Checksum(old))
+			}
+			o.statements = append(o.statements, ownedStatement{s: st, script: script, rows: rows, former: former})
 		}
 		v.owners = append(v.owners, o)
 	}
@@ -1030,6 +1040,27 @@ func checkIdempotent(v *validation) []refusal {
 				if i := s.aloneOnMySQL(); i > 0 {
 					refuse(fmt.Sprintf("on MySQL, which commits DDL implicitly, its script %d runs outside the change's transaction with the ledger row written after it, so a process that dies between the two runs the statement again on the next start; make it safe to run twice (IF NOT EXISTS, OR REPLACE, a SkipIf guard, a WHERE that finds only the rows still to change) and mark it Idempotent(), or change rows with Write, which MySQL commits with its row", i))
 				}
+			}
+		}
+	}
+	return out
+}
+
+// checkFormerly refuses Formerly on a statement that is not a Once, and a
+// Formerly call that names no script: only a Once is judged by the text it
+// ran, an OnChange statement runs again whenever its text changes, which is
+// what it is for, and a step is judged by its version.
+func checkFormerly(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		for _, st := range o.statements {
+			s := st.s
+			switch {
+			case len(s.formerly) == 0 || s.kind == 0:
+			case s.kind != runOnce:
+				out = append(out, refusal{owner: o.label, object: s.path(), reason: "Formerly is for a Once statement: an OnChange statement runs again whenever its text changes, and a step is judged by its version"})
+			case slices.ContainsFunc(s.formerly, func(alt []EngineScript) bool { return len(alt) == 0 }):
+				out = append(out, refusal{owner: o.label, object: s.path(), reason: "Formerly names no script"})
 			}
 		}
 	}

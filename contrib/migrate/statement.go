@@ -53,6 +53,24 @@ type Statement struct {
 	// statement is: set by IsMigration, one name per call, which validation
 	// refuses more than one of.
 	migration []string
+	// formerly are the scripts a Once statement ran as before a change that
+	// leaves its work the same, one alternative per Formerly call.
+	formerly [][]EngineScript
+}
+
+// Formerly is the Once statement s with the scripts it ran as in an earlier
+// release whose text differs only in what does not change its work: a table
+// its text names that a RenameTable hint of the same release renames, say.
+// A ledger row recorded with the checksum of those scripts, rendered for the
+// run's engine, counts as this statement having run: it is not run again,
+// and it is neither a finding nor an OwnerStatus.Changed entry, where without
+// Formerly a Once whose text changed after it ran is both. The scripts are
+// never run. Validation refuses Formerly on an OnChange statement or a step,
+// and a call with no script. Formerly returns a derived statement and leaves
+// s as it was; called again, it adds another alternative.
+func (s Statement) Formerly(scripts ...EngineScript) Statement {
+	s.formerly = append(slices.Clone(s.formerly), slices.Clone(scripts))
+	return s
 }
 
 // statementKind is how a statement decides whether to run. Its zero value is
@@ -367,6 +385,9 @@ type ownedStatement struct {
 	s Statement
 	// script is the statement's text on the run's engine; empty for a Step.
 	script ddl.Script
+	// former is the checksum of each of s's Formerly alternatives on the
+	// run's engine.
+	former []string
 	// rows is true when the statement only writes rows: a Step, or a
 	// statement whose every script is Write.
 	rows bool
@@ -415,6 +436,9 @@ func statementChanges(o owned, rows []AppliedMigration, numbered map[string]Appl
 		case !ok:
 			c.detail = "run on change, not run before"
 		case prev.Checksum == sum:
+			continue
+		case s.kind == runOnce && slices.Contains(st.former, prev.Checksum):
+			// It ran as one of its Formerly scripts: the same work.
 			continue
 		case s.kind == runOnce:
 			changed = append(changed, prev.Name)

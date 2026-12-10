@@ -354,3 +354,53 @@ func TestStatements_AChangedOnceIsAFinding(t *testing.T) {
 		t.Fatalf("Inspect: %+v, %v", st, err)
 	}
 }
+
+// TestStatements_AOnceThatRanAsItsFormerTextIsDone is the same change with
+// Formerly naming the script the Once ran as: the row counts as this
+// statement having run, so it is not run again, is no finding and is not in
+// Inspect's Changed, and Check passes. A third text with neither is the
+// finding again.
+func TestStatements_AOnceThatRanAsItsFormerTextIsDone(t *testing.T) {
+	db := migratetest.Postgres(t, openPGX, os.Getenv("SQLB_PG_DSN"))
+	ctx := t.Context()
+	cfg := migrate.Config{Dialect: pg.Dialect{}, Clock: fixedClock}
+	insert := func(price int64) migrate.EngineScript {
+		return migrate.Write(sqlb.NewInsert(pg.Dialect{}).Into(shopW).Row(
+			sqlb.Set(shopID, int64(1)), sqlb.Set(shopSKU, "w-1"), sqlb.Set(shopName, "anvil"), sqlb.Set(shopPrice, price)))
+	}
+	release := func(gen int, s migrate.Statement) migrate.Contribution {
+		return migrate.Contribution{Owner: shopOwner, Generation: gen, Tables: shopTables(), Statements: []migrate.Statement{s}}
+	}
+	first := release(1, migrate.Once("seed_widget", insert(5)))
+	if _, err := migrate.Auto(ctx, db, cfg, first); err != nil {
+		t.Fatal(err)
+	}
+	_, ran, _, _ := statementRow(t, db, "seed_widget")
+	second := release(2, migrate.Once("seed_widget", insert(9)).Formerly(insert(7)).Formerly(insert(5)))
+	res, err := migrate.Auto(ctx, db, cfg, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Findings) != 0 {
+		t.Fatalf("findings %+v, want none: the Once ran as its former text", res.Findings)
+	}
+	for _, c := range res.Applied {
+		if c.Object == `statement "seed_widget"` {
+			t.Fatalf("the Once ran again:\n%s", res.Applied.Text())
+		}
+	}
+	if rows, sum, _, _ := statementRow(t, db, "seed_widget"); rows != 1 || sum != ran {
+		t.Fatalf("the Once's row: %d rows, checksum %s, want its first %s", rows, sum, ran)
+	}
+	if err := migrate.Check(ctx, db, cfg, second); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	st, err := migrate.Inspect(ctx, db, cfg, second)
+	if err != nil || len(st[0].Changed) != 0 || len(st[0].Pending) != 0 {
+		t.Fatalf("Inspect: %+v, %v", st, err)
+	}
+	res, err = migrate.Auto(ctx, db, cfg, release(3, migrate.Once("seed_widget", insert(11)).Formerly(insert(7))))
+	if err != nil || len(res.Findings) != 1 || !strings.Contains(res.Findings[0].Message, "changed after it ran") {
+		t.Fatalf("a text whose Formerly is not the one it ran as: findings %+v, %v", res.Findings, err)
+	}
+}

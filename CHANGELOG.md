@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.24] - 2026-12-10
+
+### Added
+
+- **`contrib/migrate`: `Statement.Formerly`, the script a `Once` statement ran as before a change that leaves its work the same.** A library that renames its tables in place with `RenameTable` hints also renders its one-time data steps (a seed row, a backfill) with the new table names, so every database that ran them recorded the checksum of the old text: each start reported "changed after it ran" and `Inspect` listed the statement as `Changed`, which an application that gates its start on a schema check reads as a database that does not match. `Once(name, scripts...).Formerly(oldScripts...)` names the old scripts; a row with their checksum on the run's engine counts as the statement having run, with no finding and no `Changed` entry. The old scripts are never run. Validation refuses it on an `OnChange` statement or a step, and a call with no script. Tests: `TestStatements_AOnceThatRanAsItsFormerTextIsDone` on Postgres 17 and 18 (break-verified: without the check the finding returns), and the three refusals in `TestValidateContributions_EveryRuleIsReached`.
+
 ## [contrib/migrate 0.1.23] - 2026-12-10
 
 ### Fixed

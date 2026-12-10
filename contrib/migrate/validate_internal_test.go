@@ -393,6 +393,15 @@ func refusalCases() []refusalCase {
 		{name: "idempotent on a step", rule: "idempotent", change: set(0, func(c *Contribution) {
 			c.Statements = append(c.Statements, Step("fill_tags", 1, noStep).Idempotent())
 		}), owner: "acme/widgets", object: `step "fill_tags": Idempotent is for a Once statement`},
+		{name: "formerly on an OnChange", rule: "formerly", change: set(1, func(c *Contribution) {
+			c.Statements = append(c.Statements, OnChange("orders_fn", Portable(sqlText("CREATE FUNCTION"))).Formerly(Portable(sqlText("CREATE FUNCTION old"))))
+		}), owner: "acme/orders", object: `statement "orders_fn": Formerly is for a Once statement`},
+		{name: "formerly on a step", rule: "formerly", change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Step("fill_tags", 1, noStep).Formerly(Portable(sqlText("UPDATE"))))
+		}), owner: "acme/widgets", object: `step "fill_tags": Formerly is for a Once statement`},
+		{name: "formerly with no script", rule: "formerly", change: set(0, func(c *Contribution) {
+			c.Statements = append(c.Statements, Once("fill_tags", Portable(sqlText("UPDATE"))).Formerly())
+		}), owner: "acme/widgets", object: `statement "fill_tags": Formerly names no script`},
 		{name: "a required extension nobody declares", rule: "requires", change: set(1, func(c *Contribution) { c.Requires = []string{"vector"} }),
 			owner: "acme/orders", object: `extension "vector": required, and the application does not declare it in Config.Extensions`},
 		{name: "a required extension beside a declared one", rule: "requires", cfg: Config{Dialect: postgres.Dialect{}, Extensions: []Extension{{Name: "pg_trgm"}}},
