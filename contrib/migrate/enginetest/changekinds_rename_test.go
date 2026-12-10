@@ -192,6 +192,16 @@ func TestChangeRenameTable_Postgres(t *testing.T) {
 		t.Errorf("the orders' key reads %s", got)
 	}
 	renameIntact(t, db, "rt", "gadgets", "code")
+	// Postgres 18 names each NOT NULL constraint after the table; renamed
+	// with it, as a fresh CREATE TABLE of rt_gadgets names them. 17 has none.
+	if got := scalarOf(t, db, `SELECT count(*) FROM pg_constraint WHERE conrelid = 'rt_gadgets'::regclass AND contype = 'n' AND conname LIKE 'rt\_widgets\_%'`); got != "0" {
+		t.Errorf("%s NOT NULL constraints keep the old table's name", got)
+	}
+	if scalarOf(t, db, "SHOW server_version_num") >= "180000" {
+		if got := scalarOf(t, db, `SELECT count(*) FROM pg_constraint WHERE conrelid = 'rt_gadgets'::regclass AND contype = 'n' AND conname = 'rt_gadgets_id_not_null'`); got != "1" {
+			t.Errorf("rt_gadgets_id_not_null: %s constraints, want 1", got)
+		}
+	}
 
 	_, err = migrate.Auto(t.Context(), db, cfg, renameShop("rt", 1, firstNames, "", nil, nil)...)
 	if !errors.Is(err, migrate.ErrNewerDatabase) || !strings.Contains(err.Error(), "rename table") {

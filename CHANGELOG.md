@@ -4,6 +4,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Fixed
+
+- **`contrib/migrate`: a Postgres table rename renames the table's NOT NULL constraints on Postgres 18.** Postgres 18 catalogues each NOT NULL as a constraint named after the table, `<table>_<column>_not_null`, and keeps that name when the table is renamed, so a table renamed by a `RenameTable` hint and the same table created fresh differed in those names (`pg_dump --schema-only` printed the old ones). The rename change now renames each one that has the derived name to the name a fresh `CREATE TABLE` gives it, as it already did the `<table>_pkey`; each statement is skipped when the old name is not in the catalogue, so Postgres 17, which has no such constraint, runs the same plan. Found by a library renaming its tables in place and comparing the renamed database's dump with a fresh install's. Tests: `TestChangeRenameTable_Postgres` checks no NOT NULL constraint keeps the old table's name and, on 18, that `rt_gadgets_id_not_null` exists (fails without the change on 18); the golden plans and the generated versioned directory show the new statements.
+
 ## [contrib/vet/cmd/sqlb 0.1.3] - 2026-12-09
 
 ### Added

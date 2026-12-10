@@ -117,6 +117,12 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 			detail += fmt.Sprintf(", and its primary key from %q to %q", lt.PrimaryKeyName, newKey)
 		}
 		liveKey := lt.PrimaryKeyName
+		var notNullColumns []string
+		for _, c := range lt.Columns {
+			if !c.Nullable {
+				notNullColumns = append(notNullColumns, c.Name)
+			}
+		}
 		p.renameChange(ChangeRenameTable, tp, old, from, detail, func() (ddl.Script, error) {
 			switch p.engine {
 			case render.DialectSQLite:
@@ -125,11 +131,18 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 				return mysql.RenameTable(old, tr).Build()
 			}
 			s, err := pg.AlterTable(old).Clause(pg.RenameTo(tr)).Build()
-			if err != nil || !withKey {
+			if err != nil {
 				return s, err
 			}
-			k, err := pg.AlterTable(tr).Clause(pg.RenameConstraint(pg.TableConstraint{Table: tr, Name: liveKey}, pg.TableConstraint{Table: tr, Name: newKey})).Build()
-			return append(s, k...), err
+			if withKey {
+				k, err := pg.AlterTable(tr).Clause(pg.RenameConstraint(pg.TableConstraint{Table: tr, Name: liveKey}, pg.TableConstraint{Table: tr, Name: newKey})).Build()
+				if err != nil {
+					return nil, err
+				}
+				s = append(s, k...)
+			}
+			nn, err := renameNotNullConstraints(p.cfg.Dialect, tr, from, notNullColumns)
+			return append(s, nn...), err
 		})
 		lt.Name = t.desc.Name
 		if withKey {
@@ -500,4 +513,44 @@ func (r references) rewrite(lt catalog.Table, defaultSchema string) catalog.Tabl
 	}
 	lt.ForeignKeys = fks
 	return lt
+}
+
+// renameNotNullConstraints renames, after table from was renamed to tr, the
+// NOT NULL constraint of each of columns that has the name Postgres derives
+// from the table, <table>_<column>_not_null cut to fit
+// (postgresObjectName), to the name a fresh CREATE TABLE of tr gives it.
+// Postgres 18 catalogues NOT NULL as a named constraint and keeps its name
+// when the table is renamed, so without this a renamed table and a fresh
+// one differ in those names (pg_dump prints the old ones); Postgres 17 has
+// no such constraint, so each statement is skipped when the old name is not
+// in the catalogue (SkipIf), as it is when the constraint was named by hand.
+func renameNotNullConstraints(d render.Dialect, tr sqlb.Table, from string, columns []string) (ddl.Script, error) {
+	lit, ok := d.(render.LiteralQuoting)
+	if !ok {
+		return nil, fmt.Errorf("%w: the Postgres dialect writes no literal", render.ErrUnsupportedDialect)
+	}
+	table, err := lit.QuoteLiteral(tr.Qualified(d))
+	if err != nil {
+		return nil, err
+	}
+	var out ddl.Script
+	for _, c := range columns {
+		was, now := postgresObjectName(from, c, "not_null"), postgresObjectName(tr.Name, c, "not_null")
+		if was == now {
+			continue
+		}
+		s, err := pg.AlterTable(tr).Clause(pg.RenameConstraint(pg.TableConstraint{Table: tr, Name: was}, pg.TableConstraint{Table: tr, Name: now})).Build()
+		if err != nil {
+			return nil, err
+		}
+		name, err := lit.QuoteLiteral(was)
+		if err != nil {
+			return nil, err
+		}
+		for i := range s {
+			s[i].SkipIf = "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = " + table + "::regclass AND contype = 'n' AND conname = " + name + ")"
+		}
+		out = append(out, s...)
+	}
+	return out, nil
 }
