@@ -24,9 +24,12 @@ import (
 // RenameIndex, RenameConstraint) the database read no longer needs: it has
 // the declared name and none of the old ones, so the rename ran here. The
 // hint goes once every database has run the rename; removing it changes the
-// owner's definitions, so it needs a new Generation. Reported by StaleHints
-// and StaleHintsFiles, which judge one database or the state a directory
-// folds to, never every database.
+// owner's definitions, so it needs a new Generation. A move (MovedFrom) is
+// stale the same way once the owner's state declares the table and the
+// previous owner's no longer does; a move is not part of the state, so
+// removing it needs no new Generation. Reported by StaleHints and
+// StaleHintsFiles, which judge one database or the state a directory folds
+// to, never every database.
 const LintStaleHint LintCode = "SB501"
 
 // LintFiles is every Diagnostic the operations of dir's files of the given
@@ -83,10 +86,12 @@ func LintFiles(_ context.Context, cfg Config, dir Directory, versions ...string)
 	return out, nil
 }
 
-// StaleHints is an SB501 Diagnostic for every rename hint of cs the
-// database no longer needs (LintStaleHint), read-only, in owner order. A
-// table or object the database has under neither name is not reported: the
-// rename has not run here, or the table was never made.
+// StaleHints is an SB501 Diagnostic for every rename hint and every move
+// (Contribution.Moves) of cs the database no longer needs (LintStaleHint),
+// read-only, in owner order. A table or object the database has under
+// neither name is not reported: the rename has not run here, or the table
+// was never made; nor is a move whose previous owner's state still declares
+// the table.
 func StaleHints(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([]Diagnostic, error) {
 	s, err := open(ctx, db, cfg, cs)
 	if err != nil {
@@ -111,8 +116,8 @@ func StaleHintsFiles(ctx context.Context, cfg Config, dir Directory, cs ...Contr
 	return s.staleHints(ctx, src)
 }
 
-// staleHints is the SB501 diagnostics of every owner's rename hints against
-// what src reads.
+// staleHints is the SB501 diagnostics of every owner's rename hints and
+// moves against what src reads.
 func (s *session) staleHints(ctx context.Context, src source) ([]Diagnostic, error) {
 	var out []Diagnostic
 	for _, o := range s.owners {
@@ -120,6 +125,11 @@ func (s *session) staleHints(ctx context.Context, src source) ([]Diagnostic, err
 		if err != nil {
 			return nil, fmt.Errorf("%w (owner %s)", err, o.c.Owner)
 		}
+		moved, err := staleMoves(ctx, src, o, h)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, moved...)
 		if len(h.renamedFrom) == 0 {
 			continue
 		}
@@ -138,6 +148,39 @@ func (s *session) staleHints(ctx context.Context, src source) ([]Diagnostic, err
 					"the rename from %s ran here: the database has the declared name and none of the old; remove the hint once every database has run it (a change of definitions: raise the Generation)", quoteNames(old))})
 			}
 		}
+	}
+	return out, nil
+}
+
+// staleMoves is the SB501 diagnostics of o's moves (Contribution.Moves)
+// that ran where src reads: o's last state declares the table and the
+// previous owner's last state no longer does, so no run moves anything
+// again. A move made by adoption before the hint was written, whose previous
+// owner still declares the table, is not stale: the hint still writes that
+// owner's state.
+func staleMoves(ctx context.Context, src source, o owned, h hints) ([]Diagnostic, error) {
+	moves := o.moves(h)
+	if len(moves) == 0 {
+		return nil, nil
+	}
+	text, _, _, err := src.lastState(ctx, o.c.Owner)
+	if err != nil {
+		return nil, err
+	}
+	var out []Diagnostic
+	for _, m := range moves {
+		if _, ok := heldUnder(text, m.paths); !ok {
+			continue
+		}
+		from, _, _, err := src.lastState(ctx, m.from)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := heldUnder(from, m.paths); ok {
+			continue
+		}
+		out = append(out, Diagnostic{Code: LintStaleHint, Owner: o.c.Owner, Object: m.paths[0], Message: fmt.Sprintf(
+			"the move from %s ran here: the owner's state declares the table and %s's does not; remove the hint once every database has run it (not part of the state: no new Generation)", quote(m.from), quote(m.from))})
 	}
 	return out, nil
 }

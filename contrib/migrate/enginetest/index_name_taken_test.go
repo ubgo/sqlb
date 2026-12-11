@@ -96,8 +96,7 @@ func sharedNamespace(e autoEngine) bool { return e.name != render.DialectMySQL }
 
 // holderText is how a refusal names index takenIndex on prefix_widgets.
 func holderText(e autoEngine) string {
-	switch e.name {
-	case render.DialectPostgres:
+	if e.name == render.DialectPostgres {
 		return `index "nt_by_label" on table "public.nt_widgets"`
 	}
 	return `index "nt_by_label" on table "nt_widgets"`

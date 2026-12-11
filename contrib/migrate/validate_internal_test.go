@@ -65,7 +65,7 @@ func ordersDef() definedTable {
 }
 
 // validSet is two owners every rule accepts, using every field validation
-// reads: engines, a migration, a hint of every kind, a statement of every
+// reads: engines, a migration, a hint of every kind, a move, a statement of every
 // kind and script, each covering the engines its owner runs on, and an
 // extension of the first owner's table by the second, with an index that
 // names a column of the table besides its own and a column it retired.
@@ -79,6 +79,7 @@ func validSet() []Contribution {
 				RenameColumn(sqlb.Col[string](widgetsT, "title"), "name"),
 			},
 			Retired: []Retirement{RetireTable(sqlb.Table{Name: "widget_tags"}), RetireColumn(widgetsT, "legacy")},
+			Moves:   []Move{MovedFrom(widgetsT, "acme/legacy")},
 			Statements: []Statement{
 				Once("backfill_titles", backfillTitles()),
 				OnChange("widgets_view", Postgres(sqlText("CREATE OR REPLACE VIEW PG")), SQLite(sqlText("CREATE VIEW LITE"))),
@@ -341,6 +342,18 @@ func refusalCases() []refusalCase {
 		}), owner: "acme/widgets", object: `table "widgets" index "widgets_by_title": renames index "widgets_by_title" from "widgets_by_id"`},
 		{name: "table renamed from another owner's table", rule: "renamed", change: set(0, func(c *Contribution) { c.Renames = append(c.Renames, RenameTable(widgetsT, "orders")) }), owner: "acme/widgets", object: `table "widgets": renamed from "orders", which acme/orders still declares`},
 		{name: "rename to its own name", rule: "renamed", change: set(0, func(c *Contribution) { c.Renames = append(c.Renames, RenameTable(widgetsT, "widgets")) }), owner: "acme/widgets", object: `renames table "widgets" to its own name`},
+		{name: "zero move", rule: "moved", change: set(0, func(c *Contribution) { c.Moves = append(c.Moves, Move{}) }), owner: "acme/widgets", object: "a move names no table or no owner"},
+		{name: "a move from the owner itself", rule: "moved", change: set(0, func(c *Contribution) { c.Moves = append(c.Moves, MovedFrom(widgetsT, "acme/widgets")) }),
+			owner: "acme/widgets", object: `table "widgets": moved from the owner itself`},
+		{name: "a move from app", rule: "moved", change: set(0, func(c *Contribution) { c.Moves = append(c.Moves, MovedFrom(widgetsT, "app")) }),
+			owner: "acme/widgets", object: `table "widgets": moved from "app"`},
+		{name: "a move of a table the owner does not declare", rule: "moved", change: set(0, func(c *Contribution) { c.Moves = append(c.Moves, MovedFrom(sqlb.Table{Name: "gizmos"}, "acme/legacy")) }),
+			owner: "acme/widgets", object: `table "gizmos": moved, but the owner does not declare the table in Tables`},
+		{name: "a move of a table the owner only extends", rule: "moved", change: set(1, func(c *Contribution) { c.Moves = append(c.Moves, MovedFrom(widgetsT, "acme/legacy")) }),
+			owner: "acme/orders", object: `table "widgets": moved, but the owner does not declare the table in Tables`},
+		{name: "a table moved twice", rule: "moved", change: set(0, func(c *Contribution) {
+			c.Moves = append(c.Moves, MovedFrom(widgetsT, "acme/legacy"), MovedFrom(widgetsT, "acme/other"))
+		}), owner: "acme/widgets", object: `table "widgets": moved twice`},
 		{name: "zero rename", rule: "renamed", change: set(0, func(c *Contribution) { c.Renames = append(c.Renames, RenameIndex(nil, "x")) }), owner: "acme/widgets", object: "a Rename not made by"},
 		{name: "migration of another owner", rule: "migration owner", change: set(1, func(c *Contribution) {
 			c.Migrations = append(c.Migrations, Migration{Owner: "acme/widgets", Name: "0003_fix"})

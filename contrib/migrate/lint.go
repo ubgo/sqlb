@@ -152,6 +152,8 @@ var lintKinds = map[ChangeKind][]LintCode{
 	// before it never meets the type: nothing to report.
 	ChangeCreateEnum:   {},
 	ChangeAddEnumValue: {LintEnumLabel},
+	// A move runs no statement and changes nothing a release reads.
+	ChangeMoveTable: {},
 }
 
 // lintAnyKind is the codes any change may raise whatever its kind, from its

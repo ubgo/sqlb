@@ -229,3 +229,48 @@ func (l Ledger) lastState(ctx context.Context, q execQuerier, owner string) (tex
 	}
 	return state.String, gen.Int64, found, nil
 }
+
+// stateRecord is one state row of an owner: the encoding it holds and the
+// generation it was written under.
+type stateRecord struct {
+	text       string
+	generation int64
+}
+
+// ownerStates is every state row of the owner, oldest first, read as
+// lastState reads the last: none for a ledger with no table or no state
+// column. A move (Contribution.Moves) reads the newest of them that declares
+// the table, which is not always the last: the previous owner may have
+// written a state without it before the new owner was planned.
+func (l Ledger) ownerStates(ctx context.Context, q execQuerier, owner string) ([]stateRecord, error) {
+	exists, err := l.exists(ctx, q)
+	if err != nil || !exists {
+		return nil, err
+	}
+	present, err := l.presentColumns(ctx, q)
+	if err != nil || !present[colState] {
+		return nil, err
+	}
+	d := l.dialect
+	query := "SELECT " + d.QuoteIdent(colGeneration) + ", " + d.QuoteIdent(colState) +
+		" FROM " + l.table.Qualified(d) +
+		" WHERE " + d.QuoteIdent(colOwner) + " = " + d.Placeholder(1) + " AND " + d.QuoteIdent(colKind) + " = " + d.Placeholder(2) +
+		" ORDER BY " + d.QuoteIdent(colSeq)
+	rows, err := q.QueryContext(ctx, query, owner, string(RowState))
+	if err != nil {
+		return nil, fmt.Errorf("migrate: reading %s's states from the ledger %s: %w", owner, l.label(), err)
+	}
+	var out []stateRecord
+	for rows.Next() {
+		var gen sql.NullInt64
+		var state sql.NullString
+		if err := rows.Scan(&gen, &state); err != nil {
+			return nil, errors.Join(fmt.Errorf("migrate: reading %s's states from the ledger %s: %w", owner, l.label(), err), rows.Close())
+		}
+		out = append(out, stateRecord{text: state.String, generation: gen.Int64})
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("migrate: reading %s's states from the ledger %s: %w", owner, l.label(), err)
+	}
+	return out, nil
+}

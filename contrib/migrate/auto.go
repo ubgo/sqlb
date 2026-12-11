@@ -613,7 +613,7 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 			}
 			at := p.at
 			for _, c := range steps {
-				if c.kind == RowState && len(p.completing) > 0 && !completed {
+				if c.kind == RowState && c.owner == o.c.Owner && len(p.completing) > 0 && !completed {
 					completed = true
 					if err := s.complete(ctx, res, o); err != nil {
 						return err
@@ -985,6 +985,13 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("migrate: %s: reading the catalogue: %w", owner, err)
 	}
+	// A table another owner held is planned with what that owner recorded
+	// for it, until the owner's own state names it (moved.go).
+	moves, err := s.planMoves(ctx, src, o, h, prev, rows, live)
+	if err != nil {
+		return ownerPlan{}, fmt.Errorf("migrate: %s: %w", owner, err)
+	}
+	prev = moves.prev
 	engine := render.DialectName(s.cfg.Dialect)
 	rels, err := src.relations(ctx, madeNames(engine, o))
 	if err != nil {
@@ -1017,6 +1024,9 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 	enumChanges, enumFindings := planEnums(o, liveEnums)
 	changes = append(enumChanges, changes...)
 	findings = append(enumFindings, findings...)
+	// A move writes only ledger rows, before anything else of the owner.
+	changes = append(moves.changes, changes...)
+	findings = append(moves.findings, findings...)
 	if p.older {
 		p.findings = append(p.findings, p.leftAsNewer(append(renames.changes, changes...), findings)...)
 		return p, nil
