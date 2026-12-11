@@ -13,6 +13,7 @@ Auto mode (`migrate.Auto`) reads the live database at start-up and applies what 
 - [The Go API](#the-go-api)
 - [Reference](#reference)
 - [What versioned mode does not know](#what-versioned-mode-does-not-know)
+- [Repairing a drifted SQLite collation](#repairing-a-drifted-sqlite-collation)
 
 ## How it works
 
@@ -215,4 +216,49 @@ A check of no kind refuses its change with `ErrUnknownDataCheck` rather than let
 - **Whether a Postgres column's default rewrites the table.** `Auto` probes it; `diff` marks every column added with a default as rewriting the table, "not measured". A plan says more than it must, never less.
 - **A table's row estimate**, which a drop's detail names in auto mode; a file's says it was planned without the database.
 - **What a hand-written migration makes**, taken to be the owner's definitions and checked by `up` afterwards.
-- **A column changed outside the files.** A MySQL `MODIFY COLUMN` and a Postgres `SET DATA TYPE` restate a column and give it the collation they state, or the default one (the table's on MySQL, the database's on Postgres) when they state none, and `MODIFY COLUMN` drops what no definition models. `Auto` reads the column first: it keeps a collation the definition does not state by stating it, and refuses a declared collation that differs or an attribute it would drop. A file cannot state what it never read, so the change carries `CheckCollation` (and on MySQL `CheckUnmodelled`), which reads the column through `catalog` in the change's own transaction and refuses it with `ErrColumnDrifted`, naming what the column has, before anything runs: a collation set by hand is never reset in silence. Make the column what the files made it by hand, then run `up` again. `Auto` carries the same checks, so both modes write one statement for one column; it states a collation only when it is not the default one.
+- **A column changed outside the files.** A MySQL `MODIFY COLUMN` and a Postgres `SET DATA TYPE` restate a column and give it the collation they state, or the default one (the table's on MySQL, the database's on Postgres) when they state none, and `MODIFY COLUMN` drops what no definition models. `Auto` reads the column first: it keeps a collation the definition does not state by stating it, and refuses a declared collation that differs or an attribute it would drop. A file cannot state what it never read, so the change carries `CheckCollation` (and on MySQL `CheckUnmodelled`), which reads the column through `catalog` in the change's own transaction and refuses it with `ErrColumnDrifted`, naming what the column has, before anything runs: a collation set by hand is never reset in silence. Make the column what the files made it by hand, then run `up` again; on SQLite, which has no statement that changes a collation, that is the rebuild in [Repairing a drifted SQLite collation](#repairing-a-drifted-sqlite-collation). `Auto` carries the same checks, so both modes write one statement for one column; it states a collation only when it is not the default one.
+
+## Repairing a drifted SQLite collation
+
+`Up` stops with `ErrColumnDrifted` when a file rebuilds a SQLite table one of whose columns has a collation the files never gave it: `COLLATE NOCASE` added by hand for a case-insensitive lookup, or left by an older release. The rebuild writes every column from its declaration, so running it would silently make the column compare with case again; the check refuses it instead, and nothing has run.
+
+No new file can repair this. The database is stuck before the file that failed, and a plan never changes a collation in either mode. The files are what every database is brought to, so the repair makes this one column what the files made it, by hand. A Postgres or MySQL column is changed with one `ALTER TABLE`; SQLite changes a collation no other way than by rebuilding the table, the procedure SQLite's documentation gives for any change `ALTER TABLE` cannot make. Start the rebuild from the `CREATE TABLE` text the database keeps, not from your declaration, so nothing but the collation changes, whichever release the database last ran.
+
+Run it on one connection (the `sqlite3` shell is one; `PRAGMA foreign_keys` is per connection), with the application stopped:
+
+```sql
+-- 1. What the database keeps for the table, and every index, trigger and view that names it.
+SELECT type, name, sql FROM sqlite_schema WHERE tbl_name = 'notes' OR (type = 'view' AND sql LIKE '%notes%');
+--    CREATE TABLE "notes" ("id" INTEGER NOT NULL, "title" TEXT COLLATE NOCASE, PRIMARY KEY ("id"))
+--    CREATE INDEX "notes_by_title" ON "notes" ("title")
+--    CREATE VIEW note_titles AS SELECT title FROM notes
+
+-- 2. Outside any transaction: inside one this does nothing, and DROP TABLE would then
+--    fail on, or delete, the rows of every table that references this one.
+PRAGMA foreign_keys = OFF;
+BEGIN IMMEDIATE;
+
+-- 3. A view that names the table makes the RENAME below fail.
+DROP VIEW "note_titles";
+
+-- 4. The text from step 1 under another name, with only the COLLATE the files never stated taken out.
+CREATE TABLE "notes_repair" ("id" INTEGER NOT NULL, "title" TEXT, PRIMARY KEY ("id"));
+INSERT INTO "notes_repair" ("id", "title") SELECT "id", "title" FROM "notes";
+DROP TABLE "notes";
+ALTER TABLE "notes_repair" RENAME TO "notes";
+
+-- 5. Everything step 1 listed besides the table, as it was: DROP TABLE removed the indexes and triggers.
+CREATE INDEX "notes_by_title" ON "notes" ("title");
+CREATE VIEW note_titles AS SELECT title FROM notes;
+
+-- 6. Must return no rows; if it returns any, ROLLBACK instead.
+PRAGMA foreign_key_check;
+COMMIT;
+PRAGMA foreign_keys = ON;
+```
+
+Then run `up` again: the file that failed now finds the column as the files left it and applies. Indexes on the column are built again under its restored collation.
+
+This is executed by `TestRawRecipes_SQLiteRepairADriftedCollation` in `contrib/migrate/enginetest`, on a file and in memory, with a table that references the one rebuilt; taking out step 2, step 3 or the index in step 5 each fails it.
+
+If the application relies on the collation and every database should have it, this repair is the wrong way round, and versioned mode cannot do the other: a definition that states a collation the folded files do not have is refused by `diff` with `ErrRefused`, since a plan never changes a collation (the same test pins it). `Auto` keeps such a column once its definition states it with `sqlite.ColumnCollate`.

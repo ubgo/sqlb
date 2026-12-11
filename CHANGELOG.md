@@ -4,6 +4,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Added
+
+- **Docs: repairing a drifted SQLite collation, an executed recipe.** Use case: an application in versioned mode on SQLite whose `notes.title` was given `COLLATE NOCASE` outside the files; since contrib/migrate 0.1.32 `Up` stops with `ErrColumnDrifted` at the next file that rebuilds the table rather than dropping the collation in silence, and until now the only guidance was "rebuild the table by hand". No file can repair it: the database is stuck before the file that failed, and a plan never changes a collation. [Repairing a drifted SQLite collation](docs/migrate/versioned.md#repairing-a-drifted-sqlite-collation) gives SQLite's own table rebuild, started from the `CREATE TABLE` text the database keeps with only the `COLLATE` taken out, so nothing else changes whatever release the database last ran: foreign keys off outside the transaction, views dropped before the `RENAME`, indexes and views made again, `PRAGMA foreign_key_check` before `COMMIT`. `TestRawRecipes_SQLiteRepairADriftedCollation` runs it on a file and in memory with a referencing table, an index and a view, and `Up` then applies the file; taking out the foreign-key step, the view step or the index step each fails it. No module changed.
+
 ## [contrib/migrate 0.1.32] - 2026-12-12
 
 ### Fixed
