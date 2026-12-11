@@ -98,9 +98,12 @@ func (f Finding) String() string {
 // something the engine's catalogue does not read cannot be seen, so it is
 // never judged, rather than judged against an empty value.
 type engineReads struct {
-	// columnFacts are identity, generated columns and collations; a SQLite
-	// generated column is not listed at all.
+	// columnFacts are identity and generated columns; a SQLite generated
+	// column is not listed at all.
 	columnFacts bool
+	// collations are column collations, which SQLite's catalogue reads from
+	// the CREATE TABLE text.
+	collations bool
 	// checks are CHECK constraints.
 	checks bool
 	// comments are table and column comments.
@@ -109,9 +112,9 @@ type engineReads struct {
 
 // catalogReads is engineReads per engine.
 var catalogReads = map[string]engineReads{
-	render.DialectPostgres: {columnFacts: true, checks: true, comments: true},
-	render.DialectMySQL:    {columnFacts: true, checks: true, comments: true},
-	render.DialectSQLite:   {checks: true},
+	render.DialectPostgres: {columnFacts: true, collations: true, checks: true, comments: true},
+	render.DialectMySQL:    {columnFacts: true, collations: true, checks: true, comments: true},
+	render.DialectSQLite:   {collations: true, checks: true},
 }
 
 // planner holds one owner's diff as it is made.
@@ -445,6 +448,8 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 		if what, ok := generatedDifference(c.Generated, lc.Generated); ok {
 			p.refuse(cp, "generated: "+what+"; a generated column is not changed in place, it needs the column dropped and added, which a plan never does", nil)
 		}
+	}
+	if p.reads.collations {
 		if !catalog.SameCollation(c.Collation, lc) {
 			p.refuse(cp, fmt.Sprintf("collation: live %s, declared %s; a collation is not changed in place by a plan", lc.Collation, c.Collation), nil)
 		}
@@ -461,10 +466,13 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 
 // defaultCollationText names, for a message, the collation a column that
 // states none takes: the table's default on MySQL, the database's on
-// Postgres.
+// Postgres, BINARY on SQLite.
 func defaultCollationText(engine string, lt catalog.Table) string {
-	if engine == render.DialectMySQL {
+	switch engine {
+	case render.DialectMySQL:
 		return "table's default, " + lt.Collation
+	case render.DialectSQLite:
+		return "default, " + catalog.SQLiteDefaultCollation
 	}
 	return "database's default"
 }

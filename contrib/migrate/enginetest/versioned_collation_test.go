@@ -65,8 +65,8 @@ func collatedLabels(e autoEngine, prefix string, gen int) migrate.Contribution {
 }
 
 // labelShape is title's and code's type, nullability and collation on
-// e as its catalogue prints them; on SQLite, whose catalogue prints no
-// collation, the table's CREATE TABLE text, which holds them.
+// e as its catalogue prints them; on SQLite, whose catalogue keeps a
+// collation only in it, the table's CREATE TABLE text.
 func labelShape(t *testing.T, e autoEngine, db *sql.DB, prefix string) []string {
 	t.Helper()
 	if e.name == render.DialectSQLite {
@@ -170,9 +170,9 @@ func wantCollated(t *testing.T, e autoEngine, shape []string) {
 // silence (measured on MySQL 8.4 and Postgres 17): title's collation (Auto
 // restates it; the file cannot), code's declared collation changed to
 // another (Auto refuses it), and on MySQL an ON UPDATE CURRENT_TIMESTAMP,
-// which no definition models and MODIFY drops (Auto refuses it). SQLite is
-// not here: its catalogue reads no collation, and a rebuild restates the
-// table from its declaration under Auto as under Up.
+// which no definition models and MODIFY drops (Auto refuses it). SQLite's
+// case, a rebuild over a collation given by hand, is
+// TestVersioned_SQLiteUpRefusesARebuildDroppingACollation.
 func TestVersioned_UpRefusesAColumnChangedOutsideTheFiles(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)

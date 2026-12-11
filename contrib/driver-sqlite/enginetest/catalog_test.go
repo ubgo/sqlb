@@ -119,8 +119,8 @@ func TestCatalog_SQLiteReadsOnlyTheNamedTables(t *testing.T) {
 	w := snap.Tables["widgets"]
 	unnamed := "'unnamed'"
 	wantCols := []catalog.Column{
-		{Name: "shop", Type: "text"}, {Name: "sku", Type: "text"},
-		{Name: "name", Type: "text", Default: &unnamed}, {Name: "price", Type: "integer", Nullable: true},
+		{Name: "shop", Type: "text", Collation: "BINARY"}, {Name: "sku", Type: "text", Collation: "BINARY"},
+		{Name: "name", Type: "text", Default: &unnamed, Collation: "BINARY"}, {Name: "price", Type: "integer", Nullable: true, Collation: "BINARY"},
 	}
 	if w.Schema != "main" || !reflect.DeepEqual(w.Columns, wantCols) || !slices.Equal(w.PrimaryKey, []string{"shop", "sku"}) {
 		t.Fatalf("widgets: %+v", w)
@@ -146,6 +146,68 @@ func TestCatalog_SQLiteReadsOnlyTheNamedTables(t *testing.T) {
 	all, err := catalog.Tables(ctx, tx, sqlite.Dialect{})
 	if err != nil || !slices.Equal(all, []string{"main.makers", "main.orders", "main.widgets"}) {
 		t.Fatalf("Tables: %v, %v", all, err)
+	}
+}
+
+// TestCatalog_SQLiteReadsColumnCollations reads the collation every column
+// has, which SQLite keeps only in the table's CREATE TABLE text, and asks the
+// engine that each reading is the collation it applies: a column whose
+// reading is NOCASE matches 'WIDGET' to 'widget', RTRIM matches 'widget ',
+// and a BINARY one matches neither. It covers the ways the text comes to
+// hold a COLLATE: the CREATE TABLE sqlb writes, one written by hand in lower
+// case with two COLLATE (the last applies), a column added by ALTER TABLE
+// ADD COLUMN and one renamed, both of which SQLite writes into the text, and
+// a COLLATE inside a CHECK that is no column's. The table's Collation is
+// BINARY, the one a column that states none has, which is what
+// catalog.HasStatedCollation compares with.
+func TestCatalog_SQLiteReadsColumnCollations(t *testing.T) {
+	ctx := context.Background()
+	db := catalogDB(t,
+		`CREATE TABLE "notes" ("id" INTEGER NOT NULL, "title" TEXT COLLATE NOCASE NOT NULL, PRIMARY KEY ("id"))`,
+		`CREATE TABLE tags (id INTEGER PRIMARY KEY, label text collate rtrim COLLATE nocase, slug TEXT CHECK (slug COLLATE NOCASE <> ''), code TEXT COLLATE BINARY)`,
+		`ALTER TABLE tags ADD COLUMN kind TEXT COLLATE RTRIM`,
+		`ALTER TABLE notes RENAME COLUMN title TO heading`,
+		`INSERT INTO notes (id, heading) VALUES (1, 'widget')`,
+		`INSERT INTO tags (id, label, slug, code, kind) VALUES (1, 'widget', 'widget', 'widget', 'widget ')`,
+	)
+	snap, err := catalog.Read(ctx, db, sqlite.Dialect{}, []string{"notes", "tags"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]string{
+		"notes": {"id": "BINARY", "heading": "NOCASE"},
+		"tags":  {"id": "BINARY", "label": "NOCASE", "slug": "BINARY", "code": "BINARY", "kind": "RTRIM"},
+	}
+	for table, cols := range want {
+		lt := snap.Tables[table]
+		if lt.Collation != catalog.SQLiteDefaultCollation {
+			t.Errorf("%s: table collation %q, want BINARY", table, lt.Collation)
+		}
+		if len(lt.Columns) != len(cols) {
+			t.Fatalf("%s: columns %+v", table, lt.Columns)
+		}
+		for _, c := range lt.Columns {
+			if c.Collation != cols[c.Name] {
+				t.Errorf("%s.%s: collation %q, want %q", table, c.Name, c.Collation, cols[c.Name])
+			}
+			if c.Name == "id" {
+				continue
+			}
+			// The engine's own answer: which spellings of 'widget' the
+			// column matches under the collation it applies.
+			var upper, padded int
+			q := `SELECT (SELECT count(*) FROM "` + table + `" WHERE "` + c.Name + `" = 'WIDGET'), (SELECT count(*) FROM "` + table + `" WHERE "` + c.Name + `" = 'widget  ')`
+			if err := db.QueryRowContext(ctx, q).Scan(&upper, &padded); err != nil {
+				t.Fatal(err)
+			}
+			applied := map[[2]int]string{{1, 0}: "NOCASE", {0, 1}: "RTRIM", {0, 0}: "BINARY"}[[2]int{upper, padded}]
+			if applied != c.Collation {
+				t.Errorf("%s.%s: read %s, but the engine applies %s", table, c.Name, c.Collation, applied)
+			}
+		}
+	}
+	if catalog.HasStatedCollation(snap.Tables["tags"].Columns[3], snap.Tables["tags"]) || !catalog.HasStatedCollation(snap.Tables["tags"].Columns[1], snap.Tables["tags"]) {
+		t.Error("an explicit COLLATE BINARY is the default and NOCASE is not")
 	}
 }
 

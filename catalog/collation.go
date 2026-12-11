@@ -14,7 +14,7 @@ import "strings"
 // bare name and live's collation is visible, the one Postgres would find by
 // that bare name today. A bare name may itself hold a dot, as the libc
 // collation "en_US.utf8" does, which is why live is split at its first dot,
-// after its schema, and the declared name is never split. MySQL's collations have no schema and their names are not
+// after its schema, and the declared name is never split. MySQL's and SQLite's collations have no schema and their names are not
 // case-sensitive, so a live collation with no schema is compared by name
 // without case.
 //
@@ -41,8 +41,9 @@ const pgDefaultCollation = "pg_catalog.default"
 // has when its definition, or a change since, stated it: not the one a
 // column that states none takes. That one is, on Postgres, the database's
 // default (pg_catalog.default); on MySQL the table's default collation,
+// table's Collation; on SQLite BINARY, which the catalogue gives as every
 // table's Collation. A column with no collation, of a type that takes none,
-// has none stated. An engine that reads no collation (SQLite) reports none.
+// has none stated.
 func HasStatedCollation(live Column, table Table) bool {
 	switch {
 	case live.Collation == "" || live.Collation == pgDefaultCollation:

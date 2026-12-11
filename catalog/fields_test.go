@@ -52,6 +52,7 @@ const (
 	myDepends     = "TestCatalog_MySQLReadsDependents"
 	ltNamed       = "TestCatalog_SQLiteReadsOnlyTheNamedTables"
 	ltNullability = "TestCatalog_SQLiteKeyNullabilityIsTheEngines"
+	ltCollations  = "TestCatalog_SQLiteReadsColumnCollations"
 )
 
 // The reasons an engine has no case for a field.
@@ -61,7 +62,7 @@ var (
 	noValidity     = none("only Postgres has an index left invalid by a failed build or a NOT VALID constraint")
 	noExtensions   = none("only Postgres has extensions")
 	noComments     = none("SQLite keeps no comments")
-	noTableDefault = none("only MySQL has a table's default character set and collation; a Postgres column takes the database's default")
+	noTableDefault = none("only MySQL has a table's default character set and collation; a Postgres column takes the database's default, and SQLite's table Collation is BINARY, the one every column that states none has, with no character set")
 	noKeyName      = none("only Postgres names a primary key per table; MySQL's is always PRIMARY and SQLite names none")
 	sqlitePhase2   = none("phase 2: SQLite keeps it only in the CREATE TABLE text in sqlite_master, which would have to be parsed")
 	noTypeSchema   = none("only Postgres puts a type in a schema")
@@ -81,7 +82,7 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Table.Comment":           {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": noComments},
 	"Table.EstimatedRows":     {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": by(ltNamed)},
 	"Table.Charset":           {"postgres": noTableDefault, "mysql": by(myTableOpts), "sqlite": noTableDefault},
-	"Table.Collation":         {"postgres": noTableDefault, "mysql": by(myTableOpts), "sqlite": noTableDefault},
+	"Table.Collation":         {"postgres": noTableDefault, "mysql": by(myTableOpts), "sqlite": by(ltCollations)},
 	"Table.Columns":           {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.PrimaryKey":        {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.PrimaryKeyName":    {"postgres": by(pgOwnSchema), "mysql": noKeyName, "sqlite": noKeyName},
@@ -106,7 +107,7 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Column.Comment":          {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": noComments},
 	"Column.Identity":         {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
 	"Column.Generated":        {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
-	"Column.Collation":        {"postgres": by(pgCollations), "mysql": by(myFacts), "sqlite": sqlitePhase2},
+	"Column.Collation":        {"postgres": by(pgCollations), "mysql": by(myFacts), "sqlite": by(ltCollations)},
 	"Column.CollationVisible": {"postgres": by(pgCollations), "mysql": noVisibility, "sqlite": noVisibility},
 	"Column.TypeSchema":       {"postgres": by(pgEnums), "mysql": noTypeSchema, "sqlite": noTypeSchema},
 	"Column.Unmodelled":       {"postgres": onlyMySQLExtra, "mysql": by(myUnmodelled), "sqlite": onlyMySQLExtra},

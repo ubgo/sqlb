@@ -45,11 +45,13 @@
 // from view_table_usage, the foreign keys referencing it and its own indexes,
 // keys and checks, since MySQL has no pg_depend; it has no index validity,
 // NOT VALID constraint or extension to read. Left to a later phase, because
-// none of it is a cheap read: on SQLite, identity, generated
-// columns and collations, which exist only in the CREATE TABLE text in
-// sqlite_master and would have to be parsed. SQLite's checks are read from
-// that text: every CHECK of the element list, named by its CONSTRAINT or
-// unnamed, with its predicate as written. SQLite names its expression
+// none of it is a cheap read: on SQLite, identity and generated columns,
+// which exist only in the CREATE TABLE text in sqlite_master and would have
+// to be parsed. SQLite's checks and column collations are read from that
+// text: every CHECK of the element list, named by its CONSTRAINT or unnamed,
+// with its predicate as written, and the COLLATE of every column definition,
+// BINARY for a column that states none (no pragma reports a column's
+// collation). SQLite names its expression
 // indexes and keeps no comments, row estimates or anything Postgres-only. A
 // SQLite generated column is not listed at all: pragma_table_info leaves it
 // out.
@@ -105,9 +107,11 @@ type Extension struct {
 // table's comment, empty for none. Charset and Collation are the table's
 // default character set and collation on MySQL, information_schema's
 // table_collation and the character set it belongs to, which a column that
-// states no collation takes; empty on the other engines, which have no
-// table-level default, so compare a declared one with [SameCharset] and
-// [SameTableCollation]. EstimatedRows is the engine's estimate of
+// states no collation takes. SQLite has no table-level default, but every
+// column that states no collation has BINARY, so a SQLite table's Collation
+// is [SQLiteDefaultCollation] and its Charset empty; both are empty on
+// Postgres, whose columns take the database's default. Compare a declared
+// one with [SameCharset] and [SameTableCollation]. EstimatedRows is the engine's estimate of
 // its row count, for a message about how long a change may take and never
 // for a decision: Postgres's reltuples, MySQL's table_rows, and -1 where
 // there is no estimate, on SQLite and for a Postgres table never vacuumed or
@@ -226,8 +230,12 @@ const (
 //
 // Collation is the collation the column has, empty for a type that takes
 // none: on Postgres always qualified, "schema.name", the database default
-// included as "pg_catalog.default", and on MySQL the collation's name, which
-// has no schema. CollationVisible is whether Postgres finds that collation by
+// included as "pg_catalog.default"; on MySQL the collation's name, which
+// has no schema; and on SQLite the name the column's COLLATE gives, unquoted,
+// the built-in BINARY, NOCASE and RTRIM upper-cased, or
+// [SQLiteDefaultCollation] when the definition states none, on a column of
+// any type, since SQLite applies a column's collation to every text value it
+// compares. CollationVisible is whether Postgres finds that collation by
 // its bare name through the connection's search_path, which is what lets a
 // declaration name it bare; compare a declared collation with
 // [SameCollation], never as a string.

@@ -393,7 +393,7 @@ func TestRead_SQLite(t *testing.T) {
 			{int64(0), "widgets", "widget_sku", nil, "CASCADE", "NO ACTION"},
 		}},
 		fakeQuery{match: ltPK, args: []any{"makers"}, cols: []string{"name"}, rows: [][]driver.Value{{"code"}}},
-		fakeQuery{match: ltTableSQL, args: []any{"widgets"}, cols: []string{"sql"}, rows: [][]driver.Value{{`CREATE TABLE widgets (sku TEXT, shop TEXT, name TEXT NOT NULL DEFAULT 'unnamed', CONSTRAINT "widgets_named" CHECK (name <> ''), PRIMARY KEY (shop, sku))`}}},
+		fakeQuery{match: ltTableSQL, args: []any{"widgets"}, cols: []string{"sql"}, rows: [][]driver.Value{{`CREATE TABLE widgets (sku TEXT, "Shop" TEXT collate nocase, name TEXT NOT NULL DEFAULT 'unnamed', CONSTRAINT "widgets_named" CHECK (name <> ''), PRIMARY KEY (shop COLLATE RTRIM, sku))`}}},
 		fakeQuery{match: ltTableSQL, args: []any{"orders"}, cols: []string{"sql"}, rows: [][]driver.Value{{`CREATE TABLE orders (id TEXT PRIMARY KEY) STRICT`}}},
 	)
 	f := &faultDB{queries: qs}
@@ -419,6 +419,12 @@ func TestRead_SQLite(t *testing.T) {
 	}
 	if want := []schema.Check{{Name: "widgets_named", Expr: "name <> ''"}}; !reflect.DeepEqual(w.Checks, want) {
 		t.Fatalf("widgets checks, read from its CREATE TABLE: %+v", w.Checks)
+	}
+	// Collations, from the same text: the column's own COLLATE, matched to
+	// pragma_table_info's name without case, never a key's; BINARY for one
+	// that states none, which is also the table's.
+	if got := []string{w.Columns[0].Collation, w.Columns[1].Collation, w.Columns[2].Collation, w.Collation}; !slices.Equal(got, []string{"BINARY", "NOCASE", "BINARY", "BINARY"}) {
+		t.Fatalf("widgets collations (sku, shop, name, table), read from its CREATE TABLE: %v", got)
 	}
 	o := snap.Tables["main.orders"]
 	if o.Columns[0].Nullable {
@@ -492,6 +498,7 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 	myFK := fakeQuery{match: myFKs, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}, rows: [][]driver.Value{{"app", "t", "fk", "c", "app", "p", "x", "CASCADE", "NO ACTION"}}}
 	ltT := fakeQuery{match: ltTable, cols: []string{"strict", "wr"}, rows: [][]driver.Value{{int64(0), int64(0)}}}
 	ltPKI := fakeQuery{match: ltPKIndex, cols: []string{"n"}, rows: [][]driver.Value{{int64(0)}}}
+	ltTSQL := fakeQuery{match: ltTableSQL, cols: []string{"sql"}, rows: [][]driver.Value{{"CREATE TABLE t (c TEXT COLLATE NOCASE)"}}}
 	ltCol := fakeQuery{match: ltColumns, cols: []string{"name", "type", "notnull", "pk", "dflt"}, rows: [][]driver.Value{{"c", "text", int64(0), int64(0), nil}}}
 	ltIdx := fakeQuery{match: ltIndexList, cols: []string{"name", "unique", "partial"}, rows: [][]driver.Value{{"i", int64(0), int64(1)}}}
 	ltInfo := fakeQuery{match: ltIndexInfo, cols: []string{"name", "desc"}, rows: [][]driver.Value{{"c", int64(0)}}}
@@ -552,22 +559,23 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		{"sqlite table row fails", sqlite.Dialect{}, []fakeQuery{failRow(ltT)}},
 		{"sqlite table does not scan", sqlite.Dialect{}, []fakeQuery{noScan(ltT)}},
 		{"sqlite pk index refused", sqlite.Dialect{}, []fakeQuery{ltT, refuse(ltPKI)}},
-		{"sqlite columns refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, refuse(ltCol)}},
-		{"sqlite column row fails", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, failRow(ltCol)}},
-		{"sqlite columns close fails", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, failClose(ltCol)}},
-		{"sqlite column does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, noScan(ltCol)}},
-		{"sqlite index list refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, refuse(ltIdx)}},
-		{"sqlite index list does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, noScan(ltIdx)}},
-		{"sqlite index info refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, refuse(ltInfo)}},
-		{"sqlite index info does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, noScan(ltInfo)}},
-		{"sqlite index sql refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, ltInfo, refuse(ltSQL)}},
-		{"sqlite index sql has no WHERE", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, ltInfo, with(ltSQL, func(q *fakeQuery) {
+		{"sqlite table sql refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, refuse(ltTSQL)}},
+		{"sqlite columns refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, refuse(ltCol)}},
+		{"sqlite column row fails", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, failRow(ltCol)}},
+		{"sqlite columns close fails", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, failClose(ltCol)}},
+		{"sqlite column does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, noScan(ltCol)}},
+		{"sqlite index list refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, refuse(ltIdx)}},
+		{"sqlite index list does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, noScan(ltIdx)}},
+		{"sqlite index info refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, refuse(ltInfo)}},
+		{"sqlite index info does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, noScan(ltInfo)}},
+		{"sqlite index sql refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, ltInfo, refuse(ltSQL)}},
+		{"sqlite index sql has no WHERE", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, ltInfo, with(ltSQL, func(q *fakeQuery) {
 			q.rows = [][]driver.Value{{"CREATE INDEX i ON t (c)"}}
 		})}},
-		{"sqlite foreign keys refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, ltInfo, ltSQL, refuse(ltFK)}},
-		{"sqlite foreign key does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, ltInfo, ltSQL, noScan(ltFK)}},
-		{"sqlite referenced key refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, ltInfo, ltSQL, ltFK, refuse(ltRefPK)}},
-		{"sqlite referenced key does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, ltInfo, ltSQL, ltFK, with(ltRefPK, func(q *fakeQuery) {
+		{"sqlite foreign keys refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, ltInfo, ltSQL, refuse(ltFK)}},
+		{"sqlite foreign key does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, ltInfo, ltSQL, noScan(ltFK)}},
+		{"sqlite referenced key refused", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, ltInfo, ltSQL, ltFK, refuse(ltRefPK)}},
+		{"sqlite referenced key does not scan", sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, ltInfo, ltSQL, ltFK, with(ltRefPK, func(q *fakeQuery) {
 			q.cols, q.rows = []string{"a", "b"}, [][]driver.Value{{"x", "y"}}
 		})}},
 	}
@@ -585,7 +593,7 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 	}{
 		"postgres": {postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, pgDep}},
 		"mysql":    {mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myRef, myFK, myChk, myView}},
-		"sqlite":   {sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltCol, ltIdx, ltInfo, ltSQL, ltFK, ltRefPK}},
+		"sqlite":   {sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, ltInfo, ltSQL, ltFK, ltRefPK}},
 	} {
 		if _, err := catalog.Read(ctx, (&faultDB{queries: c.qs}).open(), c.d, []string{"t"}); err != nil {
 			t.Errorf("the %s control failed, so the cases above test nothing: %v", name, err)

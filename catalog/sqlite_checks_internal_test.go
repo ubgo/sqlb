@@ -31,3 +31,31 @@ func TestSQLiteChecks_ReadsTheElementListOnly(t *testing.T) {
 		}
 	}
 }
+
+// TestSQLiteCollations_ReadsEachColumnsOwn reads the collations of CREATE
+// TABLE texts written the ways SQLite keeps them: a COLLATE on a column with
+// a quoted or a bare name, after other constraints and a named CONSTRAINT,
+// two on one column (the last applies, measured on 3.50.3), a quoted and a
+// custom name, and the word COLLATE inside a CHECK, a DEFAULT, a generated
+// expression, a key's column list, a string, a quoted name and a comment,
+// none of which is a column's.
+func TestSQLiteCollations_ReadsEachColumnsOwn(t *testing.T) {
+	cases := []struct {
+		name, create string
+		want         map[string]string
+	}{
+		{"none", `CREATE TABLE "w" ("id" INTEGER NOT NULL, PRIMARY KEY ("id"))`, map[string]string{}},
+		{"sqlb's spelling", `CREATE TABLE "w" ("id" INTEGER NOT NULL, "title" TEXT COLLATE NOCASE NOT NULL, PRIMARY KEY ("id"))`,
+			map[string]string{"title": "NOCASE"}},
+		{"by hand", "CREATE TABLE w (A text not null constraint a_ok collate nocase, [b c] TEXT COLLATE rtrim COLLATE \"binary\", d TEXT collate widgets_ci, \"e\"\"f\" TEXT COLLATE \"Widgets Ci\")",
+			map[string]string{"a": "NOCASE", "b c": "BINARY", "d": "widgets_ci", `e"f`: "Widgets Ci"}},
+		{"not a column's", "CREATE TABLE w (a TEXT CHECK (a COLLATE NOCASE <> '') DEFAULT ('x' COLLATE NOCASE), b TEXT AS (a COLLATE RTRIM), \"COLLATE\" TEXT, c TEXT DEFAULT 'COLLATE NOCASE' -- COLLATE NOCASE\n, /* COLLATE NOCASE */ d TEXT, PRIMARY KEY (a COLLATE NOCASE), UNIQUE (b COLLATE NOCASE), CHECK (d COLLATE NOCASE > ''))",
+			map[string]string{}},
+		{"no element list", ``, map[string]string{}},
+	}
+	for _, c := range cases {
+		if got := sqliteCollations(c.create); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: got %#v, want %#v", c.name, got, c.want)
+		}
+	}
+}

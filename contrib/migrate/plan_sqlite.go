@@ -34,12 +34,20 @@ import (
 //
 // A rebuild drops what the declaration does not hold, so it is refused when
 // the table has a column, a check, a foreign key or a UNIQUE constraint no
-// definition declares, naming it: declare it, or drop it first. Indexes no
-// definition declares, and every view and trigger, are kept by the runner,
-// which saves their text from sqlite_master, drops the views and triggers
-// before the rebuild (a view naming the table makes the final RENAME fail,
-// measured on SQLite 3.50.3) and creates every one of them again after it
-// (runner_sqlite.go).
+// definition declares, naming it: declare it, or drop it first. A column's
+// collation is the same: one the column has and its definition does not
+// state (COLLATE NOCASE added by hand or by an older release) would be
+// dropped, and every comparison on the column would silently change, so the
+// rebuild is refused naming it; declare it with sqlite.ColumnCollate. The
+// rebuild carries a CheckCollation for every column it restates, as a MySQL
+// MODIFY COLUMN and a Postgres type change do, so the same rebuild written
+// into a versioned file, which never read the column, refuses a collation
+// given after the file was made with ErrColumnDrifted instead of dropping
+// it. Indexes no definition declares, and every view and trigger, are kept
+// by the runner, which saves their text from sqlite_master, drops the views
+// and triggers before the rebuild (a view naming the table makes the final
+// RENAME fail, measured on SQLite 3.50.3) and creates every one of them
+// again after it (runner_sqlite.go).
 
 // sqliteRebuildSuffix ends the temporary name a rebuild creates the declared
 // table under beside the old one.
@@ -117,13 +125,30 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 		p.refuse(tp, fmt.Sprintf("%s: the rebuild does not build: %v", rebuildWhat(diffs), err), nil)
 		return
 	}
-	p.addRebuild(t, ct, diffs, script, nil)
+	p.addRebuild(t, ct, whole.desc, diffs, script, nil)
+}
+
+// rebuildCollationChecks is a CheckCollation for every column a rebuild of
+// the table desc describes restates, stating the collation its definition
+// states, empty for none: the rebuild writes each column from its
+// declaration, so a collation the live column has and the declaration does
+// not state is refused, never dropped. A generated column is not listed by
+// SQLite's catalogue and is not checked.
+func rebuildCollationChecks(desc schema.Table) checks {
+	var out checks
+	for _, c := range desc.Columns {
+		if c.Generated.Expr == "" {
+			out = append(out, collationCheck(catalog.Key(desc.Schema, desc.Name), c.Name, c.Collation))
+		}
+	}
+	return out
 }
 
 // addRebuild appends the rebuild change of t making diffs, with script its
-// statements and loses the columns it drops on purpose: one difference names
+// statements, restated the table it writes (every owner's declaration of a
+// shared one) and loses the columns it drops on purpose: one difference names
 // its own object, several the table.
-func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Dialect], diffs []rebuildDifference, script ddl.Script, loses []string) {
+func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Dialect], restated schema.Table, diffs []rebuildDifference, script ddl.Script, loses []string) {
 	path := tablePath(t.desc)
 	if len(diffs) == 1 {
 		path = diffs[0].path
@@ -148,6 +173,7 @@ func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Di
 			constraint = true
 		}
 	}
+	ch.check = append(ch.check, rebuildCollationChecks(restated)...)
 	if constraint {
 		p.constraintChanges = append(p.constraintChanges, ch)
 		return
@@ -194,6 +220,7 @@ const (
 	lostCheck
 	lostForeignKey
 	lostUnique
+	lostCollation
 )
 
 // lostObject is one object of a live table its declaration lacks, which a
@@ -214,12 +241,17 @@ func (l lostObject) uses(column, expr string) bool {
 
 // undeclaredInRebuild is every column, check, foreign key and UNIQUE
 // constraint of the live table lt that the declaration desc does not hold,
-// in the catalogue's order: what rebuilding lt into desc would drop.
+// and every collation a declared column has that its definition does not
+// state, in the catalogue's order: what rebuilding lt into desc would drop.
 func undeclaredInRebuild(desc schema.Table, lt catalog.Table, defaultSchema string) []lostObject {
 	var out []lostObject
 	for _, c := range lt.Columns {
-		if !slices.ContainsFunc(desc.Columns, func(d schema.Column) bool { return d.Name == c.Name }) {
+		i := slices.IndexFunc(desc.Columns, func(d schema.Column) bool { return d.Name == c.Name })
+		switch {
+		case i < 0:
 			out = append(out, lostObject{kind: lostColumn, name: c.Name, text: "column " + quote(c.Name)})
+		case desc.Columns[i].Collation == "" && catalog.HasStatedCollation(c, lt):
+			out = append(out, lostObject{kind: lostCollation, name: c.Name, text: "the collation " + c.Collation + " of column " + quote(c.Name), columns: []string{c.Name}})
 		}
 	}
 	for _, c := range lt.Checks {
@@ -446,6 +478,7 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 		return change{}, err
 	}
 	c.script, c.rewrites = script, true
+	c.check = append(c.check, rebuildCollationChecks(desc)...)
 	c.detail += ", by rebuilding the table from its declaration"
 	c.rebuild = &rebuildSpec{table: ct.Table().Name}
 	if t.kind == ChangeDropColumn {
