@@ -4,9 +4,20 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.32] - 2026-12-12
+
 ### Fixed
 
 - **`contrib/migrate`: a SQLite table rebuild no longer drops a column collation the definition does not state; it refuses, in `Auto` and in versioned `Up`.** Use case: an application on SQLite whose `notes.title` was given `COLLATE NOCASE` outside its declaration, by hand for a case-insensitive lookup or by an older release, so `WHERE title = 'Widget'` matches `widget`. SQLite changes a table by rebuilding it from its declaration, and the next release that made the table rebuild (a `NOT NULL`, a default, a type, a check) wrote `title` without its `COLLATE`, so every lookup on it silently became case-sensitive and a unique key on it let `Widget` and `widget` both in, in both modes (measured on SQLite 3.50.3): the catalogue read no SQLite collation, so the plan could not see what the rebuild would lose. Now the column is reported on every run (`collation: live NOCASE, declared none`), a rebuild that would drop it is refused before anything runs, naming it, as a column, check or foreign key no definition declares already was, and the collation is kept by declaring it with `sqlite.ColumnCollate`. Every rebuild change carries a `CheckCollation` for each column it restates, as a MySQL `MODIFY COLUMN` and a Postgres type change do since 0.1.31, so a versioned file, written without reading the database, fails with `ErrColumnDrifted` on a collation given after it was made instead of dropping it; `Auto` carries the same checks, and the two modes still write one plan (`TestVersioned_UpIsAuto`, `TestVersioned_UpIsAutoForCollatedColumns`). A file written before has no such check; a SQLite directory whose newest file holds a rebuild fails `check` with `ErrRendersDifferently` until that file is written again with `rebase` (when no database applied it) or a newer file is added, as for 0.1.31's checks. With SQLite's collations read, a declared collation the live column does not have is now refused on SQLite, as on Postgres and MySQL, where it used to pass unseen. Tests: `TestAuto_SQLiteRebuildRefusesToDropAnUndeclaredCollation` and `TestVersioned_SQLiteUpRefusesARebuildDroppingACollation`, each on a SQLite file and in memory; each fails with the part it pins removed.
+
+### Changed
+
+- **`contrib/migrate` requires the root v0.1.14**, whose `catalog` reads SQLite column collations and exports `catalog.SQLiteDefaultCollation`. It builds with `GOWORK=off`.
+
+## [0.1.14] - 2026-12-12
+
+### Fixed
+
 - **`catalog` reads a SQLite column's collation.** SQLite keeps it only in the table's `CREATE TABLE` text in `sqlite_master`; no pragma reports it. `catalog.Read` now parses the `COLLATE` of each column definition from that text, the last when a definition has two, as SQLite applies it, and never one inside a `CHECK`, a default, a generated expression or a key's column list, so `Column.Collation` holds the name as written (`BINARY`, `NOCASE` and `RTRIM` upper-cased) or `BINARY` for a column that states none, and a SQLite table's `Collation` is the new `catalog.SQLiteDefaultCollation`, `BINARY`, which `HasStatedCollation` compares a column's with. Tests: `TestCatalog_SQLiteReadsColumnCollations` asks the engine that every reading is the collation it applies, including a column added by `ADD COLUMN` and one renamed; `TestSQLiteCollations_ReadsEachColumnsOwn` and the fault cases of the reader.
 
 ## [contrib/migrate 0.1.31] - 2026-12-11
