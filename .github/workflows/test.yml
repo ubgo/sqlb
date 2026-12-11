@@ -160,6 +160,18 @@ jobs:
         run: |
           docker exec ${{ job.services.postgres.id }} bash -c \
             'apt-get update -qq && apt-get install -y -qq postgresql-$PG_MAJOR-pgvector postgresql-$PG_MAJOR-postgis-3 >/dev/null'
+      - name: pull the images the pooler proofs start
+        # contrib/migrate's pooler proofs start Postgres and PgBouncer in
+        # Docker themselves. Pulled here, with retries, so a registry error
+        # (Docker Hub answered 500 on the first dispatch) fails no test; read
+        # from the source so a new pin is followed, and fail on none found.
+        run: |
+          imgs=$(sed -nE 's/^\s*pooler(Postgres|PgBouncer)Image\s*=\s*"([^"]+)"/\2/p' contrib/migrate/enginetest/pooler_test.go)
+          test "$(echo "$imgs" | wc -w)" -eq 2
+          for img in $imgs; do
+            for i in 1 2 3 4 5; do docker pull -q "$img" && break; sleep $((i * 10)); done
+            docker image inspect "$img" >/dev/null
+          done
       - name: the server answers on SQLB_PG_DSN
         run: |
           test -n "$SQLB_PG_DSN"
@@ -207,6 +219,18 @@ jobs:
           go-version-file: go.mod
           cache: true
           cache-dependency-path: '**/go.sum'
+      - name: pull the images the pooler proofs start
+        # contrib/migrate's pooler proofs start Postgres and PgBouncer in
+        # Docker themselves. Pulled here, with retries, so a registry error
+        # (Docker Hub answered 500 on the first dispatch) fails no test; read
+        # from the source so a new pin is followed, and fail on none found.
+        run: |
+          imgs=$(sed -nE 's/^\s*pooler(Postgres|PgBouncer)Image\s*=\s*"([^"]+)"/\2/p' contrib/migrate/enginetest/pooler_test.go)
+          test "$(echo "$imgs" | wc -w)" -eq 2
+          for img in $imgs; do
+            for i in 1 2 3 4 5; do docker pull -q "$img" && break; sleep $((i * 10)); done
+            docker image inspect "$img" >/dev/null
+          done
       - name: the server answers on SQLB_MYSQL_DSN
         run: |
           test -n "$SQLB_MYSQL_DSN"
