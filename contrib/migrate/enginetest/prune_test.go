@@ -199,77 +199,81 @@ func TestPrune_RefusesWhileAViewUsesTheTable(t *testing.T) {
 	})
 }
 
-// cube is the extension the drop-extension cases create and drop; no other
-// engine case uses it, and it gives a type a column can use.
-const cube = "cube"
+// lo is the extension the drop-extension cases create and drop: its domain
+// lo is a type a column can use, and no other case and no other package's
+// engine tests create it. These cases used cube until driver-pgx's extension
+// catalogue started leaving earthdistance, which depends on cube, installed:
+// on a database those tests had used, cube could not be dropped and the run
+// found it already there.
+const lo = "lo"
 
-// TestChangeDropExtension_Postgres declares cube, which a run creates and
+// TestChangeDropExtension_Postgres declares lo, which a run creates and
 // records, and isn, which an operator created by hand; a release that
-// declares neither prunes cube alone (isn has no row), recording the drop
+// declares neither prunes lo alone (isn has no row), recording the drop
 // under "app"; while a contribution requires an extension it is kept.
 func TestChangeDropExtension_Postgres(t *testing.T) {
 	e := autoEngines()[render.DialectPostgres]
 	db := freshAutoDB(t, e, "px")
-	dropExtensions(t, db, cube, "isn")
+	dropExtensions(t, db, lo, "isn")
 	mustExec(t, db, "CREATE EXTENSION isn")
 	ctx := t.Context()
-	cfg := withExtensions("px", migrate.Extension{Name: cube}, migrate.Extension{Name: "isn"})
-	if _, err := migrate.Auto(ctx, db, cfg, requiring("px", []string{cube})); err != nil {
+	cfg := withExtensions("px", migrate.Extension{Name: lo}, migrate.Extension{Name: "isn"})
+	if _, err := migrate.Auto(ctx, db, cfg, requiring("px", []string{lo})); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := extensionRow(t, db, "px", cube); !ok {
-		t.Fatal("cube was not recorded")
+	if _, ok := extensionRow(t, db, "px", lo); !ok {
+		t.Fatal("lo was not recorded")
 	}
 	app := migrate.Pruning{Owner: "app", DropExtensions: true}
-	plan, err := migrate.PlanPrune(ctx, db, withExtensions("px", migrate.Extension{Name: cube}), app, requiring("px", []string{cube}))
+	plan, err := migrate.PlanPrune(ctx, db, withExtensions("px", migrate.Extension{Name: lo}), app, requiring("px", []string{lo}))
 	if err != nil || len(plan.Drops) != 0 {
 		t.Errorf("a declared, required extension: %v %v", pruneOf(plan.Drops), err)
 	}
 	bare := withExtensions("px")
 	widgets := widgetsAt(e, "px", 1)
 	plan, err = migrate.PlanPrune(ctx, db, bare, app, widgets)
-	if err != nil || !slices.Equal(pruneOf(plan.Drops), []string{`drop extension extension "cube"`}) {
+	if err != nil || !slices.Equal(pruneOf(plan.Drops), []string{`drop extension extension "lo"`}) {
 		t.Fatalf("the plan: %v %v", pruneOf(plan.Drops), err)
 	}
-	if d := plan.Drops[0]; d.Owner != "app" || !strings.HasPrefix(d.Detail, "drop extension, pruned; version ") || len(d.Script) != 1 || d.Script[0].SQL != `DROP EXTENSION "cube"` {
+	if d := plan.Drops[0]; d.Owner != "app" || !strings.HasPrefix(d.Detail, "drop extension, pruned; version ") || len(d.Script) != 1 || d.Script[0].SQL != `DROP EXTENSION "lo"` {
 		t.Errorf("the drop: %+v", d)
 	}
 	if _, err := migrate.Prune(ctx, db, bare, app, plan.Drops, widgets); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := installed(t, db, cube); ok {
-		t.Error("cube is still installed")
+	if _, _, ok := installed(t, db, lo); ok {
+		t.Error("lo is still installed")
 	}
 	if _, _, ok := installed(t, db, "isn"); !ok {
 		t.Error("isn, made by hand, was dropped")
 	}
 	rows := ledgerRows(t, e, db, "px")
-	if last := rows[len(rows)-1]; !strings.HasPrefix(last, "app change/") || !strings.Contains(last, `breaking extension "cube": drop extension, pruned`) {
+	if last := rows[len(rows)-1]; !strings.HasPrefix(last, "app change/") || !strings.Contains(last, `breaking extension "lo": drop extension, pruned`) {
 		t.Errorf("the ledger's last row: %s", last)
 	}
 	// Declared again, the extension is created again and its row moved.
-	if _, err := migrate.Auto(ctx, db, cfg, requiring("px", []string{cube})); err != nil {
+	if _, err := migrate.Auto(ctx, db, cfg, requiring("px", []string{lo})); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := installed(t, db, cube); !ok {
-		t.Error("cube was not created again")
+	if _, _, ok := installed(t, db, lo); !ok {
+		t.Error("lo was not created again")
 	}
 }
 
-// TestChangeDropExtension_Postgres_InUse prunes cube while a table made by
+// TestChangeDropExtension_Postgres_InUse prunes lo while a table made by
 // hand has a column of its type: DROP EXTENSION never cascades, so Postgres
 // refuses it, the change rolls back, the extension stays and the ledger
 // records nothing.
 func TestChangeDropExtension_Postgres_InUse(t *testing.T) {
 	e := autoEngines()[render.DialectPostgres]
 	db := freshAutoDB(t, e, "py")
-	dropExtensions(t, db, cube)
+	dropExtensions(t, db, lo)
 	t.Cleanup(func() { _, _ = db.Exec("DROP TABLE IF EXISTS py_points") })
 	ctx := t.Context()
-	if _, err := migrate.Auto(ctx, db, withExtensions("py", migrate.Extension{Name: cube}), widgetsAt(e, "py", 1)); err != nil {
+	if _, err := migrate.Auto(ctx, db, withExtensions("py", migrate.Extension{Name: lo}), widgetsAt(e, "py", 1)); err != nil {
 		t.Fatal(err)
 	}
-	mustExec(t, db, "CREATE TABLE py_points (p cube)")
+	mustExec(t, db, "CREATE TABLE py_points (p lo)")
 	before := len(ledgerRows(t, e, db, "py"))
 	bare, app := withExtensions("py"), migrate.Pruning{Owner: "app", DropExtensions: true}
 	plan, err := migrate.PlanPrune(ctx, db, bare, app, widgetsAt(e, "py", 1))
@@ -279,7 +283,7 @@ func TestChangeDropExtension_Postgres_InUse(t *testing.T) {
 	if _, err := migrate.Prune(ctx, db, bare, app, plan.Drops, widgetsAt(e, "py", 1)); err == nil || !strings.Contains(err.Error(), "depend") {
 		t.Errorf("an extension in use: %v", err)
 	}
-	if _, _, ok := installed(t, db, cube); !ok || len(ledgerRows(t, e, db, "py")) != before {
+	if _, _, ok := installed(t, db, lo); !ok || len(ledgerRows(t, e, db, "py")) != before {
 		t.Error("a refused extension drop dropped or recorded something")
 	}
 }
