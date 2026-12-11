@@ -138,13 +138,13 @@ finding: refused acme/widgets: table "widgets" column "qty": adopting it, the da
 (nothing to do)
 
 == recorded columns widened: a wider integer rewrites, a longer varchar, varchar to text and a wider numeric in place (postgres)
-change: alter type table "widgets" column "name" [additive] "alter type, widens in place; type: live character varying(20), declared text" locks "widgets"
+change: alter type table "widgets" column "name" [additive] "alter type, widens in place; type: live character varying(20), declared text" locks "widgets" (data check)
     ALTER TABLE "widgets" ALTER COLUMN "name" SET DATA TYPE TEXT
-change: alter type table "widgets" column "qty" [additive, rewrites] "alter type, widens, rewrites the table: every row is written again at the wider size; type: live integer, declared bigint" locks "widgets"
+change: alter type table "widgets" column "qty" [additive, rewrites] "alter type, widens, rewrites the table: every row is written again at the wider size; type: live integer, declared bigint" locks "widgets" (data check)
     ALTER TABLE "widgets" ALTER COLUMN "qty" SET DATA TYPE BIGINT
-change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets"
+change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets" (data check)
     ALTER TABLE "widgets" ALTER COLUMN "sku" SET DATA TYPE varchar(40)
-change: alter type table "widgets" column "weight" [additive] "alter type, widens in place; type: live numeric(10,2), declared numeric(12,2)" locks "widgets"
+change: alter type table "widgets" column "weight" [additive] "alter type, widens in place; type: live numeric(10,2), declared numeric(12,2)" locks "widgets" (data check)
     ALTER TABLE "widgets" ALTER COLUMN "weight" SET DATA TYPE numeric(12,2)
 
 == a recorded raw column narrowed: refused without AllowTypeChange (postgres)
@@ -159,7 +159,7 @@ finding: refused acme/widgets: table "widgets" column "sku": type: live characte
 finding: acme/widgets: table "widgets" column "sku": collation: live pg_catalog.C, declared none (a column that states none has the database's default); state it with ColumnCollate to have it compared, or change the column
 
 == a type change keeps a declared collation (postgres)
-change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets"
+change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets" (data check)
     ALTER TABLE "widgets" ALTER COLUMN "sku" SET DATA TYPE varchar(40) COLLATE "C"
 
 == a table whose default charset and collation are the declared ones (mysql)
@@ -242,7 +242,7 @@ change: drop not null table "widgets" column "color" [additive, rewrites] "rebui
     PRAGMA foreign_keys = ON
 
 == a recorded column made nullable (mysql)
-change: drop not null table "widgets" column "color" [additive, rewrites] "modify column, restating it from its declaration: drop not null (nullability: live NOT NULL, declared NULL)" locks `widgets`
+change: drop not null table "widgets" column "color" [additive, rewrites] "modify column, restating it from its declaration: drop not null (nullability: live NOT NULL, declared NULL)" locks `widgets` (data check)
     ALTER TABLE `widgets` MODIFY COLUMN `color` VARCHAR(255)
 
 == adopting a column whose nullability differs: refused (postgres)
@@ -614,7 +614,7 @@ change: comment table "widgets" [additive] "comment: live \"old\", declared \"th
 (nothing to do)
 
 == a recorded table whose comments changed: set (mysql)
-change: comment table "widgets" column "name" [additive] "modify column, restating it from its declaration: comment (comment: live \"it's old\", declared \"shown on the label\")" locks `widgets`
+change: comment table "widgets" column "name" [additive] "modify column, restating it from its declaration: comment (comment: live \"it's old\", declared \"shown on the label\")" locks `widgets` (data check)
     ALTER TABLE `widgets` MODIFY COLUMN `name` VARCHAR(100) NOT NULL COMMENT 'shown on the label'
 change: comment table "widgets" [additive] "comment: live \"old\", declared \"things for sale\"" locks `widgets`
     ALTER TABLE `widgets` COMMENT = 'things for sale'
@@ -629,7 +629,7 @@ change: comment table "widgets" [additive] "comment: live \"\", declared \"thing
 (nothing to do)
 
 == adopting a table without the comments it declares: set, not refused (mysql)
-change: comment table "widgets" column "name" [additive] "modify column, restating it from its declaration: comment (comment: live \"\", declared \"shown on the label\")" locks `widgets`
+change: comment table "widgets" column "name" [additive] "modify column, restating it from its declaration: comment (comment: live \"\", declared \"shown on the label\")" locks `widgets` (data check)
     ALTER TABLE `widgets` MODIFY COLUMN `name` VARCHAR(100) NOT NULL COMMENT 'shown on the label'
 change: comment table "widgets" [additive] "comment: live \"\", declared \"things for sale\"" locks `widgets`
     ALTER TABLE `widgets` COMMENT = 'things for sale'

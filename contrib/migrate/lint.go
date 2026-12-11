@@ -334,11 +334,14 @@ func lintChange(c change, engine string, policy NewerPolicy, f lintFloor, rows m
 		case LintValidateConstraint:
 			add(code, "validates a constraint held NOT VALID; a row it fails refuses the change and stops the owner's run")
 		case LintTypeChange:
-			if c.check != nil {
+			// A type change's collation and unmodelled checks guard the
+			// restatement, not the values; only a conversion check means
+			// the change is not a widening.
+			if c.check.has(CheckConvertsPostgres, CheckConvertsMySQL, CheckConvertsSQLite) {
 				add(code, "changes the type in a way that is not a widening; a value that does not convert refuses the change")
 			}
 		case LintUniqueIndex:
-			if c.check != nil {
+			if c.check.has(CheckDuplicates) {
 				add(code, "builds a unique index; duplicate keys refuse the change and stop the owner's run")
 			}
 		case LintEnumLabel:

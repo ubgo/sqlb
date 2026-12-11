@@ -54,7 +54,7 @@ var (
 	checkKindConsts = map[CheckKind]string{
 		CheckDuplicates: "CheckDuplicates", CheckOrphans: "CheckOrphans", CheckViolations: "CheckViolations", CheckNulls: "CheckNulls",
 		CheckConvertsPostgres: "CheckConvertsPostgres", CheckConvertsMySQL: "CheckConvertsMySQL", CheckConvertsSQLite: "CheckConvertsSQLite",
-		CheckNotReferenced: "CheckNotReferenced",
+		CheckNotReferenced: "CheckNotReferenced", CheckCollation: "CheckCollation", CheckUnmodelled: "CheckUnmodelled",
 	}
 )
 
@@ -224,6 +224,7 @@ func (w *goWriter) op(op Op) {
 			w.list("Key", c.Key)
 			w.str("Spelling", c.Spelling)
 			w.str("Affinity", c.Affinity)
+			w.str("Collation", c.Collation)
 			w.raw("},\n")
 		}
 		w.raw("},\n")

@@ -123,7 +123,7 @@ var m20261209143010 = migrate.File{
 }
 ```
 
-An `Op` is one ledger row a run would write, with everything `Up` needs to apply it: the statements with the flags the runner honours (`Transactional`, `OutsideTransaction`, `SkipIf`, `MustReturnNoRows`), the data checks that run first (`[]migrate.DataCheck`: duplicate keys before a unique index, orphan rows before a foreign key, rows a check refuses, NULLs before `SET NOT NULL`, values that do not convert before a type change, what references a SQLite table before it is dropped), and for a SQLite table rebuild the rebuild's own data (`migrate.Rebuild`). A Go step is stored as its owner, name and version; `Up` runs the function the contribution registers under them. Nothing is rendered at apply time, so a sqlb upgrade between review and deploy cannot change what runs.
+An `Op` is one ledger row a run would write, with everything `Up` needs to apply it: the statements with the flags the runner honours (`Transactional`, `OutsideTransaction`, `SkipIf`, `MustReturnNoRows`), the data checks that run first (`[]migrate.DataCheck`: duplicate keys before a unique index, orphan rows before a foreign key, rows a check refuses, NULLs before `SET NOT NULL`, values that do not convert before a type change, what references a SQLite table before it is dropped, a column changed outside the files before a statement restates it), and for a SQLite table rebuild the rebuild's own data (`migrate.Rebuild`). A Go step is stored as its owner, name and version; `Up` runs the function the contribution registers under them. Nothing is rendered at apply time, so a sqlb upgrade between review and deploy cannot change what runs.
 
 `migrations.sum` is a total line, then each file's name and hash, `h1:` and SHA-256 over every field of the compiled `File` (`File.Hash`, `Directory.Sum`):
 
@@ -199,17 +199,20 @@ The engine tests climb six generations (a column added, an index and a check add
 | `CheckConvertsMySQL` | a value does not fit the new type, copied into a temporary column | `Table`, `Column`, `Spelling` | `ErrValueDoesNotConvert` |
 | `CheckConvertsSQLite` | a value does not survive a round trip through the new `Affinity` | `Table`, `Column`, `Affinity`, `Spelling` | `ErrValueDoesNotConvert` |
 | `CheckNotReferenced` | another table's foreign key references a table being dropped | `Table` | `ErrDropReferenced` |
+| `CheckCollation` | the column's collation is not the one the statement that restates it gives it (MySQL `MODIFY COLUMN`, Postgres `SET DATA TYPE`): `Collation`, or when that is empty the one a column stating none takes | `Table` (as `catalog.Read` names it), `Column`, `Collation` | `ErrColumnDrifted` |
+| `CheckUnmodelled` | the MySQL column has an attribute no definition models (`ON UPDATE CURRENT_TIMESTAMP`, `INVISIBLE`, an SRID), which `MODIFY COLUMN` would drop | `Table`, `Column` | `ErrColumnDrifted` |
 
 A check of no kind refuses its change with `ErrUnknownDataCheck` rather than letting it run unchecked.
 
 **`migrate.State`** is what `Fold` reads: `Files`, the number folded, and `Owners`, each a `migrate.FoldedOwner` with its `Owner`, `Generation`, the `Tables` it declares, the tables it `Extends` (only its columns and indexes) and its state's `Encoding`.
 
-**Errors**: `ErrOutOfOrder`, `ErrNotClean` and `ErrChecksumMismatch` from `Up`; `ErrBadDirectory` for a directory that is not as `Diff` writes one (a version or name of the wrong shape, files out of order or of another engine, a file with no operations, a state operation that does not read back, a sum that does not match); `ErrRendersDifferently` from `CheckFiles`; `ErrPending` from `CheckFiles` and from `Up`'s final check.
+**Errors**: `ErrOutOfOrder`, `ErrNotClean` and `ErrChecksumMismatch` from `Up`; `ErrColumnDrifted` from a change whose column was changed outside the files; `ErrBadDirectory` for a directory that is not as `Diff` writes one (a version or name of the wrong shape, files out of order or of another engine, a file with no operations, a state operation that does not read back, a sum that does not match); `ErrRendersDifferently` from `CheckFiles`; `ErrPending` from `CheckFiles` and from `Up`'s final check.
 
 ## What versioned mode does not know
 
-`diff` reads no database, so three things `Auto` measures are not measured:
+`diff` reads no database, so four things `Auto` measures are not measured:
 
 - **Whether a Postgres column's default rewrites the table.** `Auto` probes it; `diff` marks every column added with a default as rewriting the table, "not measured". A plan says more than it must, never less.
 - **A table's row estimate**, which a drop's detail names in auto mode; a file's says it was planned without the database.
 - **What a hand-written migration makes**, taken to be the owner's definitions and checked by `up` afterwards.
+- **A column changed outside the files.** A MySQL `MODIFY COLUMN` and a Postgres `SET DATA TYPE` restate a column and give it the collation they state, or the default one (the table's on MySQL, the database's on Postgres) when they state none, and `MODIFY COLUMN` drops what no definition models. `Auto` reads the column first: it keeps a collation the definition does not state by stating it, and refuses a declared collation that differs or an attribute it would drop. A file cannot state what it never read, so the change carries `CheckCollation` (and on MySQL `CheckUnmodelled`), which reads the column through `catalog` in the change's own transaction and refuses it with `ErrColumnDrifted`, naming what the column has, before anything runs: a collation set by hand is never reset in silence. Make the column what the files made it by hand, then run `up` again. `Auto` carries the same checks, so both modes write one statement for one column; it states a collation only when it is not the default one.

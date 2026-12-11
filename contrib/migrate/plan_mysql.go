@@ -30,11 +30,19 @@ import (
 //     folding every difference of the column into it, its default's
 //     included, much as SQLite folds a table's differences into one rebuild:
 //     the kind is the first difference's and the detail lists every one. The
-//     restatement carries the live collation when the declaration names none,
-//     since MODIFY without COLLATE gives the column the table's default, and
-//     is refused while the catalogue shows an attribute no definition models
+//     restatement carries the live collation when the declaration names none
+//     and the column has another than the table's default, since MODIFY
+//     without COLLATE gives the column the table's default, and is refused
+//     while the catalogue shows an attribute no definition models
 //     (catalog.Column.Unmodelled: ON UPDATE CURRENT_TIMESTAMP, INVISIBLE, an
-//     SRID), which it would drop.
+//     SRID), which it would drop. A column whose collation is the table's
+//     default is restated with none, as a versioned file, which never read
+//     it, restates it, so the two modes write one statement; and the change
+//     carries CheckCollation and CheckUnmodelled, which read the column
+//     again before the statement and refuse it, ErrColumnDrifted, when it
+//     is no longer what the plan read. Auto meets them only when the column
+//     changed after it planned; a versioned file meets them whenever it was
+//     changed outside the files, which it cannot see when it is written.
 //   - A default alone is ALTER COLUMN SET DEFAULT with the declared text
 //     (mysql.SetDefaultFrom) or DROP DEFAULT, which touch nothing else; MySQL
 //     refuses SET DEFAULT on a JSON, TEXT, BLOB or GEOMETRY column in any
@@ -87,7 +95,7 @@ var mysqlCharacterTypes = []string{"char", "varchar", "tinytext", "text", "mediu
 // planMySQLColumn ends the comparison of a MySQL column: the differences
 // recorded since compareColumn began become one MODIFY COLUMN, or, when the
 // default alone differs, SET DEFAULT or DROP DEFAULT.
-func (p *planner) planMySQLColumn(t ownedTable, c schema.Column, lc catalog.Column, cp string) {
+func (p *planner) planMySQLColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
 	diffs, def := p.modify, p.defaultDiff
 	p.modify, p.defaultDiff = nil, nil
 	if def != nil && (len(diffs) > 0 || slices.Contains(mysqlNoSetDefault, lc.Type) && (def.kind == ChangeSetDefault || c.Nullable)) {
@@ -114,8 +122,15 @@ func (p *planner) planMySQLColumn(t ownedTable, c schema.Column, lc catalog.Colu
 		return
 	}
 	spec, with, err := declaredColumn(ct, c.Name)
-	if err == nil && c.Collation == "" && lc.Collation != "" && mysqlCharacter(declaredType(p.engine, c)) {
-		with = append(with, mysql.ColumnCollate(sqlb.Col[string](ct.Table(), c.Name), lc.Collation))
+	key := catalog.Key(t.desc.Schema, t.desc.Name)
+	restated := checks{unmodelledCheck(key, c.Name)}
+	if mysqlCharacter(declaredType(p.engine, c)) {
+		stated := c.Collation
+		if err == nil && stated == "" && catalog.HasStatedCollation(lc, lt) {
+			stated = lc.Collation
+			with = append(with, mysql.ColumnCollate(sqlb.Col[string](ct.Table(), c.Name), stated))
+		}
+		restated = append(restated, collationCheck(key, c.Name, stated))
 	}
 	var script ddl.Script
 	if err == nil {
@@ -130,7 +145,7 @@ func (p *planner) planMySQLColumn(t ownedTable, c schema.Column, lc catalog.Colu
 		effect: EffectAdditive, generation: int64(p.o.c.Generation), script: script,
 		detail: "modify column, restating it from its declaration: " + columnWhat(diffs),
 	}
-	var all checks
+	all := restated
 	for _, d := range diffs {
 		if d.effect == EffectBreaking {
 			ch.effect = EffectBreaking
