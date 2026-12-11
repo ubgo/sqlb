@@ -15,20 +15,22 @@ import (
 const lintDoc = "../../docs/migrate/lint.md"
 
 // lintCombos is a change of kind k in every shape lintChange tells apart: with
-// and without a data check, a rewrite, a breaking effect and a transactional
-// script, each under a ledger that records a state at its generation, on
-// Postgres, on a table of many rows, under NewerAllow.
+// no data check and with one of each kind, a rewrite, a breaking effect and a
+// transactional script, each under a ledger that records a state at its
+// generation, on Postgres, on a table of many rows, under NewerAllow.
 func lintCombos(k ChangeKind) []change {
 	var out []change
-	for _, check := range []bool{false, true} {
+	// No check, then one of each kind: lint reads which kind a change
+	// carries, not only whether it carries one.
+	for check := CheckKind(0); check <= lastCheckKind; check++ {
 		for _, rewrites := range []bool{false, true} {
 			for _, effect := range []Effect{EffectAdditive, EffectBreaking} {
 				for _, tx := range []bool{false, true} {
 					c := change{owner: "acme/widgets", kind: RowChange, changeKind: k, path: `table "widgets" index "widgets_sku"`,
 						effect: effect, generation: 2, detail: k.String(), rewrites: rewrites,
 						script: ddl.Script{{SQL: "x", Transactional: tx}}}
-					if check {
-						c.check = checks{{Kind: CheckNulls, Table: "t", Column: "c"}}
+					if check != 0 {
+						c.check = checks{{Kind: check, Table: "t", Column: "c"}}
 					}
 					out = append(out, c)
 				}
@@ -161,6 +163,9 @@ func TestLint_RaisesOnlyWhatTheChangeSays(t *testing.T) {
 		{"plain index on MySQL", ix, render.DialectMySQL, 0, lintFloor{}, big, nil},
 		{"concurrent index", change{owner: "a", changeKind: ChangeAddIndex, path: ix.path, script: ddl.Script{{SQL: "CREATE INDEX CONCURRENTLY"}}}, render.DialectPostgres, 0, lintFloor{}, big, nil},
 		{"type change, widening", change{owner: "a", changeKind: ChangeAlterType, path: `table "w" column "n"`, rewrites: true, detail: "alter type, widens, rewrites the table: every row"}, render.DialectPostgres, 0, lintFloor{}, nil, []LintCode{LintRewrite}},
+		{"type change, widening, its collation checked", change{owner: "a", changeKind: ChangeAlterType, path: `table "w" column "n"`, check: checks{collationCheck("w", "n", ""), unmodelledCheck("w", "n")}}, render.DialectMySQL, 0, lintFloor{}, nil, nil},
+		{"type change, converting", change{owner: "a", changeKind: ChangeAlterType, path: `table "w" column "n"`, check: checks{collationCheck("w", "n", ""), {Kind: CheckConvertsPostgres}}}, render.DialectPostgres, 0, lintFloor{}, nil, []LintCode{LintTypeChange}},
+		{"unique index", change{owner: "a", changeKind: ChangeAddIndex, path: ix.path, script: ix.script, check: checks{{Kind: CheckDuplicates}}}, render.DialectMySQL, 0, lintFloor{}, nil, []LintCode{LintUniqueIndex}},
 		{"rename, generation raised", change{owner: "a", changeKind: ChangeRenameColumn, path: `table "w" column "n"`, effect: EffectBreaking, generation: 3}, render.DialectPostgres, 0, lintFloor{state: 2, hasState: true}, nil, []LintCode{LintOlderRefused}},
 		{"rename, generation not raised", change{owner: "a", changeKind: ChangeRenameColumn, path: `table "w" column "n"`, effect: EffectBreaking, generation: 2}, render.DialectPostgres, 0, lintFloor{state: 2, hasState: true}, nil, []LintCode{LintOlderRefused, LintGenerationNotRaised}},
 		{"rename, first state", change{owner: "a", changeKind: ChangeRenameColumn, path: `table "w" column "n"`, effect: EffectBreaking, generation: 1}, render.DialectPostgres, 0, lintFloor{}, nil, []LintCode{LintOlderRefused}},

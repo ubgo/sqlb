@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ubgo/sqlb"
+	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
 )
@@ -58,7 +60,39 @@ const (
 	// (bare) while another table's foreign key references it.
 	// ErrDropReferenced.
 	CheckNotReferenced
+	// CheckCollation refuses a statement that restates column Column of the
+	// table Table names ("schema.table" or "table", as catalog.Read takes
+	// it) while the live column's collation is not the one the statement
+	// gives it: Collation when it states one, else the one a column that
+	// states none takes (the table's default on MySQL, the database's on
+	// Postgres). MySQL MODIFY COLUMN and Postgres ALTER COLUMN TYPE give a
+	// column that collation whatever it had, and a plan never changes a
+	// collation, so Auto refuses or restates what it reads; a versioned
+	// file, written without reading the database, has only this check
+	// between it and a collation changed in silence. ErrColumnDrifted.
+	CheckCollation
+	// CheckUnmodelled refuses a MySQL MODIFY COLUMN of column Column of the
+	// table Table names (as CheckCollation names it) while the live column
+	// has an attribute no definition models (catalog.Column.Unmodelled: ON
+	// UPDATE CURRENT_TIMESTAMP, INVISIBLE, an SRID), which the restatement
+	// would drop. Auto refuses such a column when it plans; this is the
+	// same refusal for a versioned file. ErrColumnDrifted.
+	CheckUnmodelled
 )
+
+// lastCheckKind is the last kind above, which the tests that walk every kind
+// (the generator's constants, lint's shapes) count to: a new kind moves it.
+const lastCheckKind = CheckUnmodelled
+
+// ErrColumnDrifted is a change refused because the live column is not the
+// column it was planned against: restating it from its declaration would
+// change its collation or drop an attribute no definition models, which no
+// plan does. Auto reads the column, so it meets this only when the column
+// changed between the plan and the change; a versioned file reads no
+// database, so it meets it whenever the column was changed outside the
+// files. The error names the owner's column, what it has and what the
+// statement would give it; nothing of the change ran.
+var ErrColumnDrifted = errors.New("migrate: the live column is not the one the change was planned against")
 
 // DataCheck is one check a change runs before its statements, as data: what
 // it reads and the names that read it. Table is the checked table as the
@@ -93,6 +127,9 @@ type DataCheck struct {
 	Spelling string
 	// Affinity is a SQLite type change's declared affinity.
 	Affinity string
+	// Collation is the collation a CheckCollation's statement states, empty
+	// when it states none.
+	Collation string
 }
 
 // ErrUnknownDataCheck is a DataCheck of no kind the planner makes, which a
@@ -101,6 +138,11 @@ var ErrUnknownDataCheck = errors.New("migrate: a data check of an unknown kind")
 
 // checks is a change's data checks, run in order; nil is none.
 type checks []DataCheck
+
+// has reports whether any check is of one of kinds.
+func (cs checks) has(kinds ...CheckKind) bool {
+	return slices.ContainsFunc(cs, func(c DataCheck) bool { return slices.Contains(kinds, c.Kind) })
+}
 
 // run runs every check on q in the dialect d and stops at the first that
 // refuses.
@@ -132,6 +174,8 @@ func (c DataCheck) run(ctx context.Context, d render.Dialect, q sqlb.DBTX) error
 		return runConvertsSQLite(ctx, q, c)
 	case CheckNotReferenced:
 		return runNotReferenced(ctx, q, c)
+	case CheckCollation, CheckUnmodelled:
+		return runRestatement(ctx, d, q, c)
 	}
 	return fmt.Errorf("%w: %d", ErrUnknownDataCheck, c.Kind)
 }
@@ -372,4 +416,62 @@ WHERE m.type = 'table' AND m.name <> ?1 AND f."table" = ?1 LIMIT 1`
 		return fmt.Errorf("%w: %s references %s; retire %s too, or drop its foreign key first", ErrDropReferenced, other, c.Table, other)
 	}
 	return nil
+}
+
+// collationCheck is the check of a statement that restates column of the
+// table named by key (catalog.Key's form) and gives it collation, empty for
+// the one a column that states none takes.
+func collationCheck(key, column, collation string) DataCheck {
+	return DataCheck{Kind: CheckCollation, Table: key, Column: column, Collation: collation}
+}
+
+// unmodelledCheck is the check of a MySQL MODIFY COLUMN of column of the
+// table named by key.
+func unmodelledCheck(key, column string) DataCheck {
+	return DataCheck{Kind: CheckUnmodelled, Table: key, Column: column}
+}
+
+// runRestatement runs a CheckCollation or a CheckUnmodelled: it reads the
+// table through catalog.Read, the one reader of the live database, and
+// compares the column as the planner compares it. A table or column the
+// catalogue does not have passes, since the statement then fails on its
+// own, naming it.
+func runRestatement(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+	snap, err := catalog.Read(ctx, q, d, []string{c.Table})
+	if err != nil {
+		return fmt.Errorf("reading %s column %q before restating it: %w", c.Table, c.Column, err)
+	}
+	lt, ok := snap.Tables[c.Table]
+	if !ok {
+		return nil
+	}
+	i := slices.IndexFunc(lt.Columns, func(lc catalog.Column) bool { return lc.Name == c.Column })
+	if i < 0 {
+		return nil
+	}
+	lc := lt.Columns[i]
+	switch c.Kind {
+	case CheckCollation:
+		switch {
+		case c.Collation != "" && !catalog.SameCollation(c.Collation, lc):
+			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with %s, which would change it; a plan never changes a collation, and the column was changed after the plan was made (outside the files, for a versioned file): make its collation %s by hand, then run again",
+				ErrColumnDrifted, c.Table, c.Column, lc.Collation, c.Collation, c.Collation)
+		case c.Collation == "" && catalog.HasStatedCollation(lc, lt):
+			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with none, which gives it the %s; a plan never changes a collation, and the column was changed after the plan was made (outside the files, for a versioned file): make its collation that default by hand, then run again",
+				ErrColumnDrifted, c.Table, c.Column, lc.Collation, restatedDefault(d, lt))
+		}
+	case CheckUnmodelled:
+		if lc.Unmodelled != "" {
+			return fmt.Errorf("%w: %s column %q has %s, which no definition models and MODIFY COLUMN, restating the column from its declaration, would drop; change the column by hand",
+				ErrColumnDrifted, c.Table, c.Column, lc.Unmodelled)
+		}
+	}
+	return nil
+}
+
+// restatedDefault names, for a message, the collation a restated column that
+// states none takes: the table's default on MySQL, the database's on
+// Postgres.
+func restatedDefault(d render.Dialect, lt catalog.Table) string {
+	return defaultCollationText(render.DialectName(d), lt)
 }

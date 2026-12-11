@@ -102,7 +102,7 @@ func everyFieldFile() File {
 			Rows: true, CheckViews: true, SQL: script,
 			Checks: []DataCheck{{
 				Kind: CheckOrphans, Table: `"w"`, Name: "fk", Column: `"c"`, Columns: []string{"a"}, Where: "a > 0", Expr: "a <> b",
-				RefTable: "public.v", RefColumns: []string{"id"}, Key: []string{"id"}, Spelling: "integer", Affinity: "INTEGER",
+				RefTable: "public.v", RefColumns: []string{"id"}, Key: []string{"id"}, Spelling: "integer", Affinity: "INTEGER", Collation: "C",
 			}},
 			Rebuild: &Rebuild{Table: "w", DeclaredIndexes: []string{"w_by_a"}, Loses: []string{"old"}},
 			State:   "sqlb-def 1\nengine \"postgres\"\n",
@@ -176,6 +176,20 @@ func TestFileHash_CoversEveryField(t *testing.T) {
 	}
 }
 
+// TestFileHash_UnchangedWithoutACollation pins the hash of the every-field
+// file with no DataCheck.Collation to the one it had before the field
+// existed, so every file written by an earlier release still matches the
+// hash its ledger row was recorded under (V6: a changed hash is
+// ErrChecksumMismatch on every database that applied it).
+func TestFileHash_UnchangedWithoutACollation(t *testing.T) {
+	f := everyFieldFile()
+	f.Ops[0].Checks[0].Collation = ""
+	const before = "h1:2bd53bff924fdc6f80fbc4f435e04225f53af95b88a5044bfcb98addb41ab625"
+	if got := f.Hash(); got != before {
+		t.Fatalf("a file with no collation hashes %s, want %s as before DataCheck.Collation", got, before)
+	}
+}
+
 // TestGenerate_WritesEveryField generates the every-field file and requires
 // each leaf field's name in the source, the source to be formatted Go, and
 // index.go to list it; a field the writer leaves out fails here.
@@ -224,7 +238,7 @@ func TestGenerate_NamesEveryConstant(t *testing.T) {
 			t.Errorf("row kind %s has no constant in the generator", k)
 		}
 	}
-	for k := CheckDuplicates; k <= CheckNotReferenced; k++ {
+	for k := CheckDuplicates; k <= lastCheckKind; k++ {
 		if _, ok := checkKindConsts[k]; !ok {
 			t.Errorf("check kind %d has no constant in the generator", k)
 		}

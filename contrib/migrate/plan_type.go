@@ -38,7 +38,12 @@ var ErrValueDoesNotConvert = errors.New("migrate: a value the column holds does 
 // change that would drop the column's collation, since ALTER COLUMN TYPE
 // without COLLATE gives the column its new type's default (measured on
 // Postgres 17 and 18: a "C" column became "default"); and a column a view
-// uses, which Postgres refuses to change.
+// uses, which Postgres refuses to change. A Postgres change carries
+// CheckCollation, which reads the column again before the statement and
+// refuses it when its collation is no longer the one the statement keeps:
+// the plan read it, but a versioned file did not, and would otherwise reset
+// a collation set outside the files to the type's default (measured on
+// Postgres 17).
 func (p *planner) alterType(t ownedTable, c schema.Column, lc catalog.Column, lt catalog.Table, cp, what string) {
 	widening := catalog.Widening(p.engine, c, lc)
 	if widening == catalog.NotWidening && !p.cfg.AllowTypeChange {
@@ -83,6 +88,7 @@ func (p *planner) alterType(t ownedTable, c schema.Column, lc catalog.Column, lt
 	default:
 		ch.detail, ch.rewrites, ch.effect, ch.check = ChangeAlterType.String()+", converts every value, rewrites the table: allowed by AllowTypeChange, each value checked first; "+what, true, EffectBreaking, check
 	}
+	ch.check = append(checks{collationCheck(catalog.Key(t.desc.Schema, t.desc.Name), c.Name, c.Collation)}, ch.check...)
 	p.changes = append(p.changes, ch)
 }
 

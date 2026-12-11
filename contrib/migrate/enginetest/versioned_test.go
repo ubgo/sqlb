@@ -181,8 +181,12 @@ func comparableRows(t *testing.T, e autoEngine, db *sql.DB, prefix string) []str
 			f[1], _, _ = strings.Cut(f[1], "/")
 		}
 		// A drop's detail ends with the table's row estimate, which only a
-		// catalogue read gives.
-		for _, estimate := range []string{"; the table holds ", "; about ", "; no row estimate"} {
+		// catalogue read gives; a type change's or a default's quotes the
+		// live value as the plan read it, the catalogue's printing under
+		// Auto (character varying(40), 'red'::text) and the declaration's
+		// under Up, which reads no database (V10). Neither is read back by
+		// anything; the statements and checksums are compared whole.
+		for _, estimate := range []string{"; the table holds ", "; about ", "; no row estimate", "; type: live ", "default: live "} {
 			if at := strings.Index(f[len(f)-1], estimate); at >= 0 {
 				f[len(f)-1] = f[len(f)-1][:at]
 			}

@@ -417,7 +417,7 @@ func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) str
 // not declare, other than the one it would take without one, is reported.
 func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
 	if p.engine == render.DialectMySQL {
-		defer p.planMySQLColumn(t, c, lc, cp)
+		defer p.planMySQLColumn(t, lt, c, lc, cp)
 	}
 	switch catalog.CompareType(p.engine, c, lc) {
 	case catalog.TypeDiffers:

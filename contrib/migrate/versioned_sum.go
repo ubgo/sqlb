@@ -74,6 +74,12 @@ func (f File) Hash() string {
 			line("  key", listText(c.Key))
 			line("  spelling", quote(c.Spelling))
 			line("  affinity", quote(c.Affinity))
+			// Collation came after the first files were written, so it is
+			// hashed only when set: a file with none keeps the hash it was
+			// recorded under.
+			if c.Collation != "" {
+				line("  collation", quote(c.Collation))
+			}
 		}
 		if r := op.Rebuild; r != nil {
 			line(" rebuild", quote(r.Table))
