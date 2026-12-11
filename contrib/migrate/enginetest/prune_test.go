@@ -201,10 +201,10 @@ func TestPrune_RefusesWhileAViewUsesTheTable(t *testing.T) {
 
 // lo is the extension the drop-extension cases create and drop: its domain
 // lo is a type a column can use, and no other case and no other package's
-// engine tests create it. These cases used cube until driver-pgx's extension
-// catalogue started leaving earthdistance, which depends on cube, installed:
-// on a database those tests had used, cube could not be dropped and the run
-// found it already there.
+// engine tests create it. These cases used cube, which driver-pgx's extension
+// catalogue installs with earthdistance, which depends on it, and leaves
+// installed: on a database those tests had used, cube could not be dropped
+// and the run found it already there.
 const lo = "lo"
 
 // TestChangeDropExtension_Postgres declares lo, which a run creates and

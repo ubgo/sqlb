@@ -23,7 +23,7 @@ task check    # gofmt, vet and tests in every module, the negative type-check bu
 task lint     # golangci-lint in every module; must report zero issues
 ```
 
-`task check` is the gate a change is held to. CI runs `volt ci` on every push and pull request through the volt-generated `ci.yml`, which covers format, vet, lint and race tests but not the type-check, zero-dependency or documentation gates, so the local gate is the real one. `task check` runs the Postgres and MySQL proofs too, but they skip loudly when no server is configured; the next section is how to run them for real.
+`task check` is the gate a change is held to. CI is dispatched by hand, never on push: the volt-generated `ci.yml` runs `volt ci`, which covers format, vet, lint and race tests but not the type-check, zero-dependency or documentation gates, so the local gate is the real one. `task check` runs the Postgres and MySQL proofs too, but they skip loudly when no server is configured; the next section is how to run them for real, and a dispatch of `test.yml` runs them against Postgres 17, Postgres 18 and MySQL 8.4 service containers and fails if one skipped for a missing server.
 
 ## Running the proof on all three engines
 
