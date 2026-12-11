@@ -34,6 +34,9 @@ type State struct {
 	// rows is every ledger row the files write, in order, file rows left
 	// out: what a plan reads as the ledger.
 	rows []AppliedMigration
+	// history is every state op of each owner, oldest first, by owner: what
+	// a move reads the previous owner's record of its table from.
+	history map[string][]stateRecord
 }
 
 // FoldedOwner is one owner as the files leave it.
@@ -61,7 +64,7 @@ type FoldedOwner struct {
 // Fold reads what dir's files reach, in version order, without a database.
 // It fails with ErrBadDirectory on a state op it cannot read.
 func Fold(dir Directory) (State, error) {
-	f := &foldedSource{states: map[string]foldedState{}, owned: map[string]ownedState{}, overrides: map[string]catalog.Table{}}
+	f := &foldedSource{states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, overrides: map[string]catalog.Table{}}
 	for _, file := range dir.Files {
 		for i, op := range file.Ops {
 			if err := f.add(op); err != nil {
@@ -69,7 +72,7 @@ func Fold(dir Directory) (State, error) {
 			}
 		}
 	}
-	st := State{Files: len(dir.Files), rows: f.rows}
+	st := State{Files: len(dir.Files), rows: f.rows, history: f.history}
 	for _, owner := range sortedKeys(f.states) {
 		s, o := f.states[owner], f.owned[owner]
 		st.Owners = append(st.Owners, FoldedOwner{Owner: owner, Generation: int(s.generation), Tables: o.tables, Extends: o.extends, Encoding: s.text, kept: o.kept, enums: o.enums})
@@ -131,6 +134,8 @@ type foldedSource struct {
 	seq           int64
 	// states is each owner's last state: its encoding and generation.
 	states map[string]foldedState
+	// history is every state of each owner, oldest first.
+	history map[string][]stateRecord
 	// owned is each owner's tables and extensions, as its last state or
 	// this diff leaves them.
 	owned map[string]ownedState
@@ -172,8 +177,11 @@ func newFoldedSource(cfg Config, st State) *foldedSource {
 	engine := render.DialectName(cfg.Dialect)
 	f := &foldedSource{
 		engine: engine, defaultSchema: defaultSchemas[engine], rows: slices.Clone(st.rows),
-		states: map[string]foldedState{}, owned: map[string]ownedState{}, overrides: map[string]catalog.Table{},
+		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, overrides: map[string]catalog.Table{},
 		extensions: map[string]catalog.Extension{},
+	}
+	for owner, h := range st.history {
+		f.history[owner] = slices.Clone(h)
 	}
 	for _, r := range f.rows {
 		f.seq = max(f.seq, r.Seq)
@@ -215,6 +223,7 @@ func (f *foldedSource) add(op Op) error {
 			return err
 		}
 		f.states[op.Owner] = foldedState{text: op.State, generation: int64(op.Generation)}
+		f.history[op.Owner] = append(f.history[op.Owner], stateRecord{text: op.State, generation: int64(op.Generation)})
 		prev := f.owned[op.Owner]
 		next := ownedState{tables: dec.tables, extends: dec.extends, enums: dec.enums}
 		next.kept = keptAfter(prev, next, retiredPaths(op.State))
@@ -345,6 +354,11 @@ func (f *foldedSource) applied(context.Context) ([]AppliedMigration, error) {
 func (f *foldedSource) lastState(_ context.Context, owner string) (string, int64, bool, error) {
 	s, ok := f.states[owner]
 	return s.text, s.generation, ok, nil
+}
+
+// ownerStates is every state op of the owner, oldest first.
+func (f *foldedSource) ownerStates(_ context.Context, owner string) ([]stateRecord, error) {
+	return slices.Clone(f.history[owner]), nil
 }
 
 // enums is o's declared enum types as the folded owners hold them, keyed

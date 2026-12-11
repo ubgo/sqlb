@@ -7,8 +7,9 @@ import (
 	"github.com/ubgo/sqlb/render"
 )
 
-// A plan reads seven things: the ledger's rows, an owner's last recorded
-// state, the old ledgers Config.Legacy names, the catalogue of the tables it
+// A plan reads seven things: the ledger's rows, an owner's recorded states
+// (its last, and every state of the previous owner of a table that moved),
+// the old ledgers Config.Legacy names, the catalogue of the tables it
 // compares, who holds the names the owner may make a table or an index
 // under, the owner's named enum types, and the engine's answers to what
 // text alone cannot judge. Auto,
@@ -25,6 +26,8 @@ type source interface {
 	// lastState is the owner's last state row: its encoding and generation,
 	// and whether there is one.
 	lastState(ctx context.Context, owner string) (text string, generation int64, found bool, err error)
+	// ownerStates is every state row of the owner, oldest first.
+	ownerStates(ctx context.Context, owner string) ([]stateRecord, error)
 	// readLegacy is the old ledgers' rows.
 	readLegacy(ctx context.Context, legacy []LegacyLedger) ([]legacySource, error)
 	// read is the catalogue of the named tables (catalog.Read's contract).
@@ -58,6 +61,11 @@ func (l liveSource) applied(ctx context.Context) ([]AppliedMigration, error) {
 // lastState reads the owner's last state row.
 func (l liveSource) lastState(ctx context.Context, owner string) (string, int64, bool, error) {
 	return l.s.ledger.lastState(ctx, l.q, owner)
+}
+
+// ownerStates reads every state row of the owner.
+func (l liveSource) ownerStates(ctx context.Context, owner string) ([]stateRecord, error) {
+	return l.s.ledger.ownerStates(ctx, l.q, owner)
 }
 
 // readLegacy reads the old ledgers' rows.

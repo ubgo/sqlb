@@ -113,6 +113,22 @@ type Contribution struct {
 	// and a foreign key of any owner that references a retired table. Like
 	// Renames, the list is part of the owner's state.
 	Retired []Retirement
+	// Moves say which declared tables another owner held before: a plugin's
+	// table the core now declares, a module split in two. Made with
+	// MovedFrom. Until the owner's own state names the table, a run plans it
+	// with what the previous owner recorded for it, so a difference on an
+	// object that owner declared is a change rather than a refusal to adopt
+	// it; records the move as a change of its own that runs no statement;
+	// and, when the previous owner is no longer a contribution of the run,
+	// writes that owner a state without the table, one generation up, so an
+	// older release that still has it changes nothing there. On a database
+	// the previous owner never held the hint does nothing. Validation refuses
+	// a move of a table the owner does not declare, from itself, from "app"
+	// or from no owner, two moves of one table, and a move from an owner of
+	// the run that still declares the table. Like After, the list is only
+	// followed, not part of the owner's state, so adding or removing a move
+	// needs no new Generation of its own.
+	Moves []Move
 	// Enums are the owner's native Postgres enum types, each the
 	// pg.CreateEnum statement that creates it (see Enum), so its labels are
 	// written once. A run creates a type the database lacks and adds a
@@ -240,6 +256,26 @@ func RenameIndex(to NamedIndex, from string) Rename {
 // key or unique constraint, was called from, on the same table.
 func RenameConstraint(to ddl.TableConstraint, from string) Rename {
 	return Rename{kind: kindConstraint, table: to.Table, to: to.Name, from: from}
+}
+
+// Move is a hint that a declared table was another owner's: the table, kept
+// with its rows, changed hands between two contributions of one
+// application. Make it with MovedFrom; the zero value names no table and is
+// refused.
+type Move struct {
+	// table is the declared table, under its declared name.
+	table sqlb.Table
+	// from is the owner that held it.
+	from string
+}
+
+// MovedFrom says the declared table t was the table of owner, the
+// Contribution.Owner that declared it before. With a rename the two hints go
+// together, MovedFrom(t, owner) and RenameTable(t, "<old name>"): the
+// previous owner's record of the table is found under the declared name or
+// any name a rename hint gives it.
+func MovedFrom(t sqlb.Table, owner string) Move {
+	return Move{table: t, from: owner}
 }
 
 // Retirement is a hint that the owner declared an object once and declares it

@@ -214,6 +214,7 @@ var rules = []struct {
 	{"names unique", checkNamesUnique},
 	{"retired", checkRetired},
 	{"renamed", checkRenamed},
+	{"moved", checkMoved},
 	{"extend", checkExtend},
 	{"migration owner", checkMigrationOwner},
 	{"concurrent if not exists", checkConcurrentIfNotExists},
@@ -752,6 +753,43 @@ func checkRenamed(v *validation) []refusal {
 			if by, ok := declared[ddl.RefTableName(r.table.Schema, r.from)]; ok {
 				out = append(out, refusal{owner: o.label, object: renamePath(r), reason: fmt.Sprintf("renamed from %q, which %s still declares", r.from, by)})
 			}
+		}
+	}
+	return out
+}
+
+// checkMoved refuses a move (Contribution.Moves) that says nothing a run can
+// follow: the zero Move, one from no owner, from the owner itself or from
+// the application's owner "app", one of a table the owner does not declare
+// (a table it only extends included) and two moves of one table. A previous
+// owner of the run that still declares the table is refused by the rules
+// already there: under the declared name by "names unique", under an old
+// name a rename hint gives it by "renamed".
+func checkMoved(v *validation) []refusal {
+	var out []refusal
+	for _, o := range v.owners {
+		seen := map[string]bool{}
+		for _, m := range o.c.Moves {
+			tp := tablePath(schema.Table{Schema: m.table.Schema, Name: m.table.Name})
+			refuse := func(reason string) { out = append(out, refusal{owner: o.label, object: tp, reason: reason}) }
+			switch {
+			case m.table.Name == "" || m.from == "":
+				refuse("a move names no table or no owner; make it with MovedFrom(<the declared table>, <the owner that held it>)")
+				continue
+			case m.from == o.c.Owner:
+				refuse("moved from the owner itself; name the owner that declared the table before")
+				continue
+			case m.from == appOwner:
+				refuse(fmt.Sprintf("moved from %q, the owner a run records the application's extensions under, which holds no table", appOwner))
+				continue
+			case !slices.ContainsFunc(o.tables, func(t ownedTable) bool { return t.desc.Schema == m.table.Schema && t.desc.Name == m.table.Name }):
+				refuse("moved, but the owner does not declare the table in Tables; a move is of a table the owner now declares")
+				continue
+			case seen[tp]:
+				refuse("moved twice; a table has one previous owner")
+				continue
+			}
+			seen[tp] = true
 		}
 	}
 	return out

@@ -124,6 +124,10 @@ const (
 	// cascades, so Postgres refuses it while an object uses the extension,
 	// and the change rolls back. Auto never makes it.
 	ChangeDropExtension
+	// ChangeMoveTable records that a declared table was another owner's
+	// (Contribution.Moves): it runs no statement, and its row is the
+	// history of the move.
+	ChangeMoveTable
 )
 
 // changeKindNames is each kind's name as a plan, a refusal and a ledger row's
@@ -156,6 +160,7 @@ var changeKindNames = map[ChangeKind]string{
 	ChangeCreateEnum:         "create enum",
 	ChangeAddEnumValue:       "add enum value",
 	ChangeDropExtension:      "drop extension",
+	ChangeMoveTable:          "move table",
 }
 
 // String is the kind's name, "add column"; a value outside the set is
@@ -219,6 +224,7 @@ var changeClasses = map[ChangeKind]changeClass{
 	ChangeCreateEnum:         classSafe,
 	ChangeAddEnumValue:       classSafe,
 	ChangeDropExtension:      classDrop,
+	ChangeMoveTable:          classSafe,
 }
 
 // support is what one engine does with one kind of change.
@@ -296,6 +302,7 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeCreateEnum:         {supportRuns, supportSkipped, supportSkipped},
 	ChangeAddEnumValue:       {supportRuns, supportSkipped, supportSkipped},
 	ChangeDropExtension:      {supportRuns, supportSkipped, supportSkipped},
+	ChangeMoveTable:          {supportRuns, supportRuns, supportRuns},
 }
 
 // ErrNotInPhase1 is something a run on SQLite or MySQL does not make there:

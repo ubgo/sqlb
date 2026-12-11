@@ -108,13 +108,15 @@ type change struct {
 
 // recordOnly reports whether the change writes only its ledger row: a Once
 // statement whose work a hand-written migration already did (doneBy), which
-// the run records without running. Such a change leaves the schema and the
+// the run records without running, and a table's move to the owner
+// (ChangeMoveTable). Such a change leaves the schema and the
 // data as they are, so like the state row and an adoption it is ledger
 // bookkeeping rather than something the database lacks: Auto writes it and
 // lists it in Result.Applied, but no read-only answer counts it as pending
-// (ownerPlan.pending, OwnerStatus.Recording). The runner checksums its row
-// by the same test, so the two cannot disagree on which change it is.
-func (c change) recordOnly() bool { return c.doneBy != "" }
+// (ownerPlan.pending, OwnerStatus.Recording). The runner checksums a
+// statement's row by the same test, so the two cannot disagree on which
+// statement it is; a move's row is a change row over its empty script.
+func (c change) recordOnly() bool { return c.doneBy != "" || c.changeKind == ChangeMoveTable }
 
 // rowDetail is the change in one line for the ledger's detail column, which
 // starts with the object's path.
