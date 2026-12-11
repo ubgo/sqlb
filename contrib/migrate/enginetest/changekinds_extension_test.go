@@ -3,6 +3,7 @@ package enginetest
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -43,16 +44,33 @@ func requiring(prefix string, names []string, extra ...ddl.ColumnSpec) migrate.C
 	return c
 }
 
-// dropExtensions drops the extensions names now and when the test ends.
+// dropExtensions drops the extensions names now and when the test ends, and
+// fails the test when a drop fails. A drop that failed in silence is how a
+// reused database broke these cases: another package's engine tests left
+// earthdistance installed, which depends on cube, so DROP EXTENSION cube was
+// refused, the case found cube already there and recorded nothing. Never
+// CASCADE: it would drop another package's extension or table from under it.
+// Postgres refuses a drop while an object uses the extension, so a case whose
+// table uses one drops that table in a cleanup registered after this call,
+// which runs first.
 func dropExtensions(t *testing.T, db *sql.DB, names ...string) {
 	t.Helper()
-	drop := func() {
+	drop := func() error {
 		for _, n := range names {
-			_, _ = db.Exec(`DROP EXTENSION IF EXISTS ` + pg.Dialect{}.QuoteIdent(n))
+			if _, err := db.Exec(`DROP EXTENSION IF EXISTS ` + pg.Dialect{}.QuoteIdent(n)); err != nil {
+				return fmt.Errorf("DROP EXTENSION %s: %w", n, err)
+			}
 		}
+		return nil
 	}
-	drop()
-	t.Cleanup(drop)
+	if err := drop(); err != nil {
+		t.Fatalf("before the case: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := drop(); err != nil {
+			t.Errorf("after the case: %v", err)
+		}
+	})
 }
 
 // installed is the schema and version pg_extension holds for name, and
@@ -104,6 +122,8 @@ func TestChangeCreateExtension_Postgres(t *testing.T) {
 	e := autoEngines()[render.DialectPostgres]
 	db := freshAutoDB(t, e, "xc")
 	dropExtensions(t, db, "hstore", "isn", "tablefunc")
+	// xc_widgets has an hstore column, so it goes before the extension.
+	t.Cleanup(func() { _, _ = db.Exec(`DROP TABLE IF EXISTS xc_widgets`) })
 	if _, err := db.Exec(`CREATE EXTENSION isn`); err != nil {
 		t.Fatal(err)
 	}
