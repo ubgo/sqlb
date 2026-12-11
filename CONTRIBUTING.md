@@ -10,7 +10,7 @@ That walks every module with `gofmt`, `go vet` and `go test`, then runs the two 
 
 The Postgres and MySQL proofs skip without a server, so a change touching SQL is also run on all three engines with `task test:engines`, which starts and removes throwaway servers itself. [COMMANDS.md](./COMMANDS.md) is every command this repository uses, with the exact lines each task runs.
 
-The volt-generated `ci.yml` runs `volt ci` on manual dispatch only (Actions minutes are a budget), not on push or pull request: format, vet, lint and race tests of the changed modules. It does not run the type-check, zero-dependency or documentation gates, so `task check` is the real gate. `test.yml` and `lint.yml` are `workflow_dispatch` only too.
+The volt-generated `ci.yml` runs `volt ci` on manual dispatch only (Actions minutes are a budget), not on push or pull request: format, vet, lint and race tests of the changed modules. It does not run the type-check, zero-dependency or documentation gates, so `task check` is the real gate. `test.yml` and `lint.yml` are `workflow_dispatch` only too. `test.yml` also runs the engine proofs, `task test:pg`, `task test:pg18` and `task test:mysql`, against Postgres 17, Postgres 18 and MySQL 8.4 service containers; `scripts/check-engine-run.py` reads the `go test -json` report and fails the job when a proof skipped for a missing server or extension, so a variable that never reached the tests cannot pass as green. Dispatch it on your branch before asking for a merge.
 
 ## Where things stand
 
