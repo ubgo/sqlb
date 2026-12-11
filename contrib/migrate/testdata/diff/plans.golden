@@ -72,7 +72,7 @@ change: add column table "widgets" column "token" [additive] "add column" locks 
     ALTER TABLE "widgets" ADD COLUMN "token" TEXT NOT NULL DEFAULT (lower('X'))
 
 == add a column with an expression default (sqlite)
-change: add column table "widgets" column "token" [additive, rewrites] "rebuilds the table from its declaration: add column table \"widgets\" column \"token\" (SQLite's ADD COLUMN cannot add it: sqlb/ddl: this dialect cannot add a column with an expression default: token)" locks "widgets"
+change: add column table "widgets" column "token" [additive, rewrites] "rebuilds the table from its declaration: add column table \"widgets\" column \"token\" (SQLite's ADD COLUMN cannot add it: sqlb/ddl: this dialect cannot add a column with an expression default: token)" locks "widgets" (data check)
     PRAGMA foreign_keys = OFF
     CREATE TABLE "widgets_sqlb_new" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, "token" TEXT NOT NULL DEFAULT (lower('X')), PRIMARY KEY ("id"))
     INSERT INTO "widgets_sqlb_new" ("id", "name") SELECT "widgets"."id", "widgets"."name" FROM "widgets"
@@ -212,7 +212,7 @@ change: drop default table "widgets" column "sku" [additive] "drop default; defa
     ALTER TABLE "widgets" ALTER COLUMN "sku" DROP DEFAULT
 
 == a recorded literal default dropped (sqlite)
-change: drop default table "widgets" column "sku" [additive, rewrites] "rebuilds the table from its declaration: drop default table \"widgets\" column \"sku\" (default: live 'x', declared none)" locks "widgets"
+change: drop default table "widgets" column "sku" [additive, rewrites] "rebuilds the table from its declaration: drop default table \"widgets\" column \"sku\" (default: live 'x', declared none)" locks "widgets" (data check)
     PRAGMA foreign_keys = OFF
     CREATE TABLE "widgets_sqlb_new" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, "sku" TEXT NOT NULL, PRIMARY KEY ("id"))
     INSERT INTO "widgets_sqlb_new" ("id", "name", "sku") SELECT "widgets"."id", "widgets"."name", "widgets"."sku" FROM "widgets"
@@ -231,7 +231,7 @@ change: drop not null table "widgets" column "color" [additive] "drop not null; 
     ALTER TABLE "widgets" ALTER COLUMN "color" DROP NOT NULL
 
 == a recorded column made nullable (sqlite)
-change: drop not null table "widgets" column "color" [additive, rewrites] "rebuilds the table from its declaration: drop not null table \"widgets\" column \"color\" (nullability: live NOT NULL, declared NULL)" locks "widgets"
+change: drop not null table "widgets" column "color" [additive, rewrites] "rebuilds the table from its declaration: drop not null table \"widgets\" column \"color\" (nullability: live NOT NULL, declared NULL)" locks "widgets" (data check)
     PRAGMA foreign_keys = OFF
     CREATE TABLE "widgets_sqlb_new" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, "color" TEXT, PRIMARY KEY ("id"))
     INSERT INTO "widgets_sqlb_new" ("id", "name", "color") SELECT "widgets"."id", "widgets"."name", "widgets"."color" FROM "widgets"

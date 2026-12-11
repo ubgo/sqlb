@@ -549,6 +549,9 @@ func describedTable(engine, defaultSchema string, t schema.Table) catalog.Table 
 	if reads.comments {
 		lt.Comment = t.Comment
 	}
+	if engine == render.DialectSQLite {
+		lt.Collation = catalog.SQLiteDefaultCollation
+	}
 	if engine == render.DialectPostgres && len(t.PrimaryKey) > 0 {
 		lt.PrimaryKeyName = derivedKeyName(t.Name)
 	}
@@ -592,9 +595,15 @@ func describedColumn(engine string, t schema.Table, c schema.Column) catalog.Col
 		lc.Comment = c.Comment
 	}
 	if reads.columnFacts {
-		lc.Identity, lc.Generated, lc.Collation = c.Identity, c.Generated, c.Collation
+		lc.Identity, lc.Generated = c.Identity, c.Generated
 		if c.Identity != schema.IdentityNone && engine == render.DialectPostgres {
 			lc.Nullable = false
+		}
+	}
+	if reads.collations {
+		lc.Collation = c.Collation
+		if engine == render.DialectSQLite && lc.Collation == "" {
+			lc.Collation = catalog.SQLiteDefaultCollation
 		}
 	}
 	return lc

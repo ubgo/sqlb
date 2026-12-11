@@ -21,6 +21,10 @@ const (
 	// sqliteNoEstimate is EstimatedRows on SQLite, which keeps no estimate
 	// of a table's rows short of counting them.
 	sqliteNoEstimate = -1
+	// SQLiteDefaultCollation is the collation a SQLite column has when its
+	// definition states none: SQLite has no table or database default, so
+	// it is every table's Collation and every such column's.
+	SQLiteDefaultCollation = "BINARY"
 	// sqliteAllTablesQuery is Tables on SQLite.
 	sqliteAllTablesQuery = `SELECT schema, name FROM pragma_table_list
 		WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'
@@ -51,7 +55,7 @@ const (
 	sqliteIndexSQLQuery   = `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`
 	sqliteForeignKeyQuery = `SELECT id, "table", "from", "to", on_delete, on_update FROM pragma_foreign_key_list(?) ORDER BY id, seq`
 	// sqliteTableSQLQuery reads a table's CREATE TABLE as written, the only
-	// place SQLite keeps its CHECK constraints.
+	// place SQLite keeps its CHECK constraints and its columns' collations.
 	sqliteTableSQLQuery = `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`
 )
 
@@ -119,8 +123,14 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 		return err
 	}
 	keyEnforced := strict || wr || pkIndexes == 0
+	var create sql.NullString
+	if err := queryOne(ctx, q, sqliteTableSQLQuery, []any{name}, &create); err != nil {
+		return err
+	}
+	collations := sqliteCollations(create.String)
 	t := b.table(sqliteMainSchema, name)
 	t.EstimatedRows = sqliteNoEstimate
+	t.Collation = SQLiteDefaultCollation
 	type keyed struct {
 		pos  int
 		name string
@@ -133,7 +143,10 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 		if err := rows.Scan(&c, &typ, &notnull, &pk, &dflt); err != nil {
 			return err
 		}
-		col := Column{Name: c, Type: typ, Nullable: notnull == 0 && (pk == 0 || !keyEnforced)}
+		col := Column{Name: c, Type: typ, Nullable: notnull == 0 && (pk == 0 || !keyEnforced), Collation: SQLiteDefaultCollation}
+		if coll, ok := collations[sqliteFold(c)]; ok {
+			col.Collation = coll
+		}
 		if dflt.Valid {
 			v := dflt.String
 			col.Default = &v
@@ -154,21 +167,8 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 	if err := readSQLiteIndexes(ctx, q, t); err != nil {
 		return err
 	}
-	if err := readSQLiteChecks(ctx, q, t); err != nil {
-		return err
-	}
-	return readSQLiteForeignKeys(ctx, q, t)
-}
-
-// readSQLiteChecks reads the table's CHECK constraints from its CREATE TABLE
-// text, the one place SQLite keeps them.
-func readSQLiteChecks(ctx context.Context, q Querier, t *Table) error {
-	var create sql.NullString
-	if err := queryOne(ctx, q, sqliteTableSQLQuery, []any{t.Name}, &create); err != nil {
-		return err
-	}
 	t.Checks = sqliteChecks(create.String)
-	return nil
+	return readSQLiteForeignKeys(ctx, q, t)
 }
 
 // sqliteChecks is every CHECK constraint of a CREATE TABLE as SQLite stores
@@ -180,6 +180,95 @@ func readSQLiteChecks(ctx context.Context, q Querier, t *Table) error {
 // the word CHECK, or a parenthesis inside a default or a predicate, is never
 // taken for one.
 func sqliteChecks(create string) []schema.Check {
+	toks := sqliteBody(create)
+	var out []schema.Check
+	for i, tk := range toks {
+		if !strings.EqualFold(tk, "CHECK") || i+1 >= len(toks) || !strings.HasPrefix(toks[i+1], "(") {
+			continue
+		}
+		name := ""
+		if i >= 2 && strings.EqualFold(toks[i-2], "CONSTRAINT") {
+			name = sqliteUnquote(toks[i-1])
+		}
+		p := toks[i+1]
+		out = append(out, schema.Check{Name: name, Expr: strings.TrimSpace(p[1 : len(p)-1])})
+	}
+	return out
+}
+
+// sqliteCollations is the collation every column of a CREATE TABLE as SQLite
+// stores it states, keyed by the column's name folded as SQLite folds a name
+// (sqliteFold); a column that states none is absent. SQLite keeps a column's
+// collation nowhere else: no pragma reports it (pragma_table_xinfo has none,
+// measured on 3.50.3), and ALTER TABLE ADD COLUMN and RENAME COLUMN rewrite
+// this text, so it is always current. A column definition is an element of
+// the statement's list that does not open with a table constraint's keyword;
+// its COLLATE is the keyword outside every parenthesis, so a COLLATE inside a
+// CHECK, a DEFAULT or a generated expression is never read as the column's.
+// When a definition states two, the last is the one SQLite applies, measured.
+// The name is the one written, unquoted, with SQLite's built-in collations
+// spelled as sqlite.ColumnCollate describes them, BINARY, NOCASE and RTRIM,
+// since SQLite reads a collation's name without case.
+func sqliteCollations(create string) map[string]string {
+	toks := sqliteBody(create)
+	out := map[string]string{}
+	start := 0
+	for i := 0; i <= len(toks); i++ {
+		if i < len(toks) && toks[i] != "," {
+			continue
+		}
+		el := toks[start:i]
+		start = i + 1
+		if len(el) == 0 || sqliteTableConstraint(el[0]) {
+			continue
+		}
+		for j := 1; j+1 < len(el); j++ {
+			if strings.EqualFold(el[j], "COLLATE") {
+				out[sqliteFold(sqliteUnquote(el[0]))] = sqliteCollationName(sqliteUnquote(el[j+1]))
+			}
+		}
+	}
+	return out
+}
+
+// sqliteTableConstraint reports whether an element of a CREATE TABLE's list
+// whose first token is first is a table constraint rather than a column
+// definition: it opens with one of the keywords a table constraint opens
+// with, unquoted, since a quoted one is a column's name.
+func sqliteTableConstraint(first string) bool {
+	for _, kw := range []string{"CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"} {
+		if strings.EqualFold(first, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// sqliteCollationName is a collation's name as written, with SQLite's
+// built-in collations upper-cased.
+func sqliteCollationName(name string) string {
+	switch upper := strings.ToUpper(name); upper {
+	case "BINARY", "NOCASE", "RTRIM":
+		return upper
+	}
+	return name
+}
+
+// sqliteFold is a name folded the way SQLite compares names: ASCII letters
+// without case, every other character as it is.
+func sqliteFold(name string) string {
+	b := []byte(name)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+// sqliteBody is the tokens (sqliteTokens) between the outer parentheses of a
+// CREATE TABLE as SQLite stores it, its element list; nil when it has none.
+func sqliteBody(create string) []string {
 	open := -1
 	for i := 0; i < len(create) && open < 0; i++ {
 		switch create[i] {
@@ -200,20 +289,7 @@ func sqliteChecks(create string) []schema.Check {
 	if end < 0 {
 		return nil
 	}
-	toks := sqliteTokens(create[open+1 : end])
-	var out []schema.Check
-	for i, tk := range toks {
-		if !strings.EqualFold(tk, "CHECK") || i+1 >= len(toks) || !strings.HasPrefix(toks[i+1], "(") {
-			continue
-		}
-		name := ""
-		if i >= 2 && strings.EqualFold(toks[i-2], "CONSTRAINT") {
-			name = sqliteUnquote(toks[i-1])
-		}
-		p := toks[i+1]
-		out = append(out, schema.Check{Name: name, Expr: strings.TrimSpace(p[1 : len(p)-1])})
-	}
-	return out
+	return sqliteTokens(create[open+1 : end])
 }
 
 // sqliteTokens splits the text between a CREATE TABLE's parentheses into the

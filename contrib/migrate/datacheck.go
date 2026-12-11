@@ -65,9 +65,10 @@ const (
 	// it) while the live column's collation is not the one the statement
 	// gives it: Collation when it states one, else the one a column that
 	// states none takes (the table's default on MySQL, the database's on
-	// Postgres). MySQL MODIFY COLUMN and Postgres ALTER COLUMN TYPE give a
-	// column that collation whatever it had, and a plan never changes a
-	// collation, so Auto refuses or restates what it reads; a versioned
+	// Postgres, BINARY on SQLite). MySQL MODIFY COLUMN, Postgres ALTER
+	// COLUMN TYPE and a SQLite rebuild, which restates every column of the
+	// table, give a column that collation whatever it had, and a plan never
+	// changes a collation, so Auto refuses or restates what it reads; a versioned
 	// file, written without reading the database, has only this check
 	// between it and a collation changed in silence. ErrColumnDrifted.
 	CheckCollation
@@ -452,13 +453,19 @@ func runRestatement(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCh
 	lc := lt.Columns[i]
 	switch c.Kind {
 	case CheckCollation:
+		// SQLite has no statement that changes a column's collation; only
+		// a rebuild of the table does.
+		how := "by hand"
+		if render.DialectName(d) == render.DialectSQLite {
+			how = "by hand, rebuilding the table (SQLite changes a collation no other way)"
+		}
 		switch {
 		case c.Collation != "" && !catalog.SameCollation(c.Collation, lc):
-			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with %s, which would change it; a plan never changes a collation, and the column was changed after the plan was made (outside the files, for a versioned file): make its collation %s by hand, then run again",
-				ErrColumnDrifted, c.Table, c.Column, lc.Collation, c.Collation, c.Collation)
+			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with %s, which would change it; a plan never changes a collation, and the column was changed after the plan was made (outside the files, for a versioned file): make its collation %s %s, then run again",
+				ErrColumnDrifted, c.Table, c.Column, lc.Collation, c.Collation, c.Collation, how)
 		case c.Collation == "" && catalog.HasStatedCollation(lc, lt):
-			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with none, which gives it the %s; a plan never changes a collation, and the column was changed after the plan was made (outside the files, for a versioned file): make its collation that default by hand, then run again",
-				ErrColumnDrifted, c.Table, c.Column, lc.Collation, restatedDefault(d, lt))
+			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with none, which gives it the %s; a plan never changes a collation, and the column was changed after the plan was made (outside the files, for a versioned file): make its collation that default %s, then run again",
+				ErrColumnDrifted, c.Table, c.Column, lc.Collation, restatedDefault(d, lt), how)
 		}
 	case CheckUnmodelled:
 		if lc.Unmodelled != "" {
@@ -471,7 +478,7 @@ func runRestatement(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCh
 
 // restatedDefault names, for a message, the collation a restated column that
 // states none takes: the table's default on MySQL, the database's on
-// Postgres.
+// Postgres, BINARY on SQLite.
 func restatedDefault(d render.Dialect, lt catalog.Table) string {
 	return defaultCollationText(render.DialectName(d), lt)
 }
