@@ -593,14 +593,11 @@ func runCollationChange(ctx context.Context, d render.Dialect, q sqlb.DBTX, c Da
 }
 
 // collationIs reports whether the live column lc of lt has the collation
-// want, empty for the one a column that states none takes: the planner's
-// comparers, catalog.SameCollation and catalog.HasStatedCollation, so a check
-// and a plan read a collation alike.
+// want, empty for the one a column that states none takes:
+// catalog.CollationIs, the comparer contrib/vet's CheckTables asks too, so a
+// check, a plan and a vet run read a collation alike.
 func collationIs(want string, lc catalog.Column, lt catalog.Table) bool {
-	if want == "" {
-		return !catalog.HasStatedCollation(lc, lt)
-	}
-	return catalog.SameCollation(want, lc)
+	return catalog.CollationIs(want, lc, lt)
 }
 
 // collationText names a collation for a message, the default spelled out

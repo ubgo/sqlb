@@ -146,3 +146,37 @@ func TestAuto_PostgresReportsAnUndeclaredCollation(t *testing.T) {
 		t.Fatalf("the collation declared: %v, findings %+v", err, res.Findings)
 	}
 }
+
+// TestAuto_MySQLReadsTheOldUTF8SpellingAsItsCollation creates a column
+// declared COLLATE utf8_bin, which MySQL 8.4 reads back as utf8mb3_bin, and
+// requires the second run to find nothing to do. Until catalog.SameCollation
+// read utf8 as utf8mb3 the two spellings were two collations, so every run
+// after the first was refused as a column changed outside the definitions.
+func TestAuto_MySQLReadsTheOldUTF8SpellingAsItsCollation(t *testing.T) {
+	ctx := context.Background()
+	e := autoEngines()["mysql"]
+	db := e.open(t)
+	drop := func() {
+		_, _ = db.Exec("DROP TABLE IF EXISTS mu_codes")
+		_, _ = db.Exec("DROP TABLE IF EXISTS mu_ledger")
+	}
+	drop()
+	t.Cleanup(drop)
+	codes := sqlb.Table{Name: "mu_codes"}
+	id, code := sqlb.Col[int64](codes, "id"), sqlb.Col[string](codes, "code")
+	contrib := migrate.Contribution{Owner: "acme/codes", Generation: 1, Tables: []migrate.Table{
+		mysql.CreateTable(codes).Column(ddl.Column(id), ddl.Column(code).As(ddl.RawType[string]("VARCHAR(40)"))).
+			Clause(mysql.PrimaryKey(id), mysql.ColumnCollate(code, "utf8_bin")),
+	}}
+	cfg := autoConfig(e, "mu")
+	if _, err := migrate.Auto(ctx, db, cfg, contrib); err != nil {
+		t.Fatal(err)
+	}
+	if got := columnCollation(t, db, "mu_codes", "code"); got != "utf8mb3_bin" {
+		t.Fatalf("MySQL reads COLLATE utf8_bin back as %q, this test expects utf8mb3_bin", got)
+	}
+	res, err := migrate.Auto(ctx, db, cfg, contrib)
+	if err != nil || len(res.Applied) != 0 || len(res.Findings) != 0 {
+		t.Fatalf("a second run on the table it made: %v, applied\n%sfindings %+v", err, res.Applied.Text(), res.Findings)
+	}
+}

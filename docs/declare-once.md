@@ -231,7 +231,7 @@ case SQLite:
 
 ## Step 7: the live-schema check
 
-`vet.CheckTables` is the check `sqlb vet` runs, as a library function. It reads the database's catalogue and compares it with the descriptions, columns by name, type, nullability and default, keys, indexes and foreign keys by their columns, and an index's key order and partial predicate where its description states them:
+`vet.CheckTables` is the check `sqlb vet` runs, as a library function. It reads the database's catalogue and compares it with the descriptions, columns by name, type, nullability, default and collation, keys, indexes and foreign keys by their columns, an index's key order and partial predicate where its description states them, and a MySQL table's default charset and collation where the description states them:
 
 ```go
 desc, err := tables.Describe(widgets.Postgres)
