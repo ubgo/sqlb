@@ -55,6 +55,7 @@ schema "app" table "orders" index #1 orders [{direction "ASC" nulls "NULLS FIRST
 schema "app" table "orders" index #2 columns ["widget_id"]
 schema "app" table "orders" index "orders_note_key" columns ["note"]
 schema "app" table "orders" index "orders_note_key" unique true
+schema "app" table "orders" index "orders_note_key" nulls_not_distinct true
 schema "app" table "orders" index "orders_recent" columns ["created_at" "id"]
 schema "app" table "orders" index "orders_recent" orders [{direction "DESC" nulls "NULLS LAST"} {}]
 schema "app" table "orders" index "orders_recent" where "note IS NOT NULL"

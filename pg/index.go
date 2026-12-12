@@ -369,7 +369,8 @@ func (x *CreateIndexReady) Where(p sqlb.Predicate) *CreateIndexReady {
 }
 
 // NullsNotDistinct makes a unique index treat NULLs as equal. Postgres 15 or
-// later.
+// later. Describe reports it, so contrib/migrate's duplicate check counts
+// NULL keys before the build, and contrib/vet compares it.
 func (x *CreateIndexReady) NullsNotDistinct() *CreateIndexReady {
 	c := x.core.derive()
 	c.nullsND = true
@@ -565,18 +566,18 @@ func (k IndexKeyElem[T]) describeKey() (string, schema.KeyOrder, bool) {
 // description, so the description and the CREATE INDEX cannot disagree and
 // vet.CheckTables verifies the index, its order and its predicate.
 //
-// Orders is set for every key, a key given no direction stating none, and
-// Collations when a key states a collation of its own (Collate). The
-// access method, INCLUDE columns, operator classes, storage parameters and
-// NULLS NOT DISTINCT are not described, because schema.Index has no place for
-// them. An expression key is ddl.ErrNotDescribable. A statement Build refuses
+// Orders is set for every key, a key given no direction stating none,
+// Collations when a key states a collation of its own (Collate), and
+// NullsNotDistinct when the index is (NullsNotDistinct). The access method,
+// INCLUDE columns, operator classes and storage parameters are not
+// described, because schema.Index has no place for them. An expression key is ddl.ErrNotDescribable. A statement Build refuses
 // is not described: the error is Build's.
 func (x *CreateIndexReady) Describe() (schema.Index, error) {
 	if _, err := x.Build(); err != nil {
 		return schema.Index{}, err
 	}
 	c := x.core
-	ix := schema.Index{Name: c.ix.Name, Unique: c.unique}
+	ix := schema.Index{Name: c.ix.Name, Unique: c.unique, NullsNotDistinct: c.nullsND}
 	for _, k := range c.keys {
 		d, ok := k.(keyDescriber)
 		if !ok {

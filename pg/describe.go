@@ -31,7 +31,7 @@ func (k PrimaryKeyClause) DescribeInto(t *schema.Table) { t.PrimaryKey = names(k
 
 // DescribeInto adds the constraint as a unique index.
 func (u UniqueClause) DescribeInto(t *schema.Table) {
-	t.Indexes = append(t.Indexes, schema.Index{Name: u.con.Name, Columns: names(u.cols), Unique: true})
+	t.Indexes = append(t.Indexes, schema.Index{Name: u.con.Name, Columns: names(u.cols), Unique: true, NullsNotDistinct: u.nullsNot})
 }
 
 // DescribeInto adds the foreign key.

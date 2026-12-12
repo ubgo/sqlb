@@ -36,7 +36,7 @@ import (
 // The pinned checksums. checksumFrozen may never change.
 const (
 	checksumFrozen  = "d1:d5cf583559b290991f3b46f09c7519567e5d55b1799eb46a97f80bdf4a813e4c"
-	checksumFull    = "d1:51858e5315152fa07e527dfc7f4a96e4e977a746cdf6bcbd050c5c0ca7d4b52b"
+	checksumFull    = "d1:451551a540df3c45c9506c823a52f989bbc7eb2667ad008c0edfdbff47b8e1c2"
 	checksumMinimal = "d1:a21c07a4ede6042b99395977c501cf7cbc2e43d0dd0569bc258ec0e821edf4a0"
 )
 
@@ -105,7 +105,8 @@ func frozenDefinition() []schema.Table {
 // and engine indexes: an identity of each kind, a stored and a virtual
 // generated column, a collation, a check on two tables and an engine index;
 // then a table's default charset and collation (MySQL's table options); then
-// the collations an index key and a primary key's part state of their own.
+// the collations an index key and a primary key's part state of their own;
+// then a unique index that counts NULL as a value (NULLS NOT DISTINCT).
 func fullDefinition() []schema.Table {
 	tables := frozenDefinition()
 	for i := range tables {
@@ -125,6 +126,11 @@ func fullDefinition() []schema.Table {
 			setColumn(t, "seen", func(c *schema.Column) { c.Generated = schema.Generated{Expr: `("n" > 0)`} })
 		case "orders":
 			t.Checks = []schema.Check{{Name: "orders_total_ok", Expr: `"total" >= 0`}, {Name: "orders_note_ok", Expr: `"note" <> E'a\b'`}}
+			for j := range t.Indexes {
+				if t.Indexes[j].Name == "orders_note_key" {
+					t.Indexes[j].NullsNotDistinct = true
+				}
+			}
 		}
 	}
 	return tables
@@ -242,15 +248,16 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 		"EngineIndexes":        {how: "line", wire: "engine_index"},
 	},
 	reflect.TypeFor[schema.Column](): {
-		"Name":      {how: "path"},
-		"Type":      {how: "line", wire: "type"},
-		"Nullable":  {how: "line", wire: "nullable"},
-		"Default":   {how: "line", wire: "default"},
-		"Raw":       {how: "line", wire: "raw"},
-		"Comment":   {how: "line", wire: "comment"},
-		"Identity":  {how: "line", wire: "identity"},
-		"Generated": {how: "line", wire: "generated"},
-		"Collation": {how: "line", wire: "collation"},
+		"Name":            {how: "path"},
+		"Type":            {how: "line", wire: "type"},
+		"Nullable":        {how: "line", wire: "nullable"},
+		"Default":         {how: "line", wire: "default"},
+		"Raw":             {how: "line", wire: "raw"},
+		"Comment":         {how: "line", wire: "comment"},
+		"Identity":        {how: "line", wire: "identity"},
+		"Generated":       {how: "line", wire: "generated"},
+		"Collation":       {how: "line", wire: "collation"},
+		"CollationSchema": {how: "skipped", reason: "it says where Collation's schema ends for a statement written from a definition, which reads the definition's column; the state compares Collation alone, and writing it would move the checksum of every state holding a qualified collation"},
 	},
 	reflect.TypeFor[schema.Generated](): {
 		"Expr":   {how: "value"},
@@ -264,12 +271,13 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 		"Name": {how: "path"},
 	},
 	reflect.TypeFor[schema.Index](): {
-		"Name":       {how: "path"},
-		"Columns":    {how: "line", wire: "columns"},
-		"Unique":     {how: "line", wire: "unique"},
-		"Orders":     {how: "line", wire: "orders"},
-		"Collations": {how: "line", wire: "collations"},
-		"Where":      {how: "line", wire: "where"},
+		"Name":             {how: "path"},
+		"Columns":          {how: "line", wire: "columns"},
+		"Unique":           {how: "line", wire: "unique"},
+		"Orders":           {how: "line", wire: "orders"},
+		"Collations":       {how: "line", wire: "collations"},
+		"Where":            {how: "line", wire: "where"},
+		"NullsNotDistinct": {how: "line", wire: "nulls_not_distinct"},
 	},
 	reflect.TypeFor[schema.KeyOrder](): {
 		"Direction": {how: "value"},

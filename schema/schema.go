@@ -109,6 +109,16 @@ type Column struct {
 	// it, which is how a column declared before this field existed keeps
 	// its meaning.
 	Collation string
+	// CollationSchema is the schema Collation is qualified by when the
+	// definition named the collation with one (pg.ColumnCollation):
+	// Collation is then "schema.name", and this says where the schema ends,
+	// which the text alone cannot, since a collation's own name may hold a
+	// dot (the libc "en_US.utf8"). A statement written from a description,
+	// contrib/migrate's change of a column's collation or type, writes such
+	// a collation as two identifiers, "schema"."name", the only spelling
+	// Postgres finds it by. Empty for a collation named bare, which the
+	// search path finds. Comparisons read Collation alone.
+	CollationSchema string
 }
 
 // IdentityKind is whether, and how, the engine supplies a column's value.
@@ -198,6 +208,16 @@ type Index struct {
 	// engine, and comparing two spellings is the job of whatever reads the
 	// database, which can ask the engine.
 	Where string
+	// NullsNotDistinct is a unique key that counts NULL as a value, Postgres
+	// 15's NULLS NOT DISTINCT: two rows whose keys are equal with NULL in
+	// the same places are duplicates, so a nullable column holds at most one
+	// NULL. False is the rule of every engine without it, under which a row
+	// with a NULL in its key never collides, and what an index described
+	// before this field existed means. Postgres's builders describe it
+	// (pg.CreateIndex and pg.Unique, NullsNotDistinct) and catalog reads it
+	// back; a duplicate check counts NULL keys for such an index, since the
+	// build refuses them.
+	NullsNotDistinct bool
 }
 
 // Direction is the sort order of one index key.

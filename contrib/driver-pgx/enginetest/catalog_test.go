@@ -733,3 +733,40 @@ func TestCatalog_PostgresReadsTypesWithTheirModifiers(t *testing.T) {
 		})
 	}
 }
+
+// TestCatalog_PostgresReadsNullsNotDistinct reads whether a unique index
+// counts NULL as a value (Postgres 15's NULLS NOT DISTINCT), for a unique
+// index and a UNIQUE constraint declared with it, and false for a unique
+// index and a constraint declared without it and for a plain index.
+func TestCatalog_PostgresReadsNullsNotDistinct(t *testing.T) {
+	ctx := context.Background()
+	db := openOrSkip(t)
+	run := func(q string) error { _, err := db.ExecContext(ctx, q); return err }
+	_ = run(`DROP SCHEMA IF EXISTS cat_nnd CASCADE`)
+	t.Cleanup(func() { _ = run(`DROP SCHEMA IF EXISTS cat_nnd CASCADE`) })
+	for _, q := range []string{
+		`CREATE SCHEMA cat_nnd`,
+		`CREATE TABLE cat_nnd.tags (a int, b int, c int, d int)`,
+		`CREATE UNIQUE INDEX cat_nnd_a ON cat_nnd.tags (a) NULLS NOT DISTINCT`,
+		`CREATE UNIQUE INDEX cat_nnd_b ON cat_nnd.tags (b)`,
+		`CREATE INDEX cat_nnd_c ON cat_nnd.tags (c)`,
+		`ALTER TABLE cat_nnd.tags ADD CONSTRAINT cat_nnd_cd UNIQUE NULLS NOT DISTINCT (c, d)`,
+		`ALTER TABLE cat_nnd.tags ADD CONSTRAINT cat_nnd_d UNIQUE (d)`,
+	} {
+		if err := run(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	snap, err := catalog.Read(ctx, db, postgres.Dialect{}, []string{"cat_nnd.tags"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, ix := range snap.Tables["cat_nnd.tags"].Indexes {
+		got[ix.Name] = ix.NullsNotDistinct
+	}
+	want := map[string]bool{"cat_nnd_a": true, "cat_nnd_b": false, "cat_nnd_c": false, "cat_nnd_cd": true, "cat_nnd_d": false}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("NULLS NOT DISTINCT read %v, want %v", got, want)
+	}
+}

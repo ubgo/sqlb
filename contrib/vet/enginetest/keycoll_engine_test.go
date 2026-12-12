@@ -70,3 +70,40 @@ func TestCheckTables_KeyCollations_Postgres(t *testing.T) {
 		"error kc_tags: the DDL's unique index on (slug, label, code) has the keys slug COLLATE C, label, the database's slug, label COLLATE pg_catalog.POSIX",
 	})
 }
+
+// A table with a unique index and a UNIQUE constraint, each NULLS NOT
+// DISTINCT (Postgres 15), created by pg's builders, checked clean and then
+// drifted: both made again NULLS DISTINCT, each one FindingIndexNullsDistinct
+// error, since the database then takes two rows the DDL's key refuses.
+var (
+	nnVTags = expr.Table{Name: "nnv_tags", Alias: "n"}
+	nnVID   = expr.Col[int64](nnVTags, "id")
+	nnVCode = expr.Col[*string](nnVTags, "code")
+	nnVSlug = expr.Col[*string](nnVTags, "slug")
+)
+
+func TestCheckTables_NullsNotDistinct_Postgres(t *testing.T) {
+	dsn := os.Getenv("SQLB_PG_DSN")
+	if dsn == "" {
+		t.Skip("SKIPPED, NOT PASSED: set SQLB_PG_DSN to run the Postgres NULLS NOT DISTINCT check")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean := func() { _, _ = db.Exec(`DROP TABLE IF EXISTS nnv_tags`) }
+	clean()
+	t.Cleanup(func() { clean(); _ = db.Close() })
+	tags := pg.CreateTable(nnVTags).Column(ddl.Column(nnVID), ddl.Column(nnVCode).Nullable(), ddl.Column(nnVSlug).Nullable()).
+		Clause(pg.PrimaryKey(nnVID), pg.Unique(pg.TableConstraint{Table: nnVTags, Name: "nnv_tags_slug"}, nnVSlug).NullsNotDistinct()).
+		Index(pg.CreateIndex(pg.Index{Name: "nnv_tags_code"}, nnVTags).Unique().On(pg.IndexKey(nnVCode)).NullsNotDistinct())
+	keysCheck(t, db, render.DialectPostgres, []tableStmt{tags}, []string{
+		`DROP INDEX nnv_tags_code`,
+		`CREATE UNIQUE INDEX nnv_tags_code ON nnv_tags (code)`,
+		`ALTER TABLE nnv_tags DROP CONSTRAINT nnv_tags_slug`,
+		`ALTER TABLE nnv_tags ADD CONSTRAINT nnv_tags_slug UNIQUE (slug)`,
+	}, []string{
+		"error nnv_tags: the DDL's unique index on (slug) is NULLS NOT DISTINCT (two NULL keys collide), the database's is NULLS DISTINCT (NULL keys never collide)",
+		"error nnv_tags: the DDL's unique index on (code) is NULLS NOT DISTINCT (two NULL keys collide), the database's is NULLS DISTINCT (NULL keys never collide)",
+	})
+}
