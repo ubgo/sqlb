@@ -4,6 +4,39 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/vet 0.1.8] - 2026-12-12
+
+### Added
+
+- **`contrib/vet`: `CheckTables` and `CompareKeys` compare a unique index's `NULLS NOT DISTINCT`, as `FindingIndexNullsDistinct`.** Use case: a library declares `accounts.external_id` unique with `NULLS NOT DISTINCT` (`pg.Unique(...).NullsNotDistinct()`) so at most one account has no external id; when the database's constraint was rebuilt without it, a second account with no external id is accepted, and the vet now reports it at start-up instead. Proven on Postgres 17 and 18.
+
+### Changed
+
+- **`contrib/vet` requires the root v0.1.17**, whose `catalog` reads `schema.Index.NullsNotDistinct`.
+
+## [contrib/migrate 0.1.37] - 2026-12-12
+
+### Fixed
+
+- **`contrib/migrate`: a Postgres collation qualified by its schema is written as two identifiers.** Use case: an application keeps its collations in a schema of its own, `CREATE COLLATION app.ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)`, and declares `pg.ColumnCollation(email, pg.Collation{Schema: "app", Name: "ci"})`. A collation change of the column, a type change restating it, and the foreign-key orphan check of a collation change wrote the collation as `COLLATE "app.ci"`, one quoted identifier, a collation that does not exist (42704), so every such run failed; they now write `"app"."ci"`, also when the name holds a dot of its own (`"app"."ci.v1"`), and a collation named bare with a dot (`pg.ColumnCollate(email, "en_US.utf8")`) stays one identifier. Proven on Postgres 17 and 18 in Auto and versioned mode; every qualified case fails on 0.1.36.
+- **`contrib/migrate`: the duplicate checks count a `NULL` as a value under a key declared `NULLS NOT DISTINCT`, and the option is a difference that replaces an index.** Use case: a library adds `pg.CreateIndex(...).Unique().On(pg.IndexKey(externalID), pg.IndexKey(tenant)).NullsNotDistinct()` over a table that already holds two rows of one tenant with no external id. `CheckDuplicates` left rows with a `NULL` in the key out, as for any unique key, passed, and the build failed on the server (23505; a `CONCURRENTLY` build left an invalid index behind); it now refuses with `ErrDuplicateKeys` naming the key, the `NULL` written as `NULL`, before any statement runs. `CheckCollationDuplicates`, before a collation change, counts it the same way, and adding or removing `NULLS NOT DISTINCT` on a declared unique index now replaces it, where the planner did not see the option and planned nothing. Proven on Postgres 17 and 18, for an index, a concurrent index and a `UNIQUE` constraint, in Auto and versioned mode; every case fails on 0.1.36.
+
+### Added
+
+- **`migrate.DataCheck.NullsNotDistinct`**, which a versioned file stores beside a duplicate check. It is hashed only when set, so every file written before it keeps its checksum. The definition's encoding writes an index's `nulls_not_distinct` line only when it is set, so a state without one encodes as before.
+
+### Changed
+
+- **`contrib/migrate` requires the root v0.1.17**, with `schema.Column.CollationSchema`, `schema.Index.NullsNotDistinct` and `pg.AlterTypeClause.Collation`.
+
+## [0.1.17] - 2026-12-12
+
+### Added
+
+- **`pg.AlterType(col, type).Collation(pg.Collation{Schema, Name})`: a type change's collation qualified by its schema, written `"schema"."name"`.** Use case: changing a column's type while keeping a collation the application created in its own schema; `Collate(name)` writes one identifier, which Postgres finds only through the search path, and `"app.ci"` as one quoted identifier is a collation that does not exist. Executed on Postgres 17 and 18 in `contrib/driver-pgx`.
+- **`schema.Column.CollationSchema`**: the schema `Collation` is qualified by when the definition named one (`pg.ColumnCollation`), since the text `schema.name` cannot say where the schema ends when the name holds a dot. `contrib/migrate` writes a collation change's statement from it. Comparisons still read `Collation` alone.
+- **`schema.Index.NullsNotDistinct`, described by `pg.CreateIndexReady.NullsNotDistinct` and `pg.UniqueClause.NullsNotDistinct` and read by `catalog`.** Use case: a unique key that allows at most one `NULL` is a different rule from one that allows any number, so `contrib/migrate`'s duplicate checks and planner and `contrib/vet` need to see it. `catalog.Read` reads `pg_index.indnullsnotdistinct` through `to_jsonb`, so a server older than 15 reads false instead of failing (measured on 14, 17 and 18).
+
 ## [contrib/migrate 0.1.36] - 2026-12-12
 
 ### Fixed

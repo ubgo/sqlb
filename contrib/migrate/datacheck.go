@@ -35,7 +35,8 @@ const (
 	// index's predicate. A key is compared as the index will compare it:
 	// under its own collation when it states one (Postgres
 	// pg.IndexKey(...).Collate, SQLite's index key or UNIQUE part COLLATE),
-	// else under its column's. ErrDuplicateKeys.
+	// else under its column's, and a NULL in it is a value only when
+	// NullsNotDistinct, as the index counts it. ErrDuplicateKeys.
 	CheckDuplicates CheckKind = iota + 1
 	// CheckOrphans refuses a foreign key while a row references nothing:
 	// Name is the key, Columns its columns, RefTable ("schema.table" or
@@ -182,6 +183,13 @@ type DataCheck struct {
 	// key that states none and compares as its column does, nil when no key
 	// states one.
 	Collations []string
+	// NullsNotDistinct makes CheckDuplicates and CheckCollationDuplicates
+	// count a NULL in the key as a value, as a Postgres unique index
+	// declared NULLS NOT DISTINCT does (schema.Index.NullsNotDistinct): two
+	// rows whose keys are equal with NULL in the same places are duplicates.
+	// False leaves rows with a NULL in the key out, the rule of every other
+	// unique index.
+	NullsNotDistinct bool
 }
 
 // ErrUnknownDataCheck is a DataCheck of no kind the planner makes, which a
@@ -287,7 +295,8 @@ func (c DataCheck) run(ctx context.Context, d render.Dialect, q sqlb.DBTX) error
 // ix on table: ErrDuplicateKeys naming one duplicated key and its count when
 // the rows hold one, before any statement of the change runs.
 func duplicatesCheck(table string, ix schema.Index) checks {
-	return checks{{Kind: CheckDuplicates, Table: table, Name: ix.Name, Columns: ix.Columns, Where: ix.Where, Collations: statedCollations(ix.Collations)}}
+	return checks{{Kind: CheckDuplicates, Table: table, Name: ix.Name, Columns: ix.Columns, Where: ix.Where, Collations: statedCollations(ix.Collations),
+		NullsNotDistinct: ix.NullsNotDistinct}}
 }
 
 // statedCollations is collations, one per key, cloned, or nil when no key
@@ -320,7 +329,7 @@ func runDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataChe
 		}
 		collated[i] = collateExpr(d, d.QuoteIdent(k), c.Collations[i], spelled)
 	}
-	query := keyGroupQuery(d, c.Table, c.Columns, collated, c.Where)
+	query := keyGroupQuery(d, c.Table, c.Columns, collated, c.Where, c.NullsNotDistinct)
 	values, found, err := firstRow(ctx, q, query, keyGroupWidth(c.Columns, collated))
 	if err != nil {
 		return fmt.Errorf("checking %s for duplicate keys of %s: %w", c.Table, what, err)
@@ -353,20 +362,24 @@ func keysText(columns, collations []string) string {
 // keyGroupQuery is the query of both duplicate checks: one key of columns
 // that more than one row of table (as SQL names it) holds. Rows with a NULL
 // in the key are left out, as every engine leaves them out of a unique
-// index, and a partial index's predicate where keeps only the rows it
-// takes. A key with an entry in collated is grouped by that expression, the
+// index, unless nullsNotDistinct, the key of a Postgres index declared
+// NULLS NOT DISTINCT, under which GROUP BY's rule is the index's: NULLs in
+// the same places are one key. A partial index's predicate where keeps only
+// the rows it takes. A key with an entry in collated is grouped by that expression, the
 // key under a collation (its own, or the one a collation change gives it),
 // and selected as the smallest and the largest value its group holds as the
 // column has them, which tell apart two values only the collation makes
 // one; any other key is grouped as it is, under its column's collation,
 // and selected once. Every value is text (resultText), the count last.
-func keyGroupQuery(d render.Dialect, table string, columns, collated []string, where string) string {
+func keyGroupQuery(d render.Dialect, table string, columns, collated []string, where string, nullsNotDistinct bool) string {
 	sel := make([]string, 0, keyGroupWidth(columns, collated))
 	group := make([]string, len(columns))
 	conds := make([]string, 0, len(columns)+1)
 	for i, k := range columns {
 		col := d.QuoteIdent(k)
-		conds = append(conds, col+" IS NOT NULL")
+		if !nullsNotDistinct {
+			conds = append(conds, col+" IS NOT NULL")
+		}
 		if collated[i] != "" {
 			sel = append(sel, resultText(d, "min("+col+")"), resultText(d, "max("+col+")"))
 			group[i] = collated[i]
@@ -378,8 +391,11 @@ func keyGroupQuery(d render.Dialect, table string, columns, collated []string, w
 	if where != "" {
 		conds = append(conds, "("+where+")")
 	}
-	return "SELECT " + strings.Join(sel, ", ") + ", " + textOf(d, "count(*)") + " FROM " + table +
-		" WHERE " + strings.Join(conds, " AND ") +
+	filter := ""
+	if len(conds) > 0 {
+		filter = " WHERE " + strings.Join(conds, " AND ")
+	}
+	return "SELECT " + strings.Join(sel, ", ") + ", " + textOf(d, "count(*)") + " FROM " + table + filter +
 		" GROUP BY " + strings.Join(group, ", ") + " HAVING count(*) > 1 LIMIT 1"
 }
 
@@ -786,7 +802,7 @@ func collationText(engine, name string, lt catalog.Table) string {
 // makes equal.
 func collationDuplicatesCheck(key, column, collation string, ix schema.Index) DataCheck {
 	return DataCheck{Kind: CheckCollationDuplicates, Table: key, Name: ix.Name, Columns: ix.Columns, Where: ix.Where, Column: column, Collation: collation,
-		Collations: statedCollations(ix.Collations)}
+		Collations: statedCollations(ix.Collations), NullsNotDistinct: ix.NullsNotDistinct}
 }
 
 // runCollationDuplicates runs a CheckCollationDuplicates: it groups the rows
@@ -844,7 +860,7 @@ func runCollationDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, 
 		}
 		collated[i] = collateExpr(d, d.QuoteIdent(k), name, spelled)
 	}
-	query := keyGroupQuery(d, tableRef(keyTable(c.Table)).Qualified(d), c.Columns, collated, c.Where)
+	query := keyGroupQuery(d, tableRef(keyTable(c.Table)).Qualified(d), c.Columns, collated, c.Where, c.NullsNotDistinct)
 	values, found, err := firstRow(ctx, q, query, keyGroupWidth(c.Columns, collated))
 	if err != nil {
 		return failed(err)
@@ -889,13 +905,14 @@ func runCollationOrphans(ctx context.Context, d render.Dialect, q sqlb.DBTX, c D
 			coll = lt.Collation
 		}
 	}
-	collate := func(col string) string {
-		if engine == render.DialectMySQL {
-			charset, _, _ := strings.Cut(coll, "_")
-			return "CONVERT(" + col + " USING " + charset + ") COLLATE " + d.QuoteIdent(coll)
-		}
-		return col + " COLLATE " + d.QuoteIdent(coll)
+	// A Postgres collation in a schema of its own is described as
+	// schema.name and is two identifiers; collationSQL asks the database
+	// where its schema ends, as the duplicate checks do.
+	spelled, err := collationSQL(ctx, d, q, coll)
+	if err != nil {
+		return fmt.Errorf("checking %s for rows foreign key %q leaves referencing nothing under the collation %s: %w", c.Table, c.Name, coll, err)
 	}
+	collate := func(col string) string { return collateExpr(d, col, coll, spelled) }
 	ca, pa := orphanAliases(c.Name)
 	child, parent := d.QuoteIdent(ca), d.QuoteIdent(pa)
 	texts := make([]string, len(c.Columns))

@@ -231,7 +231,8 @@ func (u UniqueClause) ClauseTable() sqlb.Table { return u.con.Table }
 
 // NullsNotDistinct makes two NULLs collide, so a nullable column holds at most
 // one NULL. Without it every NULL is distinct and any number are allowed.
-// Postgres 15 or later.
+// Postgres 15 or later. The table's description reports it
+// (schema.Index.NullsNotDistinct).
 func (u UniqueClause) NullsNotDistinct() UniqueClause { u.nullsNot = true; return u }
 
 // Position places the constraint among the table's elements.

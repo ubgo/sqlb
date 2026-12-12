@@ -155,11 +155,13 @@ func TestRead_Postgres(t *testing.T) {
 			colRow{schema: "public", table: "orders", name: "half", typ: "bigint", nullable: true, generated: "v", genExpr: "(price / 2)", tableComment: "the orders", estimate: 42, estimateSet: true},
 			colRow{schema: "auth", table: "users", name: "id", typ: "text", nullable: true, identity: "d", collSchema: "auth", collName: "ci"},
 		)},
-		{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r", "k"}, rows: [][]driver.Value{
-			{"public", "orders", true, true, "id", "orders_pkey", "0", nil, false, true, true, ""},
-			{"public", "orders", false, false, "status" + sep + "id", "orders_recent", "0" + sep + "3", "(status <> 'done'::text)", false, true, true, "pg_catalog.C\x1et" + sep},
-			{"public", "orders", false, false, nil, "orders_lower", "0", nil, true, false, false, nil},
-			{"auth", "users", false, true, nil, "users_bare", nil, nil, false, false, true, nil},
+		{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r", "k", "nd"}, rows: [][]driver.Value{
+			{"public", "orders", true, true, "id", "orders_pkey", "0", nil, false, true, true, "", false},
+			// NULLS NOT DISTINCT is a unique index's, so a flag on one that
+			// is not unique reads false.
+			{"public", "orders", false, false, "status" + sep + "id", "orders_recent", "0" + sep + "3", "(status <> 'done'::text)", false, true, true, "pg_catalog.C\x1et" + sep, true},
+			{"public", "orders", false, false, nil, "orders_lower", "0", nil, true, false, false, nil, false},
+			{"auth", "users", false, true, nil, "users_bare", nil, nil, false, false, true, nil, true},
 		}},
 		{match: pgFKs, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}, rows: [][]driver.Value{
 			{"public", "orders", "orders_user_fk", "auth", "users", "c", "a", "user_id", "id", false},
@@ -229,7 +231,7 @@ func TestRead_Postgres(t *testing.T) {
 		t.Error("two names for one table read differently")
 	}
 	u := snap.Tables["auth.users"]
-	if u.Schema != "auth" || !u.Columns[0].Nullable || len(u.Indexes) != 1 || u.Indexes[0].Columns != nil || !u.Indexes[0].Unique {
+	if u.Schema != "auth" || !u.Columns[0].Nullable || len(u.Indexes) != 1 || u.Indexes[0].Columns != nil || !u.Indexes[0].Unique || !u.Indexes[0].NullsNotDistinct {
 		t.Fatalf("auth.users (a NULL column list reads as no columns): %+v", u)
 	}
 	if c := u.Columns[0]; c.Identity != schema.IdentityByDefault || c.Collation != "auth.ci" || c.CollationVisible || u.EstimatedRows != -1 {
@@ -498,7 +500,7 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		colRow{schema: "public", table: "t", name: "c", typ: "text", nullable: true},
 		colRow{schema: "public", table: "t", name: "d", typ: "text", nullable: true},
 	)}
-	pgIdx := fakeQuery{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r", "k"}, rows: [][]driver.Value{{"public", "t", false, false, "c", "t_c", "0", nil, false, true, true, nil}}}
+	pgIdx := fakeQuery{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r", "k", "nd"}, rows: [][]driver.Value{{"public", "t", false, false, "c", "t_c", "0", nil, false, true, true, nil, false}}}
 	pgFK := fakeQuery{match: pgFKs, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}}
 	pgChk := fakeQuery{match: pgChecks, cols: []string{"s", "t", "n", "e", "v"}, rows: [][]driver.Value{{"public", "t", "t_check", "(c > 0)", true}}}
 	pgDep := fakeQuery{match: pgDependents, cols: []string{"s", "t", "a", "c", "k", "ds", "dt", "n"}, rows: [][]driver.Value{{"public", "t", int64(1), "c", "index", "public", "t", "t_c"}}}

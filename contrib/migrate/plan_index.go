@@ -48,9 +48,10 @@ import (
 // fail on them, and a concurrent build would leave an invalid index behind.
 // The change is refused before any statement runs; the error names the index,
 // one duplicated key and how many rows hold it. Rows with a NULL in the key
-// are not duplicates for Postgres and are not counted; an index declared
-// NULLS NOT DISTINCT is held to that rule by the server alone, which refuses
-// the build. Remove or change the duplicates, then run again.
+// are not duplicates and are not counted, except under a Postgres key
+// declared NULLS NOT DISTINCT (schema.Index.NullsNotDistinct), which counts
+// a NULL as a value as the index does, and names it NULL. Remove or change
+// the duplicates, then run again.
 var ErrDuplicateKeys = errors.New("migrate: a unique index's key is held by more than one row")
 
 // indexChange is one index change to plan: what it is about, and the

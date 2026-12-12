@@ -88,6 +88,20 @@ func TestDescribe_PostgresCreateIndex(t *testing.T) {
 	if !reflect.DeepEqual(plain, schema.Index{Name: "users_email", Columns: []string{"email"}, Orders: []schema.KeyOrder{{}}}) {
 		t.Fatalf("plain: %+v", plain)
 	}
+	nnd, err := pg.CreateIndex(pg.Index{Name: "users_email_key"}, tUsers).Unique().On(pg.IndexKey(tEmail)).NullsNotDistinct().Describe()
+	if err != nil || !nnd.NullsNotDistinct || !nnd.Unique {
+		t.Fatalf("a NULLS NOT DISTINCT index describes %+v (%v)", nnd, err)
+	}
+	if plain.NullsNotDistinct || got.NullsNotDistinct {
+		t.Fatal("an index not declared NULLS NOT DISTINCT describes it")
+	}
+	table, err := pg.CreateTable(tUsers).Column(ddl.Column(tUserID), ddl.Column(tEmail), ddl.Column(tNick)).Clause(
+		pg.Unique(pg.TableConstraint{Table: tUsers, Name: "users_email_u"}, tEmail).NullsNotDistinct(),
+		pg.Unique(pg.TableConstraint{Table: tUsers, Name: "users_nick_u"}, tNick),
+	).Describe()
+	if err != nil || len(table.Indexes) != 2 || !table.Indexes[0].NullsNotDistinct || table.Indexes[1].NullsNotDistinct {
+		t.Fatalf("the UNIQUE constraints describe %+v (%v), want the first NULLS NOT DISTINCT only", table.Indexes, err)
+	}
 	if _, err := pg.CreateIndex(pg.Index{Name: "users_lower"}, tUsers).On(pg.IndexExpr(sqlb.Lower(tEmail))).Describe(); !errors.Is(err, ddl.ErrNotDescribable) {
 		t.Fatalf("an expression key: %v", err)
 	}

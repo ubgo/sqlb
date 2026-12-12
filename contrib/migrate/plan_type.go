@@ -144,7 +144,7 @@ func alterPostgresType(def Table, c schema.Column, convert bool, d render.Dialec
 	col := sqlb.Col[any](ct.Table(), c.Name)
 	alter := pg.AlterType(col, ddl.RawType[any](spelling))
 	if c.Collation != "" {
-		alter = alter.Collate(c.Collation)
+		alter = alter.Collation(describedCollation(c))
 	}
 	var check checks
 	if convert {
@@ -168,4 +168,20 @@ func (p *planner) alterSQLiteType(c schema.Column, _ catalog.Column, cp, what st
 	spelling := declaredType(p.engine, c)
 	p.needRebuild(ChangeAlterType, cp, "converts every value, allowed by AllowTypeChange, each checked first; "+what, EffectBreaking,
 		sqliteValuesConvert(tableRef(p.tableBeingCompared).Qualified(p.cfg.Dialect), p.cfg.Dialect.QuoteIdent(c.Name), catalog.SQLiteAffinity(spelling), spelling))
+}
+
+// describedCollation is the collation the column description c states, as a
+// pg.Collation: Collation's text with the schema CollationSchema names split
+// off, and the whole text as one name when it names none, which is how a
+// collation the search path finds is described. The text alone cannot say
+// where a schema ends, since a collation's own name may hold a dot (the libc
+// "en_US.utf8"), and written as one quoted identifier "schema.name" is a
+// collation that does not exist (42704, measured on Postgres 17 and 18).
+func describedCollation(c schema.Column) pg.Collation {
+	if c.CollationSchema != "" {
+		if name, ok := strings.CutPrefix(c.Collation, c.CollationSchema+"."); ok {
+			return pg.Collation{Schema: c.CollationSchema, Name: name}
+		}
+	}
+	return pg.Collation{Name: c.Collation}
 }

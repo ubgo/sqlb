@@ -444,6 +444,13 @@ func TestDDL_PostgresAltersATableInPlace(t *testing.T) {
 		if err := tx.QueryRowContext(ctx, `SELECT data_type, collation_name FROM information_schema.columns WHERE table_name = 'ddl_k_users' AND column_name = 'email'`).Scan(&typ, &emailColl); err != nil || typ != "character varying" || emailColl.String != "C" {
 			t.Errorf("email type %q collation %q, %v", typ, emailColl.String, err)
 		}
+		// A collation qualified by its schema is two identifiers; written as
+		// one, "pg_catalog.POSIX", it is a collation Postgres does not have.
+		s, err = pg.AlterTable(kUsers).Clause(pg.AlterType(kEmail, ddl.RawType[string]("varchar(8)")).Collation(pg.Collation{Schema: "pg_catalog", Name: "POSIX"})).Build()
+		runTx(t, tx, s, err)
+		if err := tx.QueryRowContext(ctx, `SELECT collation_name FROM information_schema.columns WHERE table_name = 'ddl_k_users' AND column_name = 'email'`).Scan(&emailColl); err != nil || emailColl.String != "POSIX" {
+			t.Errorf("email collation after a qualified Collation %q, %v", emailColl.String, err)
+		}
 		var ident string
 		var rls bool
 		if err := tx.QueryRowContext(ctx, `SELECT is_identity FROM information_schema.columns WHERE table_name = 'ddl_k_users' AND column_name = 'id'`).Scan(&ident); err != nil || ident != "YES" {

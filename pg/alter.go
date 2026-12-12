@@ -183,7 +183,7 @@ func DropNotNull[T any](col sqlb.Expr[T]) AlterClause {
 type AlterTypeClause[T any] struct {
 	col       sqlb.Expr[T]
 	typ       ddl.SQLType[T]
-	collation string
+	collation Collation
 	using     *sqlb.Expr[T]
 }
 
@@ -195,9 +195,19 @@ func AlterType[T any](col sqlb.Expr[T], t ddl.SQLType[T]) AlterTypeClause[T] {
 }
 
 // Collate gives the column a collation as its type changes, written straight
-// after the type as Postgres's grammar requires.
+// after the type as Postgres's grammar requires. The name is one identifier,
+// which Postgres finds through the search path, as ColumnCollate writes it;
+// Collation names one in a schema.
 func (x AlterTypeClause[T]) Collate(collation string) AlterTypeClause[T] {
-	x.collation = collation
+	x.collation = Collation{Name: collation}
+	return x
+}
+
+// Collation is Collate with a collation qualified by its schema, written
+// "schema"."name", as ColumnCollation is to ColumnCollate. A Collation with
+// a schema and no name fails Build with ErrEmptyName.
+func (x AlterTypeClause[T]) Collation(c Collation) AlterTypeClause[T] {
+	x.collation = c
 	return x
 }
 
@@ -215,8 +225,12 @@ func (x AlterTypeClause[T]) WriteSQL(b *strings.Builder, a *sqlb.Args) {
 			return ""
 		}
 		out := kwSetDataType + " " + sp
-		if x.collation != "" {
-			out += " " + kwCollate + " " + a.Dialect().QuoteIdent(x.collation)
+		switch c := x.collation; {
+		case c.Name == "" && c.Schema != "":
+			a.Fail(ErrEmptyName)
+			return ""
+		case c.Name != "":
+			out += " " + kwCollate + " " + qualified(a.Dialect(), c.Schema, c.Name)
 		}
 		if x.using != nil {
 			u := *x.using

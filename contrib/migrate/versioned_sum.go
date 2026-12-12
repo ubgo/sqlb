@@ -88,6 +88,10 @@ func (f File) Hash() string {
 			if len(c.Collations) > 0 {
 				line("  collations", listText(c.Collations))
 			}
+			// NullsNotDistinct came after all three, under the same rule.
+			if c.NullsNotDistinct {
+				line("  nulls_not_distinct", "true")
+			}
 		}
 		if r := op.Rebuild; r != nil {
 			line(" rebuild", quote(r.Table))

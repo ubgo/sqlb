@@ -330,7 +330,9 @@ func writeEngineIndex(e *encoder, path string, _ schema.EngineIndexRef) {
 // written whenever it is set, even when every key takes the default order,
 // because a stated order is judged by a comparison and an unstated one is not.
 // Collations is written only when a key states one (collations), so an index
-// that states none encodes as it did before key collations were encoded.
+// that states none encodes as it did before key collations were encoded, and
+// NullsNotDistinct only when it is set (nulls_not_distinct), last, for the
+// same reason.
 func writeIndex(e *encoder, path string, ix schema.Index) {
 	e.list(path, "columns", ix.Columns)
 	e.flag(path, "unique", ix.Unique)
@@ -343,6 +345,7 @@ func writeIndex(e *encoder, path string, ix schema.Index) {
 	}
 	e.collations(path, "collations", ix.Collations)
 	e.text(path, "where", ix.Where)
+	e.flag(path, "nulls_not_distinct", ix.NullsNotDistinct)
 }
 
 // keyOrderValue is one index key's order as a braced value, its zero fields

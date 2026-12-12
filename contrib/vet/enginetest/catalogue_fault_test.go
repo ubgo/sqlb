@@ -61,7 +61,7 @@ var (
 // pgIndexCols and pgForeignKeyCols are the columns of catalog's Postgres
 // index and foreign-key questions.
 var (
-	pgIndexCols      = []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r", "k"}
+	pgIndexCols      = []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r", "k", "nd"}
 	pgForeignKeyCols = []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}
 )
 
@@ -183,11 +183,11 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 	pgDef := fakeQuery{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}}
 	pgCols := fakeQuery{match: columnsOf, cols: catalogueCols, rows: [][]driver.Value{catRow("public", "keyless", "id", "bigint", false, nil, "")}}
 	pgIdx := fakeQuery{match: pgIndexes, cols: pgIndexCols, rows: [][]driver.Value{
-		{"public", "orders", true, true, "a" + sep + "b", "orders_pkey", "0" + sep + "0", nil, false, true, true, nil},
-		{"public", "orders", false, true, "code", "orders_code", "0", nil, false, true, true, nil},
-		{"auth", "users", true, true, "id", "users_pkey", "0", nil, false, true, true, nil},
-		{"public", "bare", false, false, nil, "bare_idx", nil, nil, false, true, true, nil},
-		{"public", "runs", false, false, "account_id" + sep + "started_at", "runs_recent", "0" + sep + "3", "(record_path IS NULL)", false, true, true, nil},
+		{"public", "orders", true, true, "a" + sep + "b", "orders_pkey", "0" + sep + "0", nil, false, true, true, nil, false},
+		{"public", "orders", false, true, "code", "orders_code", "0", nil, false, true, true, nil, false},
+		{"auth", "users", true, true, "id", "users_pkey", "0", nil, false, true, true, nil, false},
+		{"public", "bare", false, false, nil, "bare_idx", nil, nil, false, true, true, nil, false},
+		{"public", "runs", false, false, "account_id" + sep + "started_at", "runs_recent", "0" + sep + "3", "(record_path IS NULL)", false, true, true, nil, false},
 	}}
 	pgFK := fakeQuery{match: pgForeignKeys, cols: pgForeignKeyCols, rows: [][]driver.Value{
 		{"public", "orders", "orders_user_fk", "auth", "users", "c", "a", "user_id", "id", true},

@@ -336,6 +336,8 @@ func indexField(ix *schema.Index, field, value string) error {
 		ix.Collations, err = decodeList(value)
 	case "where":
 		ix.Where, err = strconv.Unquote(value)
+	case "nulls_not_distinct":
+		ix.NullsNotDistinct = value == "true"
 	default:
 		err = fmt.Errorf("an index field %q", field)
 	}

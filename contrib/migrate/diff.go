@@ -822,7 +822,8 @@ func (p *planner) sameShape(t schema.Table, lt catalog.Table, ix schema.Index, u
 }
 
 // indexDifference says how a declared index differs from a live one of lt,
-// and whether it does: its columns, its uniqueness, the key orders it states,
+// and whether it does: its columns, its uniqueness and whether a unique one
+// counts NULL as a value (NULLS NOT DISTINCT), the key orders it states,
 // the collations its keys state of their own (catalog.KeyCollationDifference)
 // and its predicate. Two predicates whose texts differ are judged by the
 // engine's answer canonicalise gathered; one it could not give is reported
@@ -837,6 +838,8 @@ func (p *planner) indexDifference(t schema.Table, lt catalog.Table, ix, li schem
 	}
 	if ix.Unique != li.Unique {
 		what = append(what, fmt.Sprintf("unique: live %t, declared %t", li.Unique, ix.Unique))
+	} else if ix.Unique && ix.NullsNotDistinct != li.NullsNotDistinct {
+		what = append(what, fmt.Sprintf("nulls not distinct: live %t, declared %t", li.NullsNotDistinct, ix.NullsNotDistinct))
 	}
 	if d, l := catalog.OrderDifference(ix, li); d != nil {
 		what = append(what, fmt.Sprintf("order: live %s, declared %s", strings.Join(l, ", "), strings.Join(d, ", ")))

@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -296,10 +297,10 @@ func firstRow(ctx context.Context, q sqlb.DBTX, query string, n int) ([]string, 
 	if err != nil {
 		return nil, false, err
 	}
-	values := make([]string, n)
+	read := make([]sql.NullString, n)
 	dest := make([]any, n)
-	for i := range values {
-		dest[i] = &values[i]
+	for i := range read {
+		dest[i] = &read[i]
 	}
 	found := rows.Next()
 	if found {
@@ -308,14 +309,33 @@ func firstRow(ctx context.Context, q sqlb.DBTX, query string, n int) ([]string, 
 	if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
 		return nil, false, err
 	}
+	values := make([]string, n)
+	for i, v := range read {
+		values[i] = v.String
+		if !v.Valid {
+			values[i] = nullValue
+		}
+	}
 	return values, found, nil
 }
 
-// quoteEach is values for a message, each quoted, comma-separated.
+// nullValue is how firstRow returns a NULL, which only a duplicate check of a
+// key that counts NULL as a value (NULLS NOT DISTINCT) selects, so quoteEach
+// writes it as NULL rather than as a value. It starts with the NUL
+// character, which Postgres, the one engine with such keys, refuses in text;
+// elsewhere a value that is exactly this string would only print as NULL in
+// a message.
+const nullValue = "\x00NULL"
+
+// quoteEach is values for a message, each quoted, comma-separated, a NULL
+// written NULL.
 func quoteEach(values []string) string {
 	quoted := make([]string, len(values))
 	for i, v := range values {
 		quoted[i] = fmt.Sprintf("%q", v)
+		if v == nullValue {
+			quoted[i] = "NULL"
+		}
 	}
 	return strings.Join(quoted, ", ")
 }

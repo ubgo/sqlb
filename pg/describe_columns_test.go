@@ -56,7 +56,7 @@ func TestDescribe_PostgresColumnClausesAndChecks(t *testing.T) {
 		{Name: "double_price", Type: schema.TypeBigInt, Nullable: true, Generated: schema.Generated{Expr: `("price" * 2)`, Stored: true}},
 		{Name: "triple_price", Type: schema.TypeBigInt, Nullable: true, Generated: schema.Generated{Expr: `("price" * 3)`}},
 		{Name: "name", Type: schema.TypeText, Collation: "C"},
-		{Name: "code", Type: schema.TypeText, Collation: "shop.ci"},
+		{Name: "code", Type: schema.TypeText, Collation: "shop.ci", CollationSchema: "shop"},
 	}
 	if !reflect.DeepEqual(got.Columns, want) {
 		t.Errorf("columns\ngot  %+v\nwant %+v", got.Columns, want)
