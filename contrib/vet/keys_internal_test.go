@@ -13,7 +13,8 @@ import (
 // TestCompareKeys_OrdersAndPredicates pins the index comparison on catalogue
 // literals: an unstated order is not judged, an unstated direction is
 // ascending, NULLS placement is judged only when the catalogue reports one,
-// and partial-ness and predicates follow the rule in catalog/predicate.go.
+// partial-ness and predicates follow the rule in catalog/predicate.go, and a
+// unique index's NULLS NOT DISTINCT must agree.
 func TestCompareKeys_OrdersAndPredicates(t *testing.T) {
 	// The comparers CompareKeys and CheckTables's SQLite branch use.
 	textOnly := catalog.PredicateComparer(catalog.PredicatesByText)
@@ -43,6 +44,9 @@ func TestCompareKeys_OrdersAndPredicates(t *testing.T) {
 		"same normal form":            {schema.Index{Columns: cols, Where: `"a" IS NULL`}, schema.Index{Columns: cols, Where: "(a IS NULL)"}, textOnly, "", false, ""},
 		"not compared without engine": {schema.Index{Columns: cols, Where: "a = 'x'"}, schema.Index{Columns: cols, Where: "(a = 'x'::text)"}, textOnly, FindingIndexPredicateNotCompared, true, "partial on both sides, not compared"},
 		"different on SQLite":         {schema.Index{Columns: cols, Where: "a = 'x'"}, schema.Index{Columns: cols, Where: "a = 'y'"}, textStrict, FindingIndexPredicate, false, "is WHERE a = 'x', the database's is WHERE a = 'y'"},
+		"nulls not distinct declared": {schema.Index{Columns: cols, Unique: true, NullsNotDistinct: true}, schema.Index{Columns: cols, Unique: true}, textOnly, FindingIndexNullsDistinct, false, "is NULLS NOT DISTINCT (two NULL keys collide), the database's is NULLS DISTINCT"},
+		"nulls not distinct live":     {schema.Index{Columns: cols, Unique: true}, schema.Index{Columns: cols, Unique: true, NullsNotDistinct: true}, textOnly, FindingIndexNullsDistinct, false, "is NULLS DISTINCT (NULL keys never collide), the database's is NULLS NOT DISTINCT"},
+		"nulls not distinct both":     {schema.Index{Columns: cols, Unique: true, NullsNotDistinct: true}, schema.Index{Columns: cols, Unique: true, NullsNotDistinct: true}, textOnly, "", false, ""},
 	} {
 		got := run(c.want, c.got, c.cmp)
 		if c.kind == "" {

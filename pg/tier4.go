@@ -319,12 +319,15 @@ func DropCollation(c Collation) *DropObjectStatement {
 
 // ColumnCollation gives a text column a declared collation, qualified by its
 // schema; ColumnCollate takes a built-in collation's name. It describes the
-// column's collation as schema.name, or the name alone when c has no schema.
+// column's collation as schema.name, or the name alone when c has no schema,
+// and the schema in CollationSchema, so a statement written from the
+// description writes the collation as two identifiers, "schema"."name",
+// even when its name holds a dot.
 func ColumnCollation[T collatable](col sqlb.Expr[T], c Collation) ddl.ColumnClause[Dialect] {
 	return ddl.NewDescribedColumnClause[Dialect](colRankCollate, col, ddl.PartAfterType, func(a *sqlb.Args) string {
 		return kwCollate + " " + qualified(a.Dialect(), c.Schema, c.Name)
 	}, func(sc *schema.Column, _ *sqlb.Args) {
-		sc.Collation = c.Name
+		sc.Collation, sc.CollationSchema = c.Name, c.Schema
 		if c.Schema != "" {
 			sc.Collation = c.Schema + "." + c.Name
 		}

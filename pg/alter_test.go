@@ -36,6 +36,41 @@ func TestAlter_ColumnActionsGroupUnderOneStatement(t *testing.T) {
 	}
 }
 
+// TestAlter_TypeChangeWritesAQualifiedCollationAsTwoIdentifiers renders
+// SET DATA TYPE with a collation in a schema of its own, Collation, as
+// "schema"."name", a name holding a dot staying one identifier, and with
+// Collate as one identifier, which Postgres finds through the search path. A
+// collation with a schema and no name fails Build, and neither method writes
+// to its receiver. Written as one quoted identifier, "schema.name" is a
+// collation Postgres does not have (42704), which is how contrib/migrate's
+// collation change failed until 2026-12-12.
+func TestAlter_TypeChangeWritesAQualifiedCollationAsTwoIdentifiers(t *testing.T) {
+	typ := ddl.RawType[string]("varchar(80)")
+	for _, c := range []struct {
+		clause pg.AlterTypeClause[string]
+		want   string
+	}{
+		{pg.AlterType(tEmail, typ).Collation(pg.Collation{Schema: "app", Name: "ci"}), `COLLATE "app"."ci"`},
+		{pg.AlterType(tEmail, typ).Collation(pg.Collation{Schema: "app", Name: "en_US.utf8"}), `COLLATE "app"."en_US.utf8"`},
+		{pg.AlterType(tEmail, typ).Collation(pg.Collation{Name: "en_US.utf8"}), `COLLATE "en_US.utf8"`},
+		{pg.AlterType(tEmail, typ).Collate("en_US.utf8"), `COLLATE "en_US.utf8"`},
+	} {
+		got := build(t)(pg.AlterTable(tUsers).Clause(c.clause).Build())
+		if want := `ALTER TABLE "auth"."users" ALTER COLUMN "email" SET DATA TYPE varchar(80) ` + c.want; got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	}
+	if _, err := pg.AlterTable(tUsers).Clause(pg.AlterType(tEmail, typ).Collation(pg.Collation{Schema: "app"})).Build(); !errors.Is(err, pg.ErrEmptyName) {
+		t.Fatalf("a collation with a schema and no name: %v, want ErrEmptyName", err)
+	}
+	base := pg.AlterType(tEmail, typ)
+	_ = base.Collation(pg.Collation{Schema: "app", Name: "ci"})
+	_ = base.Collate("C")
+	if got := build(t)(pg.AlterTable(tUsers).Clause(base).Build()); strings.Contains(got, "COLLATE") {
+		t.Fatalf("Collation or Collate wrote to its receiver: %s", got)
+	}
+}
+
 // TestAlter_ConstraintsAndTheTable renders the constraint and table actions,
 // with each standalone form in a statement of its own.
 func TestAlter_ConstraintsAndTheTable(t *testing.T) {

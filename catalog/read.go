@@ -295,7 +295,10 @@ const (
 	// Postgres 17 and 18: pg_get_indexdef prints COLLATE for exactly those
 	// keys, and a key that states none follows its column when the column's
 	// collation changes), written qualified with whether the search path
-	// finds it, and every other key empty.
+	// finds it, and every other key empty. After it comes whether a unique
+	// index is NULLS NOT DISTINCT, read through to_jsonb because the column
+	// is Postgres 15's and a missing one must read false on an older server,
+	// not fail the whole read.
 	pgIndexQuery = `SELECT n.nspname, c.relname, i.indisprimary, i.indisunique,
 			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
 				FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
@@ -314,7 +317,8 @@ const (
 				LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
 				LEFT JOIN pg_collation ko ON ko.oid = k.coll
 				LEFT JOIN pg_namespace kn ON kn.oid = ko.collnamespace
-				WHERE k.ord <= i.indnkeyatts)
+				WHERE k.ord <= i.indnkeyatts),
+			COALESCE((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false)
 		FROM pg_index i
 		JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_class x ON x.oid = i.indexrelid
@@ -444,9 +448,9 @@ func readPostgresObjects(ctx context.Context, q Querier, d render.Dialect, ts []
 func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []any, b *snapshotBuilder) error {
 	return eachRow(ctx, q, fmt.Sprintf(pgIndexQuery, filter), args, func(rows *sql.Rows) error {
 		var sch, table, name string
-		var primary, unique, expr, valid, ready bool
+		var primary, unique, expr, valid, ready, nullsNotDistinct bool
 		var cols, opts, pred, colls sql.NullString
-		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred, &expr, &valid, &ready, &colls); err != nil {
+		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred, &expr, &valid, &ready, &colls, &nullsNotDistinct); err != nil {
 			return err
 		}
 		t := b.table(sch, table)
@@ -468,7 +472,8 @@ func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []a
 		if err != nil {
 			return fmt.Errorf("sqlb/catalog: index %s: %w", name, err)
 		}
-		t.Indexes = append(t.Indexes, schema.Index{Name: name, Columns: splitCols(cols), Unique: unique, Orders: orders, Collations: collations, Where: pred.String})
+		t.Indexes = append(t.Indexes, schema.Index{Name: name, Columns: splitCols(cols), Unique: unique, Orders: orders, Collations: collations, Where: pred.String,
+			NullsNotDistinct: unique && nullsNotDistinct})
 		return nil
 	})
 }

@@ -117,8 +117,7 @@ func freshShopDB(t *testing.T, e autoEngine, db *sql.DB, prefix string, drop ...
 // MySQL's.
 func shopCollations(t *testing.T, e autoEngine, db *sql.DB, prefix string) string {
 	t.Helper()
-	switch e.name {
-	case render.DialectPostgres:
+	if e.name == render.DialectPostgres {
 		q := func(table, column string) string {
 			return scalarOf(t, db, "SELECT coalesce(collation_name, 'default') FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '"+table+"' AND column_name = '"+column+"'")
 		}

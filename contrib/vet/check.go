@@ -53,6 +53,11 @@ const (
 	// ignores case in one and not the other enforces something else. An
 	// error.
 	FindingKeyCollation FindingKind = "key-collation"
+	// FindingIndexNullsDistinct: a unique index counts NULL as a value
+	// (Postgres NULLS NOT DISTINCT) on one side and not on the other, so one
+	// accepts two rows with a NULL in the same place of their keys and the
+	// other refuses them. An error.
+	FindingIndexNullsDistinct FindingKind = "index-nulls-distinct"
 )
 
 // Failing reports whether any finding is an error rather than a warning,

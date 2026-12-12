@@ -13,10 +13,33 @@ import (
 // predicate kept, and one duplicated key at most.
 func TestDuplicatesQuery_SkipsNullKeysAndKeepsThePredicate(t *testing.T) {
 	ix := schema.Index{Name: "widgets_sku", Unique: true, Columns: []string{"sku", "color"}, Where: "qty > 0"}
-	got := keyGroupQuery(pg.Dialect{}, `"acme"."widgets"`, ix.Columns, make([]string, len(ix.Columns)), ix.Where)
+	got := keyGroupQuery(pg.Dialect{}, `"acme"."widgets"`, ix.Columns, make([]string, len(ix.Columns)), ix.Where, false)
 	want := `SELECT CAST("sku" AS text) COLLATE "C", CAST("color" AS text) COLLATE "C", CAST(count(*) AS text) FROM "acme"."widgets" WHERE "sku" IS NOT NULL AND "color" IS NOT NULL AND (qty > 0) GROUP BY "sku", "color" HAVING count(*) > 1 LIMIT 1`
 	if got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestDuplicatesQuery_CountsNullKeysForNullsNotDistinct pins the query of a
+// key that counts NULL as a value (NULLS NOT DISTINCT): no IS NOT NULL
+// filter, so GROUP BY puts NULLs in the same places in one group, as the
+// index does, a partial index's predicate still kept, and no WHERE at all
+// when there is nothing to filter; quoteEach writes a NULL firstRow read as
+// NULL, not as a value.
+func TestDuplicatesQuery_CountsNullKeysForNullsNotDistinct(t *testing.T) {
+	cols := []string{"sku", "color"}
+	got := keyGroupQuery(pg.Dialect{}, `"widgets"`, cols, make([]string, 2), "qty > 0", true)
+	want := `SELECT CAST("sku" AS text) COLLATE "C", CAST("color" AS text) COLLATE "C", CAST(count(*) AS text) FROM "widgets" WHERE (qty > 0) GROUP BY "sku", "color" HAVING count(*) > 1 LIMIT 1`
+	if got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	got = keyGroupQuery(pg.Dialect{}, `"widgets"`, cols, make([]string, 2), "", true)
+	want = `SELECT CAST("sku" AS text) COLLATE "C", CAST("color" AS text) COLLATE "C", CAST(count(*) AS text) FROM "widgets" GROUP BY "sku", "color" HAVING count(*) > 1 LIMIT 1`
+	if got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	if got := quoteEach([]string{"a", nullValue}); got != `"a", NULL` {
+		t.Fatalf("quoteEach wrote %s", got)
 	}
 }
 
@@ -27,7 +50,7 @@ func TestDuplicatesQuery_SkipsNullKeysAndKeepsThePredicate(t *testing.T) {
 // back as the two keys and the count.
 func TestDuplicatesQuery_GroupsAKeyUnderItsOwnCollation(t *testing.T) {
 	collated := []string{`"label" COLLATE "und-ci"`, ""}
-	got := keyGroupQuery(pg.Dialect{}, `"tags"`, []string{"label", "tenant"}, collated, "")
+	got := keyGroupQuery(pg.Dialect{}, `"tags"`, []string{"label", "tenant"}, collated, "", false)
 	want := `SELECT CAST(min("label") AS text) COLLATE "C", CAST(max("label") AS text) COLLATE "C", CAST("tenant" AS text) COLLATE "C", CAST(count(*) AS text) FROM "tags" WHERE "label" IS NOT NULL AND "tenant" IS NOT NULL GROUP BY "label" COLLATE "und-ci", "tenant" HAVING count(*) > 1 LIMIT 1`
 	if got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)

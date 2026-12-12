@@ -101,6 +101,7 @@ A default is compared by what it means, because no two engines print one alike: 
 | a unique index the DDL declares is not unique in the database | error |
 | an index whose description states `Orders` sorts a key in another direction, or puts NULLs elsewhere, in the database (`Kind` `FindingIndexOrder`) | error |
 | a key of an index, or a part of the primary key, compares under another collation of its own than the description states (`pg.IndexKey(c).Collate`, `sqlite.IndexKey(c).Collate`, `sqlite.Key(c).Collate`), a key stating none comparing as its column does (`Kind` `FindingKeyCollation`) | error |
+| a unique index counts NULL as a value (Postgres `NULLS NOT DISTINCT`, `pg.CreateIndexReady.NullsNotDistinct`, `pg.UniqueClause.NullsNotDistinct`) on one side and not on the other, so one side accepts two rows with a NULL in the same place of their keys and the other refuses them (`Kind` `FindingIndexNullsDistinct`) | error |
 | an index is partial on one side only, or its two predicates are different (`Kind` `FindingIndexPredicate`) | error |
 | an index is partial on both sides and the predicates could not be compared (`Kind` `FindingIndexPredicateNotCompared`) | warning |
 | a foreign key the DDL declares is not in the database, references another table or columns, or has another ON DELETE or ON UPDATE | error |

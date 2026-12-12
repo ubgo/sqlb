@@ -94,6 +94,9 @@ func keyCatalogueOf(snap catalog.Snapshot) KeyCatalogue {
 //     FindingKeyCollation otherwise (catalog.KeyCollationDifference): a key
 //     stating none compares as its column does, so one stating its
 //     column's own collation is the same;
+//   - a unique index must count NULL as a value on both sides or on
+//     neither (schema.Index.NullsNotDistinct, Postgres NULLS NOT
+//     DISTINCT), FindingIndexNullsDistinct otherwise;
 //   - an index the DDL declares partial must be partial in the database and
 //     the reverse, and two predicates must be the same, FindingIndexPredicate
 //     otherwise. CompareKeys has no database to ask, so predicates whose
@@ -156,6 +159,9 @@ func compareKeys(tables []schema.Table, keys KeyCatalogue, samePredicate catalog
 				}
 				if d, l := catalog.KeyCollationDifference(want.Columns, want.Collations, g.Collations, live); d != nil {
 					typed(pos, FindingKeyCollation, fmt.Sprintf("the DDL's %s has the keys %s, the database's %s", indexWord(want), strings.Join(d, ", "), strings.Join(l, ", ")), false)
+				}
+				if want.Unique && g.Unique && want.NullsNotDistinct != g.NullsNotDistinct {
+					typed(pos, FindingIndexNullsDistinct, fmt.Sprintf("the DDL's %s is %s, the database's is %s", indexWord(want), nullsText(want.NullsNotDistinct), nullsText(g.NullsNotDistinct)), false)
 				}
 				switch {
 				case want.Where != "" && g.Where == "":
@@ -334,4 +340,12 @@ func predicatesOn(ctx context.Context, db *sql.DB, d render.Dialect) catalog.Pre
 		}
 		return m, why
 	}
+}
+
+// nullsText is how a unique index treats NULL keys, for a message.
+func nullsText(notDistinct bool) string {
+	if notDistinct {
+		return "NULLS NOT DISTINCT (two NULL keys collide)"
+	}
+	return "NULLS DISTINCT (NULL keys never collide)"
 }
