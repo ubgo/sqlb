@@ -167,6 +167,12 @@ A declaration and the catalogue spell one collation differently. `pg.ColumnColla
 has := catalog.CollationIs(declared.Collation, live, table) // live a catalog.Column of table, a catalog.Table
 ```
 
+```go
+same := catalog.SameDeclaredCollation(render.DialectPostgres, "public", a, b) // a and b are schema.Column declarations
+```
+
+`SameDeclaredCollation` compares two declarations, where neither side was read: the question a migration asks of two columns a foreign key joins before it changes them together. On Postgres a collation is an identifier, its name case-sensitive and its schema the one `schema.Column.CollationSchema` names, the text never split at a dot; a bare name is resolved as Postgres resolves it, to `pg_catalog`, which the search path searches first, or else the default schema given (the connection's `current_schema()`), so a bare `widgets_ci` is `public.widgets_ci` and a bare `C` is `pg_catalog.C`. A collation the search path finds only in a later schema of it reads as a different one from its qualified spelling, the safe reading, and so does `public.C` beside a bare `C`, which finds `pg_catalog.C`. MySQL's and SQLite's names are compared without case, `utf8` read as `utf8mb3`. Empty equals only empty: on MySQL resolve it to the table's collation first.
+
 `CollationIs` is the question a check of a live database asks of every column, and it does judge an empty declaration: a declared collation is compared by `SameCollation`, and an empty one means the collation a column that states none takes, so the column has it unless `HasStatedCollation` says its collation is one only a definition or a hand change gives. A column made `COLLATE "C"` by hand while its definition states none is not the column the definition describes, though `SameCollation` calls it the same. `contrib/migrate`'s planner and data checks and `contrib/vet`'s `CheckTables` both ask it, so a plan and a vet run read a collation alike.
 
 Three more comparers judge what a declaration leaves unstated or states at the table:

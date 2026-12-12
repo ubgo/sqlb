@@ -83,7 +83,7 @@ type collationDecision struct {
 // one lc of lt, at path cp, as the top of this file says.
 func (p *planner) decideCollation(lt catalog.Table, c schema.Column, lc catalog.Column, cp string) collationDecision {
 	declared := c.Collation
-	if collationIs(declared, lc, lt) {
+	if p.declaredCollationIs(c, lc, lt) {
 		return collationDecision{}
 	}
 	undeclared := fmt.Sprintf("collation: live %s, declared none (a column that states none has the %s); state it with ColumnCollate to have it compared, or change the column", lc.Collation, defaultCollationText(p.engine, lt))
@@ -326,4 +326,53 @@ func (p *planner) createAfterCollationChanges(made []createdTable) {
 	}
 	kept = append(kept, tail...)
 	p.changes = kept
+}
+
+// collationVisible is whether the search path finds the Postgres collation c
+// declares in a schema by its bare name, as catalog.Read reports it of a
+// column it reads (Column.CollationVisible), resolved as
+// catalog.SameDeclaredCollation resolves a bare name: a collation of
+// pg_catalog or of the default schema. It is what makes a column described
+// from a declaration (a versioned plan, which reads no database) compare as
+// a read one does, so a column declared "public.ci" and declared bare "ci"
+// since are one collation in both modes. False for a collation declared bare
+// and on MySQL and SQLite, whose collations have no schema.
+func collationVisible(engine, defaultSchema string, c schema.Column) bool {
+	return engine == render.DialectPostgres && c.CollationSchema != "" && c.Collation != "" &&
+		(c.CollationSchema == defaultSchema || c.CollationSchema == pgCatalogSchema)
+}
+
+// pgCatalogSchema is the schema of Postgres's built-in objects, which the
+// search path searches first unless it names it later.
+const pgCatalogSchema = "pg_catalog"
+
+// declaredCollationIs reports whether the live column lc of lt has the
+// collation the declaration c states, empty for the default: collationIs,
+// and, for a column described rather than read, the same question asked the
+// other way, the description's text as the declaration and c as a column
+// read (collationVisible). A versioned plan describes each column from the
+// declaration its files last recorded, a bare "ci" as the text "ci", which
+// collationIs, written for a catalogue's qualified names, judges different
+// from a declaration "public.ci"; the reverse reading finds them one. On a
+// column a catalogue read the second question changes nothing: a read
+// collation is always qualified, so it equals c's text only when collationIs
+// already said so.
+func (p *planner) declaredCollationIs(c schema.Column, lc catalog.Column, lt catalog.Table) bool {
+	if collationIs(c.Collation, lc, lt) {
+		return true
+	}
+	return c.Collation != "" && lc.Collation != "" &&
+		catalog.SameCollation(lc.Collation, catalog.Column{Collation: c.Collation, CollationVisible: collationVisible(p.engine, p.live.DefaultSchema, c)})
+}
+
+// sameLiveCollation reports whether two columns, each read or described,
+// have one collation: catalog.SameCollation asked both ways, so a read
+// column's qualified name and a described column's bare one meet, and
+// Postgres's names are compared with their case. Two columns with none are
+// alike; one with none is not like one with some.
+func sameLiveCollation(a, b catalog.Column) bool {
+	if a.Collation == "" || b.Collation == "" {
+		return a.Collation == b.Collation
+	}
+	return catalog.SameCollation(a.Collation, b) || catalog.SameCollation(b.Collation, a)
 }

@@ -54,10 +54,34 @@ func LikeEscape(e sqlb.Expr[string], pattern, escape string) sqlb.Predicate {
 	})
 }
 
-// Collate renders e COLLATE "name".
+// Collate renders e COLLATE "name", comparing or sorting e under the
+// collation the search path finds by that name. An empty name fails Build
+// with ErrEmptyName, where it rendered COLLATE "", which Postgres refuses as
+// a zero-length identifier. A collation in a schema the search path does not
+// name is [CollateWith]'s.
 func Collate(e sqlb.Expr[string], collation string) sqlb.Expr[string] {
+	return CollateWith(e, Collation{Name: collation})
+}
+
+// CollateWith renders e COLLATE "schema"."name", or e COLLATE "name" for a
+// Collation with no schema: the query operator for a collation qualified by
+// its schema, as IndexKeyElem.Collation and AlterTypeClause.Collation are
+// for an index key and a column. A library that creates its own collation in
+// its own schema (CreateCollation with a Collation{Schema: "acme"}) and
+// declares a column with it through ColumnCollation compares and sorts
+// under it in a query with this, without the application putting that
+// schema on its search path; Collate("acme.ci") is one identifier with a
+// dot, a collation that does not exist. The schema and the name are each
+// quoted, never split from one text, since a collation's own name may hold
+// a dot (the libc "en_US.utf8"). An empty name fails Build with
+// ErrEmptyName.
+func CollateWith(e sqlb.Expr[string], c Collation) sqlb.Expr[string] {
 	return expr[string](constructOps, func(a *sqlb.Args) string {
-		return e.SQL(a) + " COLLATE " + a.Dialect().QuoteIdent(collation)
+		if c.Name == "" {
+			a.Fail(ErrEmptyName)
+			return ""
+		}
+		return e.SQL(a) + " COLLATE " + qualified(a.Dialect(), c.Schema, c.Name)
 	})
 }
 

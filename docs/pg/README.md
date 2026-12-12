@@ -24,6 +24,7 @@ That ratio is the universality rule working rather than a problem. A construct l
 - [Locking](#locking)
 - [Writes beyond INSERT](#writes-beyond-insert)
 - [Dates and times](#dates-and-times)
+- [Comparing under a collation](#comparing-under-a-collation)
 - [Everything fails closed](#everything-fails-closed)
 - [Building your own helper](#building-your-own-helper)
 - [Extension sub-packages](#extension-sub-packages)
@@ -252,6 +253,15 @@ pg.Extract(pg.FieldYear, PostMadeAt)     // extract(year FROM "p"."made_at")
 The field goes into the SQL text as a keyword while the time zone is bound, because Postgres accepts a parameter in one position and not the other. That asymmetry is the reason `DateField` is a closed type and the zone is an ordinary string.
 
 `DateField` is a named type with all seventeen fields, for the same reason `Bounds` is: `'moth'` is not a syntax error in most of these, it is a runtime one.
+
+## Comparing under a collation
+
+```go
+pg.Collate(PostTitle, "C")                                         // "p"."title" COLLATE "C"
+pg.CollateWith(PostTitle, pg.Collation{Schema: "acme", Name: "ci"}) // "p"."title" COLLATE "acme"."ci"
+```
+
+`Collate` names a collation the search path finds, as one identifier. `CollateWith` takes a `pg.Collation`, the value `pg.CreateCollation` creates and `pg.ColumnCollation` declares a column with, and writes a schema-qualified one as two identifiers. Use it when a library creates its own collation in its own schema: the application need not put that schema on its search path, and `pg.Collate(PostTitle, "acme.ci")` would be one identifier holding a dot, a collation Postgres does not have (42704). The schema and the name are quoted separately and never split from one text, since a collation's own name may hold a dot (the libc `en_US.utf8`). Both fail `Build` with `pg.ErrEmptyName` on an empty name. `contrib/driver-pgx` compares an email under a case-insensitive collation in a schema of its own on Postgres 17 and 18.
 
 ## Everything fails closed
 
@@ -1168,7 +1178,8 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.IsFalse` | e IS FALSE, which is true for false and not for NULL |
 | `pg.IsUnknown` | e IS UNKNOWN, true only for NULL |
 | `pg.LikeEscape` | LIKE $1 ESCAPE $2 so a literal % or _ can be matched |
-| `pg.Collate` | e COLLATE "name" |
+| `pg.Collate` | e COLLATE "name", comparing or sorting e under the collation the search path finds by that name |
+| `pg.CollateWith` | e COLLATE "schema"."name", or e COLLATE "name" for a Collation with no schema: the query operator for a collation qualified by its schema, as IndexKeyElem.Collation and AlterTypeClause.Collation are for an index key and a column |
 | `pg.ConcatOp` | (a \|\| b), the operator form |
 | `pg.Greatest` | greatest(a, b, ...), the largest argument, skipping NULLs |
 | `pg.Least` | least(a, b, ...), the smallest argument, skipping NULLs |
@@ -1710,6 +1721,6 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.UpdateFrom` | UPDATE .. |
 | `pg.DeleteUsing` | DELETE FROM t USING sources |
 
-985 exported names.
+986 exported names.
 
 <!-- END GENERATED REFERENCE -->

@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
 )
 
 // TestSameCollation_ComparesInOneForm pins engine fact 4 without a server: a
@@ -42,6 +44,51 @@ func TestSameCollation_ComparesInOneForm(t *testing.T) {
 	} {
 		if got := catalog.SameCollation(c.declared, c.live); got != c.want {
 			t.Errorf("SameCollation(%q, %+v) = %v, want %v", c.declared, c.live, got, c.want)
+		}
+	}
+}
+
+// TestSameDeclaredCollation_ComparesIdentifiers pins how two declarations'
+// collations are compared, the question a migration asks of two columns a
+// foreign key joins: on Postgres as identifiers, a bare name resolved to
+// pg_catalog or the default schema and never split at a dot, the name
+// case-sensitive; elsewhere by name without case. Until 2026-12-12 the
+// migration lower-cased both texts, so a bare "widgets_ci" and
+// "public.widgets_ci" were two collations and a Postgres column changed
+// alone, which Postgres 18 refuses for a nondeterministic one.
+func TestSameDeclaredCollation_ComparesIdentifiers(t *testing.T) {
+	bare := func(name string) schema.Column { return schema.Column{Collation: name} }
+	in := func(sch, name string) schema.Column {
+		return schema.Column{Collation: sch + "." + name, CollationSchema: sch}
+	}
+	for _, c := range []struct {
+		engine string
+		a, b   schema.Column
+		want   bool
+	}{
+		{render.DialectPostgres, bare(""), bare(""), true},
+		{render.DialectPostgres, bare(""), bare("widgets_ci"), false},
+		{render.DialectPostgres, bare("widgets_ci"), bare("widgets_ci"), true},
+		{render.DialectPostgres, bare("widgets_ci"), in("public", "widgets_ci"), true}, // the default schema
+		{render.DialectPostgres, in("public", "widgets_ci"), bare("widgets_ci"), true},
+		{render.DialectPostgres, bare("widgets_ci"), in("shop", "widgets_ci"), false}, // not the default schema
+		{render.DialectPostgres, in("shop", "widgets_ci"), in("shop", "widgets_ci"), true},
+		{render.DialectPostgres, in("shop", "widgets_ci"), in("other", "widgets_ci"), false},
+		{render.DialectPostgres, bare("C"), in("pg_catalog", "C"), true},                // searched first
+		{render.DialectPostgres, bare("Widgets_CI"), in("public", "widgets_ci"), false}, // names are case-sensitive
+		{render.DialectPostgres, bare("widgets_ci"), bare("WIDGETS_CI"), false},
+		{render.DialectPostgres, bare("public.widgets_ci"), in("public", "widgets_ci"), false}, // one identifier holding a dot
+		{render.DialectPostgres, bare("en_US.utf8"), in("pg_catalog", "en_US.utf8"), true},     // never split at the dot
+		{render.DialectPostgres, in("app", "ci.v1"), in("app", "ci.v1"), true},
+		{render.DialectPostgres, in("app", "ci.v1"), bare("ci.v1"), false},
+		{render.DialectMySQL, bare("utf8mb4_bin"), bare("UTF8MB4_BIN"), true},
+		{render.DialectMySQL, bare("utf8_bin"), bare("utf8mb3_bin"), true},
+		{render.DialectMySQL, bare("utf8_bin"), bare("utf8mb4_bin"), false},
+		{render.DialectSQLite, bare("NOCASE"), bare("nocase"), true},
+		{render.DialectSQLite, bare("NOCASE"), bare("RTRIM"), false},
+	} {
+		if got := catalog.SameDeclaredCollation(c.engine, "public", c.a, c.b); got != c.want {
+			t.Errorf("SameDeclaredCollation(%s, %+v, %+v) = %v, want %v", c.engine, c.a, c.b, got, c.want)
 		}
 	}
 }

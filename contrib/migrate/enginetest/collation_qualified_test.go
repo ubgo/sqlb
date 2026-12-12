@@ -43,11 +43,13 @@ func qcDB(t *testing.T) (autoEngine, *sql.DB) {
 	t.Helper()
 	e := autoEngines()[render.DialectPostgres]
 	db := e.open(t)
-	freshShopDB(t, e, db, "qc", "DROP TABLE IF EXISTS qc_widgets", "DROP SCHEMA IF EXISTS qc_colls CASCADE", `DROP COLLATION IF EXISTS "qc.bare"`)
+	freshShopDB(t, e, db, "qc", "DROP TABLE IF EXISTS qc_widgets", "DROP SCHEMA IF EXISTS qc_colls CASCADE", `DROP COLLATION IF EXISTS "qc.bare"`, `DROP COLLATION IF EXISTS qc_pub_ci`)
 	mustExec(t, db, "DROP TABLE IF EXISTS qc_widgets")
 	mustExec(t, db, "DROP SCHEMA IF EXISTS qc_colls CASCADE")
 	mustExec(t, db, `DROP COLLATION IF EXISTS "qc.bare"`)
+	mustExec(t, db, `DROP COLLATION IF EXISTS qc_pub_ci`)
 	mustExec(t, db, `CREATE COLLATION "qc.bare" (provider = icu, locale = 'und-u-ks-level2', deterministic = false)`)
+	mustExec(t, db, `CREATE COLLATION qc_pub_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)`)
 	mustExec(t, db, "CREATE SCHEMA qc_colls")
 	for name, locale := range qcCollations {
 		deterministic := "false"
@@ -76,17 +78,23 @@ func qcColl(name string) pg.Collation {
 // user_email VARCHAR(40) under orders) with the foreign key qc_orders_user
 // to it; each collation in qc_colls, none for "".
 func qcShop(gen int, users, orders string) migrate.Contribution {
+	return qcShopWith(gen, qcColl(users), qcColl(orders))
+}
+
+// qcShopWith is qcShop with each column's collation given as declared, none
+// for the zero Collation.
+func qcShopWith(gen int, users, orders pg.Collation) migrate.Contribution {
 	u, o := fkUsersT("qc"), fkOrdersT("qc")
 	uid, email := sqlb.Col[int64](u, "id"), sqlb.Col[string](u, "email")
 	oid, ref := sqlb.Col[int64](o, "id"), sqlb.Col[string](o, "user_email")
 	vc := ddl.RawType[string]("VARCHAR(40)")
 	uc := []ddl.TableClause[pg.Dialect]{pg.PrimaryKey(uid)}
 	oc := []ddl.TableClause[pg.Dialect]{pg.PrimaryKey(oid), pg.ForeignKey(ddl.TableConstraint{Table: o, Name: "qc_orders_user"}, pg.RefPair(ref, email))}
-	if users != "" {
-		uc = append(uc, pg.ColumnCollation(email, qcColl(users)))
+	if users.Name != "" {
+		uc = append(uc, pg.ColumnCollation(email, users))
 	}
-	if orders != "" {
-		oc = append(oc, pg.ColumnCollation(ref, qcColl(orders)))
+	if orders.Name != "" {
+		oc = append(oc, pg.ColumnCollation(ref, orders))
 	}
 	ut := pg.CreateTable(u).Columns([]ddl.ColumnSpec{ddl.Column(uid), ddl.Column(email).As(vc)}).Clause(uc...).
 		Index(pg.CreateIndex(pg.Index{Name: "qc_users_email"}, u).Unique().OnColumns(email))
@@ -248,4 +256,173 @@ func TestChangeAlterCollation_PostgresQualifiedCollationAlone(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestChangeAlterCollation_PostgresPartnerSpelledOtherwise changes the
+// collation of a column a foreign key joins, and of its partner with it, when
+// the two declarations spell one collation two ways: one qualified by its
+// schema, the other bare, which the search path resolves to the same
+// collation, in Auto and in versioned mode. The two columns are one change,
+// in one transaction, the key dropped and added again. Until 2026-12-12 the
+// planner compared the two declared texts lower-cased, judged "public.ci" and
+// "ci" two collations and changed each column alone: Postgres 17 accepted
+// that, two changes, and 18 refused the first one (42P21), since a key whose
+// sides differ where one is nondeterministic cannot be implemented.
+//
+//   - qc_pub_ci, nondeterministic, in the default schema: users declares it
+//     as public.qc_pub_ci, orders bare, then the reverse back to none and to
+//     it again;
+//   - "C", which pg_catalog holds and the search path searches first: users
+//     declares pg_catalog.C, orders bare C.
+func TestChangeAlterCollation_PostgresPartnerSpelledOtherwise(t *testing.T) {
+	pub := pg.Collation{Schema: "public", Name: "qc_pub_ci"}
+	bare := pg.Collation{Name: "qc_pub_ci"}
+	sysC := pg.Collation{Schema: "pg_catalog", Name: "C"}
+	bareC := pg.Collation{Name: "C"}
+	for _, c := range []struct {
+		name          string
+		users, orders pg.Collation
+		want          string
+		caseSensitive bool
+	}{
+		{"default schema, users qualified", pub, bare, "public.qc_pub_ci", false},
+		{"default schema, orders qualified", bare, pub, "public.qc_pub_ci", false},
+		{"pg_catalog", sysC, bareC, "pg_catalog.C", true},
+	} {
+		for _, versioned := range []bool{false, true} {
+			t.Run(c.name+"/"+map[bool]string{false: "auto", true: "versioned"}[versioned], func(t *testing.T) {
+				e, db := qcDB(t)
+				r := &qcRunner{t: t, db: db, cfg: autoConfig(e, "qc"), versioned: versioned, dir: migrate.Directory{Engine: migrate.Engine(e.name)}}
+				if err := r.run(qcShopWith(1, pg.Collation{}, pg.Collation{})); err != nil {
+					t.Fatal(err)
+				}
+				mustExec(t, db, "INSERT INTO qc_users (id, email) VALUES (1, 'alice@example.com')")
+				mustExec(t, db, "INSERT INTO qc_orders (id, user_email) VALUES (1, 'alice@example.com')")
+
+				next := qcShopWith(2, c.users, c.orders)
+				if !versioned {
+					changes, err := migrate.PlanDB(context.Background(), db, r.cfg, next)
+					if err != nil {
+						t.Fatalf("PlanDB: %v", err)
+					}
+					var kinds []migrate.ChangeKind
+					for _, ch := range changes {
+						kinds = append(kinds, ch.Kind)
+					}
+					if n := qcCollationChanges(kinds); n != 1 {
+						t.Fatalf("the plan holds %d collation changes, want the two columns in one: %v", n, changes)
+					}
+				}
+				if err := r.run(next); err != nil {
+					t.Fatalf("both columns to %s, spelled two ways: %v", c.want, err)
+				}
+				if versioned {
+					var kinds []migrate.ChangeKind
+					for _, op := range r.dir.Files[len(r.dir.Files)-1].Ops {
+						kinds = append(kinds, op.Kind)
+					}
+					if n := qcCollationChanges(kinds); n != 1 {
+						t.Fatalf("the file holds %d collation changes, want the two columns in one", n)
+					}
+				}
+				if u, o := qcCollationOf(t, db, "qc_users", "email"), qcCollationOf(t, db, "qc_orders", "user_email"); u != c.want || o != c.want {
+					t.Fatalf("the collations are %s/%s, want %s on both", u, o, c.want)
+				}
+				if !c.caseSensitive {
+					mustExec(t, db, "INSERT INTO qc_orders (id, user_email) VALUES (2, 'ALICE@example.com')")
+				}
+				if err := migrate.Check(context.Background(), db, r.cfg, next); err != nil {
+					t.Fatalf("after the change: %v", err)
+				}
+
+				// Both again, to qc_colls.ci: the partner's collation, as
+				// the plan reads or (versioned) describes it, is the planned
+				// column's spelled the other way, which is the collation the
+				// change starts from, not one changed outside the definitions.
+				third := qcShopWith(3, qcColl("ci"), qcColl("ci"))
+				if err := r.run(third); err != nil {
+					t.Fatalf("both columns on to qc_colls.ci: %v", err)
+				}
+				if u, o := qcCollationOf(t, db, "qc_users", "email"), qcCollationOf(t, db, "qc_orders", "user_email"); u != "qc_colls.ci" || o != "qc_colls.ci" {
+					t.Fatalf("the collations are %s/%s, want qc_colls.ci on both", u, o)
+				}
+				if err := migrate.Check(context.Background(), db, r.cfg, third); err != nil {
+					t.Fatalf("after the second change: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestChangeAlterCollation_PostgresRespelledIsNoChange declares a column's
+// collation one way and then another way that names the same collation, in
+// Auto and in versioned mode: bare and then qualified by the default schema,
+// the reverse, and "C" and then "pg_catalog.C". Nothing changes in either
+// mode, and the run records the new spelling. Until 2026-12-12 Auto planned
+// nothing, reading the column's qualified collation, while a versioned diff,
+// which reads no database and describes the column from the text its files
+// last declared, wrote a breaking alter collation change that rebuilt every
+// index on the column to give it the collation it had: the state did not
+// record a collation's schema, so the two spellings could not be told from
+// two collations.
+func TestChangeAlterCollation_PostgresRespelledIsNoChange(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		before, after pg.Collation
+		want          string
+	}{
+		{"bare, then qualified", pg.Collation{Name: "qc_pub_ci"}, pg.Collation{Schema: "public", Name: "qc_pub_ci"}, "public.qc_pub_ci"},
+		{"qualified, then bare", pg.Collation{Schema: "public", Name: "qc_pub_ci"}, pg.Collation{Name: "qc_pub_ci"}, "public.qc_pub_ci"},
+		{"C, then pg_catalog.C", pg.Collation{Name: "C"}, pg.Collation{Schema: "pg_catalog", Name: "C"}, "pg_catalog.C"},
+		{"pg_catalog.C, then C", pg.Collation{Schema: "pg_catalog", Name: "C"}, pg.Collation{Name: "C"}, "pg_catalog.C"},
+	} {
+		for _, versioned := range []bool{false, true} {
+			t.Run(c.name+"/"+map[bool]string{false: "auto", true: "versioned"}[versioned], func(t *testing.T) {
+				e, db := qcDB(t)
+				r := &qcRunner{t: t, db: db, cfg: autoConfig(e, "qc"), versioned: versioned, dir: migrate.Directory{Engine: migrate.Engine(e.name)}}
+				if err := r.run(qcShopWith(1, c.before, c.before)); err != nil {
+					t.Fatal(err)
+				}
+				next := qcShopWith(2, c.after, c.after)
+				var kinds []migrate.ChangeKind
+				if !versioned {
+					changes, err := migrate.PlanDB(context.Background(), db, r.cfg, next)
+					if err != nil {
+						t.Fatalf("PlanDB: %v", err)
+					}
+					for _, ch := range changes {
+						kinds = append(kinds, ch.Kind)
+					}
+				}
+				if err := r.run(next); err != nil {
+					t.Fatalf("respelled: %v", err)
+				}
+				if versioned {
+					for _, op := range r.dir.Files[len(r.dir.Files)-1].Ops {
+						kinds = append(kinds, op.Kind)
+					}
+				}
+				if n := qcCollationChanges(kinds); n != 0 {
+					t.Fatalf("respelling one collation planned %d collation changes, want none", n)
+				}
+				if u, o := qcCollationOf(t, db, "qc_users", "email"), qcCollationOf(t, db, "qc_orders", "user_email"); u != c.want || o != c.want {
+					t.Fatalf("the collations are %s/%s, want %s on both", u, o, c.want)
+				}
+				if err := migrate.Check(context.Background(), db, r.cfg, next); err != nil {
+					t.Fatalf("after the respelling: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// qcCollationChanges counts the collation changes among kinds.
+func qcCollationChanges(kinds []migrate.ChangeKind) int {
+	n := 0
+	for _, k := range kinds {
+		if k == migrate.ChangeAlterCollation {
+			n++
+		}
+	}
+	return n
 }

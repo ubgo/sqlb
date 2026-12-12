@@ -316,6 +316,8 @@ func columnField(c *schema.Column, field, value string) error {
 		}
 	case "collation":
 		c.Collation, err = strconv.Unquote(value)
+	case "collation_schema":
+		c.CollationSchema, err = strconv.Unquote(value)
 	default:
 		err = fmt.Errorf("a column field %q", field)
 	}

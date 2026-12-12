@@ -3,6 +3,9 @@ package catalog
 import (
 	"slices"
 	"strings"
+
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
 )
 
 // SameCollation reports whether the collation a declaration states, a
@@ -85,6 +88,73 @@ func CollationIs(declared string, live Column, table Table) bool {
 		return !HasStatedCollation(live, table)
 	}
 	return SameCollation(declared, live)
+}
+
+// SameDeclaredCollation reports whether two declarations, a and b, state one
+// collation: the question a migration asks of two columns a foreign key
+// joins, both declared, before it changes them together. Neither side is
+// read from a database, so neither is in the catalogue's qualified form, and
+// two spellings of one collation must be told apart from two collations.
+//
+// On Postgres a collation is an identifier: its name, case-sensitive as
+// written, since a declared one is always written quoted, and the schema
+// schema.Column.CollationSchema names, the text never split at a dot (the
+// libc "en_US.utf8" holds one of its own). A collation declared bare is the
+// one the search path finds, which is resolved as Postgres resolves it:
+// pg_catalog, searched first unless the search path names it later, and
+// otherwise defaultSchema, the connection's current_schema(), the first
+// schema of the search path that exists, so a bare "widgets_ci" and
+// "public.widgets_ci" are one collation where public is the default schema,
+// and a bare "C" is "pg_catalog.C". A collation the search path finds only
+// in a later schema of it is judged a different one from its qualified
+// spelling, which is the safe reading: the caller then treats the columns
+// as declaring different collations, as it did before this comparer. So is
+// the one case the rule reads wrongly, a collation of the default schema
+// with the name of one in pg_catalog ("public.C"), which the bare name does
+// not find.
+// MySQL's and SQLite's collations have no schema and their names no case,
+// so they are compared as [SameCollation] compares a live one with no
+// schema: without case, with MySQL's utf8 read as utf8mb3.
+//
+// Empty means the default, which only equals empty: on MySQL, where the
+// default is the table's, the caller resolves it to the table's collation
+// first, since the two columns may be in tables with different defaults.
+func SameDeclaredCollation(engine, defaultSchema string, a, b schema.Column) bool {
+	if a.Collation == "" || b.Collation == "" {
+		return a.Collation == b.Collation
+	}
+	if engine != render.DialectPostgres {
+		return strings.EqualFold(mysqlCharsetAlias(a.Collation), mysqlCharsetAlias(b.Collation))
+	}
+	as, an := declaredCollationParts(a)
+	bs, bn := declaredCollationParts(b)
+	switch {
+	case an != bn:
+		return false
+	case as == bs:
+		return true
+	case as == "":
+		return bs == pgCatalogSchema || bs == defaultSchema
+	case bs == "":
+		return as == pgCatalogSchema || as == defaultSchema
+	}
+	return false
+}
+
+// pgCatalogSchema is the schema of Postgres's built-in objects, which the
+// search path searches first unless it names it later.
+const pgCatalogSchema = "pg_catalog"
+
+// declaredCollationParts is the Postgres collation c declares as its schema,
+// empty for one declared bare, and its name: Collation with the schema
+// CollationSchema names cut off, never split at a dot.
+func declaredCollationParts(c schema.Column) (sch, name string) {
+	if c.CollationSchema != "" {
+		if n, ok := strings.CutPrefix(c.Collation, c.CollationSchema+"."); ok {
+			return c.CollationSchema, n
+		}
+	}
+	return "", c.Collation
 }
 
 // SameCharset reports whether the character set a declaration states, a

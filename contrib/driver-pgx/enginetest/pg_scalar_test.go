@@ -75,6 +75,7 @@ func TestPGConstructs_Text(t *testing.T) {
 	pred(t, db, "IsUnknown", pg.IsUnknown(mFlag))
 	pred(t, db, "LikeEscape", pg.LikeEscape(mBody, "%quick\\_%", "\\"))
 	expr(t, db, "Collate", pg.Collate(mBody, "C"))
+	expr(t, db, "CollateWith", pg.CollateWith(mBody, pg.Collation{Schema: "pg_catalog", Name: "C"}))
 	expr(t, db, "ConcatOp", pg.ConcatOp(mBody, mBody))
 	expr(t, db, "Greatest", pg.Greatest(mID, sqlb.Param[int64](5)))
 	expr(t, db, "Least", pg.Least(mID, sqlb.Param[int64](5)))

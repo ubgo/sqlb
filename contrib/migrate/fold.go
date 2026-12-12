@@ -561,7 +561,7 @@ func describedTable(engine, defaultSchema string, t schema.Table) catalog.Table 
 			// SQLite's catalogue does not list a generated column.
 			continue
 		}
-		lt.Columns = append(lt.Columns, describedColumn(engine, t, c))
+		lt.Columns = append(lt.Columns, describedColumn(engine, defaultSchema, t, c))
 	}
 	for _, fk := range t.ForeignKeys {
 		fk.Columns, fk.RefColumns = slices.Clone(fk.Columns), slices.Clone(fk.RefColumns)
@@ -575,7 +575,7 @@ func describedTable(engine, defaultSchema string, t schema.Table) catalog.Table 
 }
 
 // describedColumn is column c of t as the engine's catalogue reads it.
-func describedColumn(engine string, t schema.Table, c schema.Column) catalog.Column {
+func describedColumn(engine, defaultSchema string, t schema.Table, c schema.Column) catalog.Column {
 	spelling := declaredType(engine, c)
 	lc := catalog.Column{Name: c.Name, Type: spelling, ColumnType: spelling, Nullable: declaredNullable(engine, t, c)}
 	switch engine {
@@ -606,6 +606,7 @@ func describedColumn(engine string, t schema.Table, c schema.Column) catalog.Col
 		if engine == render.DialectSQLite && lc.Collation == "" {
 			lc.Collation = catalog.SQLiteDefaultCollation
 		}
+		lc.CollationVisible = collationVisible(engine, defaultSchema, c)
 	}
 	return lc
 }

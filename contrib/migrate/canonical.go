@@ -298,6 +298,7 @@ func writeColumn(e *encoder, path string, c schema.Column) {
 		e.line(path, "generated", generatedValue(c.Generated))
 	}
 	e.text(path, "collation", c.Collation)
+	e.text(path, "collation_schema", c.CollationSchema)
 }
 
 // generatedValue is a generated column's expression and storage as one

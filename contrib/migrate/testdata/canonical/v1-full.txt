@@ -45,6 +45,8 @@ schema "app" table "orders" column "note" nullable true
 schema "app" table "orders" column "note" default "'n/a'"
 schema "app" table "orders" column "note" raw "varchar(80)"
 schema "app" table "orders" column "note" comment "Shown as \"note\" in the caf\u00e9\t\\"
+schema "app" table "orders" column "note" collation "app.ci.v1"
+schema "app" table "orders" column "note" collation_schema "app"
 schema "app" table "orders" column "total" type "decimal"
 schema "app" table "orders" column "total" default "0"
 schema "app" table "orders" column "widget_id" type "bigint"

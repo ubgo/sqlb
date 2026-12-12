@@ -304,27 +304,42 @@ func (p *planner) catalogKey(qualified string) string {
 	return qualified
 }
 
-// resolvedCollation is the collation a column declaring declared has on the
-// table lt: declared, or the table's default on MySQL, compared without
-// case; "" for the default on another engine.
-func resolvedCollation(engine, declared string, lt catalog.Table) string {
-	if declared == "" && engine == render.DialectMySQL {
-		declared = lt.Collation
+// sameResolvedCollation reports whether the columns a, of the live table at,
+// and b, of bt, both declared, have one collation once their declarations
+// are applied: catalog.SameDeclaredCollation, a Postgres collation an
+// identifier whose bare name is resolved to pg_catalog or the run's default
+// schema, so a partner declared bare "ci" and a column declared "public.ci"
+// are one collation and change together. On MySQL a column declaring none
+// has its table's default, which is resolved first, since the two may be
+// in tables with different defaults; elsewhere none is the default and
+// equals only none. Until 2026-12-12 the two texts were compared lower-cased,
+// so the two spellings of one Postgres collation were judged two and the
+// column changed alone, which Postgres 18 refuses where the collation is
+// nondeterministic (42P21).
+func (p *planner) sameResolvedCollation(a schema.Column, at catalog.Table, b schema.Column, bt catalog.Table) bool {
+	if p.engine == render.DialectMySQL {
+		if a.Collation == "" {
+			a.Collation = at.Collation
+		}
+		if b.Collation == "" {
+			b.Collation = bt.Collation
+		}
 	}
-	return strings.ToLower(declared)
+	return catalog.SameDeclaredCollation(p.engine, p.live.DefaultSchema, a, b)
 }
 
 // partnerRefusal is why a group's column other than the one being planned
-// cannot change with it, to the collation the planned one is changed to
-// (resolved) from the one it has (from, the live column), or "" when it can: no owner of the run declares it, its
+// cannot change with it, to the collation the planned one, to of the live
+// table toTable, is declared with, from the one it has (from, the live
+// column), or "" when it can: no owner of the run declares it, its
 // declaration states another collation, or it differs from the live column
 // in more than its collation, which the change, restating it from its
 // declaration, would change too unchecked.
-func (p *planner) partnerRefusal(gc groupColumn, to string, from catalog.Column, why string) string {
+func (p *planner) partnerRefusal(gc groupColumn, to schema.Column, toTable catalog.Table, from catalog.Column, why string) string {
 	switch {
 	case gc.ot == nil:
 		return fmt.Sprintf("%s, which no owner of this run declares, so it cannot be changed with it (%s): declare it, or change the columns by hand", gc.columnName(), why)
-	case resolvedCollation(p.engine, gc.col.Collation, gc.lt) != to:
+	case !p.sameResolvedCollation(gc.col, gc.lt, to, toTable):
 		return fmt.Sprintf("%s, declared by %s with the collation %s (%s): declare the new collation on it too, so both change together", gc.columnName(), gc.owner, declaredCollation(gc.col.Collation), why)
 	}
 	var what []string
@@ -348,7 +363,7 @@ func (p *planner) partnerRefusal(gc groupColumn, to string, from catalog.Column,
 	if len(what) > 0 {
 		return fmt.Sprintf("%s, whose %s also differs from its declaration, which a change restating it with the new collation would change unchecked: change that first, in a run of its own", gc.columnName(), strings.Join(what, ", "))
 	}
-	if !collationIs(gc.col.Collation, gc.lc, gc.lt) && !strings.EqualFold(gc.lc.Collation, from.Collation) {
+	if !p.declaredCollationIs(gc.col, gc.lc, gc.lt) && !sameLiveCollation(gc.lc, from) {
 		return fmt.Sprintf("%s, whose collation is %s, neither the column's (%s) nor the new one, so it was changed outside the definitions: change it back by hand", gc.columnName(), gc.lc.Collation, from.Collation)
 	}
 	return ""
@@ -372,7 +387,6 @@ func (p *planner) mysqlPartners(t ownedTable, c schema.Column, cp string, cc *co
 	if p.groupsPlanned[g.id()] {
 		return &mysqlGroup{done: true}, true
 	}
-	to := resolvedCollation(p.engine, cc.to, g.columns[0].lt)
 	var refusals []string
 	mg := &mysqlGroup{id: g.id()}
 	for _, k := range g.keys {
@@ -385,7 +399,7 @@ func (p *planner) mysqlPartners(t ownedTable, c schema.Column, cp string, cc *co
 		if !gc.live {
 			continue
 		}
-		if r := p.partnerRefusal(gc, to, g.columns[0].lc, "MySQL refuses a foreign key whose two sides differ in collation, 3780"); r != "" {
+		if r := p.partnerRefusal(gc, c, g.columns[0].lt, g.columns[0].lc, "MySQL refuses a foreign key whose two sides differ in collation, 3780"); r != "" {
 			refusals = append(refusals, r)
 			continue
 		}
@@ -517,10 +531,9 @@ func (p *planner) postgresPartners(t ownedTable, lt catalog.Table, c schema.Colu
 		return true, nil
 	}
 	orphans := p.orphanChecks(g, g.columns[:1], cc.to)
-	to := resolvedCollation(p.engine, cc.to, lt)
 	var refusals []string
 	for _, gc := range g.columns[1:] {
-		if gc.live && (gc.ot == nil || resolvedCollation(p.engine, gc.col.Collation, gc.lt) != to) {
+		if gc.live && (gc.ot == nil || !p.sameResolvedCollation(gc.col, gc.lt, c, lt)) {
 			// A partner keeping its collation: the column changes alone,
 			// which Postgres 17 accepts and 18 refuses where a side is
 			// nondeterministic, rolling the change back.
@@ -539,7 +552,7 @@ func (p *planner) postgresPartners(t ownedTable, lt catalog.Table, c schema.Colu
 			continue
 		}
 		if i > 0 {
-			if r := p.partnerRefusal(gc, to, g.columns[0].lc, "Postgres 18 refuses a foreign key whose sides differ in collation where one is nondeterministic"); r != "" {
+			if r := p.partnerRefusal(gc, c, lt, g.columns[0].lc, "Postgres 18 refuses a foreign key whose sides differ in collation where one is nondeterministic"); r != "" {
 				refusals = append(refusals, r)
 				continue
 			}
