@@ -242,7 +242,9 @@ func indexWord(ix schema.Index) string {
 // followed by CompareKeys's, except that two partial-index predicates whose
 // texts differ are judged by the engine (on Postgres by its canonical text,
 // inside a transaction that is rolled back; on SQLite by the stored text)
-// instead of left not compared.
+// instead of left not compared, and then a table's default character set and
+// collation (MySQL's DEFAULT CHARSET and COLLATE table options) where the
+// DDL states them, which a Catalogue, keyed by column, has no place for.
 func CheckTables(ctx context.Context, db *sql.DB, dialect string, tables []schema.Table) ([]Finding, error) {
 	d, err := engineDialect(dialect)
 	if err != nil {
@@ -256,7 +258,33 @@ func CheckTables(ctx context.Context, db *sql.DB, dialect string, tables []schem
 	if err != nil {
 		return nil, err
 	}
-	return append(CompareTables(dialect, tables, catalogueOf(snap)), compareKeys(tables, keyCatalogueOf(snap), predicatesOn(ctx, db, d))...), nil
+	out := append(CompareTables(dialect, tables, catalogueOf(snap)), compareKeys(tables, keyCatalogueOf(snap), predicatesOn(ctx, db, d))...)
+	return append(out, compareTableDefaults(tables, snap)...), nil
+}
+
+// compareTableDefaults reports a table whose default character set or
+// collation, as the DDL states them, is not the database's, through
+// catalog.SameCharset and catalog.SameTableCollation: an error, since every
+// column added later, by a migration that states no collation, takes the
+// database's default rather than the one the DDL means. A default the DDL
+// does not state is not judged, and a table missing from the database is
+// CompareTables's finding.
+func compareTableDefaults(tables []schema.Table, snap catalog.Snapshot) []Finding {
+	var out []Finding
+	for _, t := range tables {
+		pos := CatalogueKey(t.Schema, t.Name)
+		got, ok := snap.Tables[pos]
+		if !ok {
+			continue
+		}
+		if !catalog.SameCharset(t.Charset, got) {
+			out = append(out, Finding{Pos: pos, Analyzer: schemaAnalyzer, Message: fmt.Sprintf("the DDL's default charset is %s, the database's is %s", t.Charset, got.Charset)})
+		}
+		if !catalog.SameTableCollation(t.Collation, got) {
+			out = append(out, Finding{Pos: pos, Analyzer: schemaAnalyzer, Message: fmt.Sprintf("the DDL's default collation is %s, the database's is %s", t.Collation, got.Collation)})
+		}
+	}
+	return out
 }
 
 // predicatesOn is the predicate comparer CheckTables uses. On Postgres

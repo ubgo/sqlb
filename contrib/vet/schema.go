@@ -1,6 +1,7 @@
 package vet
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -100,6 +101,17 @@ type CatalogueColumn struct {
 	// varchar(255) where Type is varchar; empty on SQLite, whose Type is the
 	// declaration and already carries it.
 	ColumnType string
+	// Collation and CollationVisible are catalog.Column's: the collation the
+	// column has, empty for a type that takes none, qualified on Postgres
+	// ("pg_catalog.default" for the database's default), and whether Postgres
+	// finds it by its bare name. TableCollation is the collation a column of
+	// this table that states none takes where the catalogue reads one per
+	// table, catalog.Table's Collation: MySQL's table default, BINARY on
+	// SQLite, empty on Postgres, whose default is the database's. Compare
+	// with CompareTables, never by string: see catalog.CollationIs.
+	Collation        string
+	CollationVisible bool
+	TableCollation   string
 }
 
 // Declarations finds every expr.Col[T] and sqlb.Col[T] call in the packages
@@ -291,7 +303,8 @@ func catalogueOf(snap catalog.Snapshot) Catalogue {
 	cat := Catalogue{}
 	for _, t := range snap.Tables {
 		for _, c := range t.Columns {
-			col := CatalogueColumn{Type: c.Type, Nullable: c.Nullable, Default: c.Default, ColumnType: c.ColumnType}
+			col := CatalogueColumn{Type: c.Type, Nullable: c.Nullable, Default: c.Default, ColumnType: c.ColumnType,
+				Collation: c.Collation, CollationVisible: c.CollationVisible, TableCollation: t.Collation}
 			cat.add(t.Schema, t.Name, c.Name, col, t.Schema == snap.DefaultSchema)
 		}
 	}
@@ -499,9 +512,10 @@ func Schema(ctx context.Context, db *sql.DB, dialect, dir string, patterns ...st
 // creates", and unlike Compare it reads the DDL rather than the Col[T]
 // declarations, so it sees nullability and the declared SQL type.
 //
-// A column declared with a Raw spelling, an enum or a domain or a citext, is
-// checked for existence and nullability only: the catalogue spells such types
-// its own way, and matching the spelling would be a guess. A column the
+// A column declared with a Raw spelling, an enum or a domain or a citext, has
+// its type left uncompared: the catalogue spells such types its own way, and
+// matching the spelling would be a guess; its existence, nullability, default
+// and collation are compared as any column's. A column the
 // database has and the DDL does not is a warning, as in Compare. Each finding
 // is positioned at "table.column", or "schema.table.column" for a table with
 // a schema, since a description has no source line. A column wrong in both
@@ -509,7 +523,14 @@ func Schema(ctx context.Context, db *sql.DB, dialect, dir string, patterns ...st
 // meaning, as catalog.CompareDefault describes: a default on one side only,
 // or two literals that differ, is an error, and two expressions that still
 // differ once normalised are a warning, since the engine reprints an
-// expression in a form nobody documents. Keys, indexes and foreign keys are CompareKeys's.
+// expression in a form nobody documents. A collation is compared by meaning,
+// as catalog.CollationIs describes: a collation the DDL states that the
+// column does not have is an error, whatever the spelling (bare or
+// qualified on Postgres, any case and utf8 for utf8mb3 on MySQL); a
+// collation the column has that only a definition or a hand change gives it,
+// where the DDL states none, is a warning, because the DDL may simply not
+// say what it relies on, which is how contrib/migrate reports the same
+// drift. Keys, indexes and foreign keys are CompareKeys's.
 func CompareTables(dialect string, tables []schema.Table, cat Catalogue) []Finding {
 	var out []Finding
 	finding := func(pos, msg string, warn bool) {
@@ -543,6 +564,9 @@ func CompareTables(dialect string, tables []schema.Table, cat Catalogue) []Findi
 			if c.Raw == "" && c.Type != "" && !typeIs(dialect, got, c.Type) {
 				finding(pos, fmt.Sprintf("the DDL says %s, the database has %s", c.Type, got.Type), false)
 			}
+			if msg, warn, differ := collationDifference(dialect, t, c, got); differ {
+				finding(pos, msg, warn)
+			}
 			switch catalog.CompareDefault(c, got.Default) {
 			case catalog.DefaultsDiffer:
 				finding(pos, fmt.Sprintf("the DDL's default is %s, the database's is %s", describeDefault(c.Default), describeDefault(deref(got.Default))), false)
@@ -563,6 +587,47 @@ func CompareTables(dialect string, tables []schema.Table, cat Catalogue) []Findi
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Pos < out[j].Pos })
 	return out
+}
+
+// collationDifference describes how the collation of column c of table t
+// differs from the one the DDL declares, through catalog.CollationIs, and
+// whether that is only a warning: a collation the DDL states and the column
+// lacks is an error, one the column has and the DDL states none of is a
+// warning. A column that states none is held to the table's default as the
+// DDL states it (MySQL's TableCollate), else as the database has it, so a
+// table whose default drifted is reported once, by CheckTables at the table,
+// and not again on every column that kept the declared default.
+func collationDifference(dialect string, t schema.Table, c schema.Column, got CatalogueColumn) (msg string, warn, differ bool) {
+	live := catalog.Column{Collation: got.Collation, CollationVisible: got.CollationVisible}
+	table := catalog.Table{Collation: cmp.Or(t.Collation, got.TableCollation)}
+	if catalog.CollationIs(c.Collation, live, table) {
+		return "", false, false
+	}
+	if c.Collation == "" {
+		return fmt.Sprintf("the database's collation is %s and the DDL states none (a column that states none has %s); state it with ColumnCollate to have it compared, or change the column",
+			got.Collation, defaultCollation(dialect, table.Collation)), true, true
+	}
+	have := "none"
+	switch {
+	case got.Collation == "":
+	case catalog.HasStatedCollation(live, table):
+		have = got.Collation
+	default:
+		have = got.Collation + ", " + defaultCollation(dialect, table.Collation)
+	}
+	return fmt.Sprintf("the DDL's collation is %s, the database's is %s", c.Collation, have), false, true
+}
+
+// defaultCollation names, for a message, the collation a column that states
+// none takes on the engine.
+func defaultCollation(dialect, tableCollation string) string {
+	switch dialect {
+	case render.DialectMySQL:
+		return "the table's default, " + tableCollation
+	case render.DialectSQLite:
+		return "the default, " + catalog.SQLiteDefaultCollation
+	}
+	return "the database's default"
 }
 
 func deref(s *string) string {
