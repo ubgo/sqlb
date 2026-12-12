@@ -4,22 +4,50 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Changed
+
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.16 and `contrib/vet` v0.1.6**, the newest releases (it required the root v0.1.11 and `contrib/vet` v0.1.5, without the collation checks).
+
+## [contrib/vet 0.1.7] - 2026-12-12
+
+### Added
+
+- **`contrib/vet`: `CheckTables` and `CompareKeys` compare index and primary-key collations, as `FindingKeyCollation`.** Use case: a library whose `tags` table needs `slug` unique without case (`sqlite.IndexKey(slug).Collate(sqlite.NoCase)`) learns at start-up when the database's index was rebuilt without it, instead of when a second `Widgets` tag beside `widgets` is accepted. `vet.TableKeys` gains `PrimaryKeyCollations`, `Columns` and `VisibleCollations`.
+
+### Fixed
+
+- **`contrib/vet`: a Postgres column of a domain created with a `COLLATE` is not warned about as stating a collation.** `CatalogueColumn.TypeCollation` carries the collation the column's type brings, which `catalog.CollationIs` judges a column stating none against (see the root 0.1.16).
+
+### Changed
+
+- **`contrib/vet` requires the root v0.1.16**, whose `catalog` reads key collations and `TypeCollation`. It builds with `GOWORK=off`.
+
+## [contrib/migrate 0.1.35] - 2026-12-12
+
+### Added
+
+- **`contrib/migrate`: index and primary-key collations are recorded and compared.** A declared key collation that changed since the owner's recorded state replaces the index; a database index whose key collations changed while the declaration did not is refused as drift, never built back, because the collation a unique key compares under is what it enforces; a SQLite primary key's part is refused like any other primary-key difference. The state records them only when a key states one (`collations`, `primary_key_collations`), so every state written before encodes the same bytes.
+
+### Fixed
+
+- **`contrib/migrate`: a table created in the same run as a collation change of the column its foreign key references is created after the change.** Use case: one release changes `users.email` to a case-insensitive collation and adds an `invitations` table referencing it, declared with the same collation; the new table was created first, so its key joined two columns of different collations, which MySQL refuses (3780) and Postgres 18 refuses where one is nondeterministic (42P21), and on MySQL the change's `LOCK TABLES` named the table before it existed. The new table is empty and declared alike, so it needs no check and no change, only the order; `LOCK TABLES` now names only tables the database has.
+- **`contrib/migrate`: a Postgres column of a domain created with a `COLLATE` is no longer reported as stating a collation**, through the root 0.1.16's `TypeCollation`; a restating statement's check (`SET DATA TYPE` with no `COLLATE`) still judges against the database's default.
+
+### Changed
+
+- **`contrib/migrate` requires the root v0.1.16**, whose `catalog.KeyCollationDifference` and key collation readers it uses. It builds with `GOWORK=off`.
+
+## [0.1.16] - 2026-12-12
+
 ### Added
 
 - **`pg.IndexKey(col).Collate(name)` and `.Collation(pg.Collation{...})`: a Postgres index key that compares under a collation of its own.** Use case: an `accounts` table whose `email` column keeps the database's linguistic collation for display and sorting, but whose unique index must treat `Alice@Example.com` and `alice@example.com` as one address, or whose `"C"` index serves `LIKE 'abc%'` prefix searches; until now that index could only be written with an expression key, which no description, migration or check could see. The key is written straight after the column (`"email" COLLATE "C" DESC`), `Describe` reports it in `schema.Index.Collations`, and a collation with a schema and no name fails `Build` with `ErrEmptyName`. Executed on Postgres 17 and 18.
 - **`catalog` reads every index key's own collation and the collation a column's type brings.** `schema.Index.Collations` is filled for a key whose collation is not its column's (Postgres `pg_index.indcollation`, SQLite `pragma_index_xinfo`), `catalog.Table.PrimaryKeyCollations` for a SQLite primary key's part, `catalog.Table.VisibleCollations` for the Postgres key collations the search path finds bare, and `catalog.Column.TypeCollation` for the collation a Postgres column's type gives it (a domain's own `COLLATE`). `catalog.KeyCollationDifference` compares a declared key's collations with the live ones by meaning. MySQL's key parts take no collation (1064 on 8.4.13), so both are nil there.
-- **`contrib/vet`: `CheckTables` and `CompareKeys` compare index and primary-key collations, as `FindingKeyCollation`.** Use case: a library whose `tags` table needs `slug` unique without case (`sqlite.IndexKey(slug).Collate(sqlite.NoCase)`) learns at start-up when the database's index was rebuilt without it, instead of when a second `Widgets` tag beside `widgets` is accepted. `vet.TableKeys` gains `PrimaryKeyCollations`, `Columns` and `VisibleCollations`.
-- **`contrib/migrate`: index and primary-key collations are recorded and compared.** A declared key collation that changed since the owner's recorded state replaces the index; a database index whose key collations changed while the declaration did not is refused as drift, never built back, because the collation a unique key compares under is what it enforces; a SQLite primary key's part is refused like any other primary-key difference. The state records them only when a key states one (`collations`, `primary_key_collations`), so every state written before encodes the same bytes.
 - **`task cli:pins`, part of `task check`: a released command module may not require an older release of a module of this repository than its newest tag.** Use case: `contrib/vet/cmd/sqlb` still required `contrib/vet` v0.1.5 when v0.1.6 carried the collation checks, so `go install` of the command built the checks without them and nothing said so. `scripts/check-cli-pins.py` reads the tags and fails naming the pin; CONTRIBUTING gives the release order.
 
 ### Fixed
 
 - **A Postgres column of a domain created with a `COLLATE` is no longer reported as stating a collation.** Use case: an application declares `CREATE DOMAIN widget_code AS text COLLATE "C"` and a `widgets.code widget_code` column with no collation of its own; every `contrib/migrate` run reported "collation: live pg_catalog.C, declared none" and `contrib/vet` warned the same, though the column had exactly the collation its type gives it. `catalog.HasStatedCollation` now judges a Postgres column against its type's collation (`TypeCollation`). A restating statement's check (`SET DATA TYPE` with no `COLLATE`, which gives the column the new type's collation) still judges against the database's default.
-- **`contrib/migrate`: a table created in the same run as a collation change of the column its foreign key references is created after the change.** Use case: one release changes `users.email` to a case-insensitive collation and adds an `invitations` table referencing it, declared with the same collation; the new table was created first, so its key joined two columns of different collations, which MySQL refuses (3780) and Postgres 18 refuses where one is nondeterministic (42P21), and on MySQL the change's `LOCK TABLES` named the table before it existed. The new table is empty and declared alike, so it needs no check and no change, only the order; `LOCK TABLES` now names only tables the database has.
-
-### Changed
-
-- **`contrib/vet/cmd/sqlb` requires the root v0.1.15 and `contrib/vet` v0.1.6**, the newest releases, which carry the collation checks.
 
 ## [contrib/vet 0.1.6] - 2026-12-12
 
