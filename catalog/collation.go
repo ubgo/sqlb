@@ -1,6 +1,9 @@
 package catalog
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // SameCollation reports whether the collation a declaration states, a
 // schema.Column's Collation, is the one live has, comparing both in one
@@ -37,20 +40,28 @@ func SameCollation(declared string, live Column) bool {
 }
 
 // pgDefaultCollation is how Postgres's catalogue names the database's default
-// collation, the one a column of a collatable type has unless it states
-// another.
+// collation, the one a column of a built-in collatable type has unless it
+// states another.
 const pgDefaultCollation = "pg_catalog.default"
 
 // HasStatedCollation reports whether live's collation is one a column only
 // has when its definition, or a change since, stated it: not the one a
-// column that states none takes. That one is, on Postgres, the database's
-// default (pg_catalog.default); on MySQL the table's default collation,
+// column that states none takes. That one is, on Postgres, the collation the
+// column's type brings, live's TypeCollation: the database's default
+// (pg_catalog.default) for a built-in type, and a domain's own for a column
+// of a domain declared with a COLLATE, which the column has without stating
+// it; where TypeCollation is not known, a column described rather than read,
+// the database's default. On MySQL it is the table's default collation,
 // table's Collation; on SQLite BINARY, which the catalogue gives as every
 // table's Collation. A column with no collation, of a type that takes none,
 // has none stated.
 func HasStatedCollation(live Column, table Table) bool {
 	switch {
-	case live.Collation == "" || live.Collation == pgDefaultCollation:
+	case live.Collation == "":
+		return false
+	case live.TypeCollation != "":
+		return live.Collation != live.TypeCollation
+	case live.Collation == pgDefaultCollation:
 		return false
 	case !strings.Contains(live.Collation, "."):
 		return !strings.EqualFold(mysqlCharsetAlias(live.Collation), mysqlCharsetAlias(table.Collation))
@@ -105,4 +116,58 @@ func mysqlCharsetAlias(name string) string {
 		return "utf8mb3_" + lower[len("utf8_"):]
 	}
 	return lower
+}
+
+// KeyCollationDifference compares the collations the keys of a declared index
+// or primary key state of their own, declared, with those a catalogue reports
+// of the same key over columns, live, both one entry per column, nil or empty
+// for a key that states none: a key that states none compares as its column
+// does. Two keys are the same when they compare under the same collation, so
+// a declared key stating its own column's collation is the same as a live key
+// that states none, and the reverse. A declared collation is matched to a
+// live one as [SameCollation] matches a column's, a bare Postgres name
+// meaning the qualified one the search path finds (lt's VisibleCollations);
+// a key's column is lt's column of that name, and one lt does not have is not
+// judged. It returns, for each key that differs, the key as declared and as
+// the database has it ("email COLLATE C" or "email"), in key order, and two
+// nil slices when nothing differs. The columns themselves are the caller's to
+// compare first: this judges collations of keys already matched.
+func KeyCollationDifference(columns, declared, live []string, lt Table) (declaredKeys, liveKeys []string) {
+	at := func(s []string, i int) string {
+		if i < len(s) {
+			return s[i]
+		}
+		return ""
+	}
+	for i, col := range columns {
+		d, l := at(declared, i), at(live, i)
+		j := slices.IndexFunc(lt.Columns, func(c Column) bool { return c.Name == col })
+		if j < 0 || d == l {
+			continue
+		}
+		lc := lt.Columns[j]
+		var same bool
+		switch {
+		case d == "":
+			same = SameCollation(l, lc)
+		case l == "":
+			same = SameCollation(d, lc)
+		default:
+			same = SameCollation(d, Column{Collation: l, CollationVisible: lt.VisibleCollations[l]})
+		}
+		if !same {
+			declaredKeys = append(declaredKeys, keyText(col, d))
+			liveKeys = append(liveKeys, keyText(col, l))
+		}
+	}
+	return declaredKeys, liveKeys
+}
+
+// keyText is a key with its own collation for a message, the column alone
+// for none.
+func keyText(column, collation string) string {
+	if collation == "" {
+		return column
+	}
+	return column + " COLLATE " + collation
 }

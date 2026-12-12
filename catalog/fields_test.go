@@ -53,6 +53,8 @@ const (
 	ltNamed       = "TestCatalog_SQLiteReadsOnlyTheNamedTables"
 	ltNullability = "TestCatalog_SQLiteKeyNullabilityIsTheEngines"
 	ltCollations  = "TestCatalog_SQLiteReadsColumnCollations"
+	pgKeyColls    = "TestCatalog_PostgresReadsDomainAndKeyCollations"
+	ltKeyColls    = "TestCatalog_SQLiteReadsKeyCollations"
 )
 
 // The reasons an engine has no case for a field.
@@ -66,51 +68,57 @@ var (
 	noKeyName      = none("only Postgres names a primary key per table; MySQL's is always PRIMARY and SQLite names none")
 	sqlitePhase2   = none("phase 2: SQLite keeps it only in the CREATE TABLE text in sqlite_master, which would have to be parsed")
 	noTypeSchema   = none("only Postgres puts a type in a schema")
+	noKeyColl      = none("MySQL's index key part takes no COLLATE (1064 on 8.4.13); a functional key part (c COLLATE x) can, and that index is an expression index, named in EngineIndexes")
+	noPKColl       = none("Postgres's PRIMARY KEY takes no COLLATE (a syntax error), and ADD PRIMARY KEY USING INDEX refuses an index whose key has one (\"does not have default sorting behavior\", measured on 17), so its key compares as its columns do")
+	noTypeColl     = none("only a Postgres type brings a collation of its own (typcollation, a domain's COLLATE)")
 	onlyMySQLExtra = none("only MySQL restates a whole column (MODIFY COLUMN), the statement an attribute no schema.Column field holds would be lost by")
 )
 
 // fieldReads maps every field reachable from a Snapshot, as Type.Field, to
 // where each engine reads it.
 var fieldReads = map[string]map[string]fieldRead{
-	"Snapshot.DefaultSchema":  {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Snapshot.Tables":         {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Snapshot.Extensions":     {"postgres": by(pgExtsCase), "mysql": noExtensions, "sqlite": noExtensions},
-	"Extension.Schema":        {"postgres": by(pgExtsCase), "mysql": noExtensions, "sqlite": noExtensions},
-	"Extension.Version":       {"postgres": by(pgExtsCase), "mysql": noExtensions, "sqlite": noExtensions},
-	"Table.Schema":            {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Table.Name":              {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Table.Comment":           {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": noComments},
-	"Table.EstimatedRows":     {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": by(ltNamed)},
-	"Table.Charset":           {"postgres": noTableDefault, "mysql": by(myTableOpts), "sqlite": noTableDefault},
-	"Table.Collation":         {"postgres": noTableDefault, "mysql": by(myTableOpts), "sqlite": by(ltCollations)},
-	"Table.Columns":           {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Table.PrimaryKey":        {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Table.PrimaryKeyName":    {"postgres": by(pgOwnSchema), "mysql": noKeyName, "sqlite": noKeyName},
-	"Table.Indexes":           {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Table.EngineIndexes":     {"postgres": by(pgDescribed), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Table.InvalidIndexes":    {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},
-	"InvalidIndex.Name":       {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},
-	"InvalidIndex.Ready":      {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},
-	"Table.ForeignKeys":       {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Table.Checks":            {"postgres": by(pgChecksCase), "mysql": by(myFacts), "sqlite": sqlitePhase2},
-	"Table.NotValid":          {"postgres": by(pgChecksCase), "mysql": noValidity, "sqlite": noValidity},
-	"Table.Dependents":        {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
-	"Dependent.Column":        {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
-	"Dependent.Kind":          {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
-	"Dependent.Table":         {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
-	"Dependent.Name":          {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
-	"Column.Name":             {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Column.Type":             {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Column.ColumnType":       {"postgres": by(pgTypes), "mysql": by(myOwnSchema), "sqlite": noColumnType},
-	"Column.Nullable":         {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": by(ltNullability)},
-	"Column.Default":          {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
-	"Column.Comment":          {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": noComments},
-	"Column.Identity":         {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
-	"Column.Generated":        {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
-	"Column.Collation":        {"postgres": by(pgCollations), "mysql": by(myFacts), "sqlite": by(ltCollations)},
-	"Column.CollationVisible": {"postgres": by(pgCollations), "mysql": noVisibility, "sqlite": noVisibility},
-	"Column.TypeSchema":       {"postgres": by(pgEnums), "mysql": noTypeSchema, "sqlite": noTypeSchema},
-	"Column.Unmodelled":       {"postgres": onlyMySQLExtra, "mysql": by(myUnmodelled), "sqlite": onlyMySQLExtra},
+	"Snapshot.DefaultSchema":     {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Snapshot.Tables":            {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Snapshot.Extensions":        {"postgres": by(pgExtsCase), "mysql": noExtensions, "sqlite": noExtensions},
+	"Extension.Schema":           {"postgres": by(pgExtsCase), "mysql": noExtensions, "sqlite": noExtensions},
+	"Extension.Version":          {"postgres": by(pgExtsCase), "mysql": noExtensions, "sqlite": noExtensions},
+	"Table.Schema":               {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Table.Name":                 {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Table.Comment":              {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": noComments},
+	"Table.EstimatedRows":        {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": by(ltNamed)},
+	"Table.Charset":              {"postgres": noTableDefault, "mysql": by(myTableOpts), "sqlite": noTableDefault},
+	"Table.Collation":            {"postgres": noTableDefault, "mysql": by(myTableOpts), "sqlite": by(ltCollations)},
+	"Table.Columns":              {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Table.PrimaryKey":           {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Table.PrimaryKeyName":       {"postgres": by(pgOwnSchema), "mysql": noKeyName, "sqlite": noKeyName},
+	"Table.PrimaryKeyCollations": {"postgres": noPKColl, "mysql": noKeyColl, "sqlite": by(ltKeyColls)},
+	"Table.VisibleCollations":    {"postgres": by(pgKeyColls), "mysql": noVisibility, "sqlite": noVisibility},
+	"Table.Indexes":              {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Table.EngineIndexes":        {"postgres": by(pgDescribed), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Table.InvalidIndexes":       {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},
+	"InvalidIndex.Name":          {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},
+	"InvalidIndex.Ready":         {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},
+	"Table.ForeignKeys":          {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Table.Checks":               {"postgres": by(pgChecksCase), "mysql": by(myFacts), "sqlite": sqlitePhase2},
+	"Table.NotValid":             {"postgres": by(pgChecksCase), "mysql": noValidity, "sqlite": noValidity},
+	"Table.Dependents":           {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Dependent.Column":           {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Dependent.Kind":             {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Dependent.Table":            {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Dependent.Name":             {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Column.Name":                {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Column.Type":                {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Column.ColumnType":          {"postgres": by(pgTypes), "mysql": by(myOwnSchema), "sqlite": noColumnType},
+	"Column.Nullable":            {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": by(ltNullability)},
+	"Column.Default":             {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
+	"Column.Comment":             {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": noComments},
+	"Column.Identity":            {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
+	"Column.Generated":           {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
+	"Column.Collation":           {"postgres": by(pgCollations), "mysql": by(myFacts), "sqlite": by(ltCollations)},
+	"Column.CollationVisible":    {"postgres": by(pgCollations), "mysql": noVisibility, "sqlite": noVisibility},
+	"Column.TypeSchema":          {"postgres": by(pgEnums), "mysql": noTypeSchema, "sqlite": noTypeSchema},
+	"Column.TypeCollation":       {"postgres": by(pgKeyColls), "mysql": noTypeColl, "sqlite": noTypeColl},
+	"Column.Unmodelled":          {"postgres": onlyMySQLExtra, "mysql": by(myUnmodelled), "sqlite": onlyMySQLExtra},
 }
 
 // TestSnapshot_EveryFieldIsRead is the detector for a field nothing reads:

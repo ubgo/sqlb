@@ -194,3 +194,48 @@ func TestCreateTable_RefusesAConcurrentIndexOnARepeatableTable(t *testing.T) {
 		t.Fatalf("control: %+v", s[1])
 	}
 }
+
+// TestCreateIndex_KeyCollate pins a key's own collation: written straight
+// after the key, before the operator class and the order, as Postgres's
+// grammar puts it (index_elem: column, COLLATE, opclass, ASC/DESC, NULLS),
+// quoted as ColumnCollate quotes one, and described per key in Collations,
+// nil when no key states one, so a description made before Collate existed
+// reads the same.
+func TestCreateIndex_KeyCollate(t *testing.T) {
+	q := pg.CreateIndex(pg.Index{Name: "widgets_org_c"}, tWidgets).Unique().
+		On(pg.IndexKey(tWidgetOrg).Collate("C").Opclass(pg.NewOpClass[string]("text_pattern_ops")).Desc().NullsLast(), pg.IndexKey(tWidgetAt))
+	s, err := q.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `CREATE UNIQUE INDEX "widgets_org_c" ON "widgets" ("org" COLLATE "C" "text_pattern_ops" DESC NULLS LAST, "made_at")`; s[0].SQL != want {
+		t.Fatalf("got  %s\nwant %s", s[0].SQL, want)
+	}
+	d, err := q.Describe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(d.Collations, []string{"C", ""}) {
+		t.Fatalf("described collations %q", d.Collations)
+	}
+	d, err = pg.CreateIndex(pg.Index{Name: "widgets_org"}, tWidgets).On(pg.IndexKey(tWidgetOrg)).Describe()
+	if err != nil || d.Collations != nil {
+		t.Fatalf("an index no key of which states a collation describes %q (%v)", d.Collations, err)
+	}
+	q = pg.CreateIndex(pg.Index{Name: "widgets_org_ci"}, tWidgets).On(pg.IndexKey(tWidgetOrg).Collation(pg.Collation{Schema: "app", Name: "ci"}))
+	if s, err = q.Build(); err != nil || s[0].SQL != `CREATE INDEX "widgets_org_ci" ON "widgets" ("org" COLLATE "app"."ci")` {
+		t.Fatalf("a qualified collation: %v %v", s, err)
+	}
+	if d, err = q.Describe(); err != nil || !reflect.DeepEqual(d.Collations, []string{"app.ci"}) {
+		t.Fatalf("a qualified collation describes %q (%v)", d.Collations, err)
+	}
+	if _, err := pg.CreateIndex(pg.Index{Name: "i"}, tWidgets).On(pg.IndexKey(tWidgetOrg).Collation(pg.Collation{Schema: "app"})).Build(); !errors.Is(err, pg.ErrEmptyName) {
+		t.Fatalf("a collation with a schema and no name: %v", err)
+	}
+	base := pg.IndexKey(tWidgetOrg)
+	_ = base.Collate("C")
+	s, err = pg.CreateIndex(pg.Index{Name: "widgets_org"}, tWidgets).On(base).Build()
+	if err != nil || strings.Contains(s[0].SQL, "COLLATE") {
+		t.Fatalf("Collate wrote to its receiver: %v %v", s, err)
+	}
+}

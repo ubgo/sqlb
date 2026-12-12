@@ -129,7 +129,7 @@ Releases are cut with [volt](https://github.com/ubgo/voltkit/tree/main/apps/volt
 
 <!-- BEGIN GENERATED TASKS -->
 
-Generated from `Taskfile.yml` by `python3 scripts/gen-commands-doc.py`; `task docs:commands` fails when it is stale. 54 tasks.
+Generated from `Taskfile.yml` by `python3 scripts/gen-commands-doc.py`; `task docs:commands` fails when it is stale. 55 tasks.
 
 `MODULES` is `. contrib/driver-sqlite contrib/driver-sqlite/enginetest contrib/driver-pgx contrib/driver-pgx/enginetest contrib/driver-mysql contrib/driver-mysql/enginetest contrib/vet contrib/vet/enginetest contrib/vet/cmd/sqlb contrib/migrate contrib/migrate/enginetest contrib/debug contrib/structbind contrib/structbind/enginetest`; a task that says *for each MODULE* runs its step in each of those directories.
 
@@ -143,6 +143,7 @@ task check:modules
 task typecheck
 task zerodep
 task deps:check
+task cli:pins
 task reuse:check
 task tasks:check
 task docs:check
@@ -154,6 +155,14 @@ fmt, vet and test in every module
 
 ```sh
 task module:check
+```
+
+### `task cli:pins`
+
+FAIL if a released command module (contrib/vet/cmd/sqlb) requires an older release of a module of this repository than its newest tag, which `go install` of the command would ship; needs the tags (git fetch --tags)
+
+```sh
+python3 scripts/check-cli-pins.py
 ```
 
 ### `task cookbook`

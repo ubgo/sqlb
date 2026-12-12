@@ -278,6 +278,8 @@ func (dt *decodedTable) tableField(field, value string) error {
 		dt.t.Collation, err = strconv.Unquote(value)
 	case "primary_key":
 		dt.t.PrimaryKey, err = decodeList(value)
+	case "primary_key_collations":
+		dt.t.PrimaryKeyCollations, err = decodeList(value)
 	case "renamed_from":
 	default:
 		err = fmt.Errorf("a table field %q", field)
@@ -330,6 +332,8 @@ func indexField(ix *schema.Index, field, value string) error {
 		ix.Unique = value == "true"
 	case "orders":
 		ix.Orders, err = decodeOrders(value)
+	case "collations":
+		ix.Collations, err = decodeList(value)
 	case "where":
 		ix.Where, err = strconv.Unquote(value)
 	default:

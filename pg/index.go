@@ -98,6 +98,9 @@ type IndexKeyElem[T any] struct {
 	opclassParams []StorageParameter
 	dir           string
 	nulls         string
+	// collation is the collation the key compares under, the zero value
+	// for its column's.
+	collation Collation
 }
 
 // IndexKey indexes a column.
@@ -119,6 +122,26 @@ func (k IndexKeyElem[T]) NullsFirst() IndexKeyElem[T] { k.nulls = kwNullsFirst; 
 // NullsLast sorts NULLs last.
 func (k IndexKeyElem[T]) NullsLast() IndexKeyElem[T] { k.nulls = kwNullsLast; return k }
 
+// Collate makes the key compare under a collation of its own rather than
+// its column's: a unique index that ignores case on a column that does not,
+// or a "C" index for byte-order prefix searches on a column with a
+// linguistic collation. A query uses the index only when it compares under
+// the same collation (pg.Collate). The name is written as one identifier, as
+// ColumnCollate writes it, which Postgres finds through the search path;
+// Collation names one in a schema. Describe reports it in Collations.
+// Postgres keeps a key's own collation when its column's changes later, so
+// such a key keeps the uniqueness it enforces (measured on 17 and 18). A key
+// of a type that takes no collation is refused by the server.
+func (k IndexKeyElem[T]) Collate(collation string) IndexKeyElem[T] {
+	k.collation = Collation{Name: collation}
+	return k
+}
+
+// Collation is Collate with a collation qualified by its schema, as
+// ColumnCollation is to ColumnCollate; Describe reports it as schema.name.
+// A Collation with a schema and no name fails Build with ErrEmptyName.
+func (k IndexKeyElem[T]) Collation(c Collation) IndexKeyElem[T] { k.collation = c; return k }
+
 // Opclass gives the key an operator class for its Go type.
 func (k IndexKeyElem[T]) Opclass(o OpClass[T]) IndexKeyElem[T] {
 	k.opclass, k.opclassSet = o.name, true
@@ -135,6 +158,13 @@ func (k IndexKeyElem[T]) WriteIndexElement(b *strings.Builder, a *sqlb.Args) {
 		return
 	}
 	b.WriteString(sql)
+	switch c := k.collation; {
+	case c.Name == "" && c.Schema != "":
+		a.Fail(ErrEmptyName)
+		return
+	case c.Name != "":
+		b.WriteString(" " + kwCollate + " " + qualified(a.Dialect(), c.Schema, c.Name))
+	}
 	if k.opclassSet && k.opclass == "" {
 		a.Fail(ddl.ErrZeroValue)
 		return
@@ -492,6 +522,36 @@ type keyDescriber interface {
 	describeKey() (column string, order schema.KeyOrder, ok bool)
 }
 
+// keyCollation is the collation the key states, empty for none.
+func (k IndexKeyElem[T]) keyCollation() string {
+	if k.collation.Schema != "" {
+		return k.collation.Schema + "." + k.collation.Name
+	}
+	return k.collation.Name
+}
+
+// keyCollator is an index key that may state a collation of its own.
+type keyCollator interface {
+	keyCollation() string
+}
+
+// keyCollations is the collation each of keys states, or nil when none
+// states one, as Describe reports them.
+func keyCollations(keys []IndexElement) []string {
+	var out []string
+	for i, k := range keys {
+		c, ok := k.(keyCollator)
+		if !ok || c.keyCollation() == "" {
+			continue
+		}
+		if out == nil {
+			out = make([]string, len(keys))
+		}
+		out[i] = c.keyCollation()
+	}
+	return out
+}
+
 func (k IndexKeyElem[T]) describeKey() (string, schema.KeyOrder, bool) {
 	if k.isExpr {
 		return "", schema.KeyOrder{}, false
@@ -505,7 +565,8 @@ func (k IndexKeyElem[T]) describeKey() (string, schema.KeyOrder, bool) {
 // description, so the description and the CREATE INDEX cannot disagree and
 // vet.CheckTables verifies the index, its order and its predicate.
 //
-// Orders is set for every key, a key given no direction stating none. The
+// Orders is set for every key, a key given no direction stating none, and
+// Collations when a key states a collation of its own (Collate). The
 // access method, INCLUDE columns, operator classes, storage parameters and
 // NULLS NOT DISTINCT are not described, because schema.Index has no place for
 // them. An expression key is ddl.ErrNotDescribable. A statement Build refuses
@@ -528,6 +589,7 @@ func (x *CreateIndexReady) Describe() (schema.Index, error) {
 		ix.Columns = append(ix.Columns, col)
 		ix.Orders = append(ix.Orders, order)
 	}
+	ix.Collations = keyCollations(c.keys)
 	if c.hasWhere {
 		a := sqlb.NewInlineArgs(Dialect{})
 		ix.Where = predicateSQL(a, c.where)

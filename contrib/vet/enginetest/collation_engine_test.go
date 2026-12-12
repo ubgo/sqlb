@@ -73,7 +73,7 @@ func TestCheckTables_Collations_Postgres(t *testing.T) {
 	}, []string{
 		"error cl_widgets.name: the DDL's collation is C, the database's is pg_catalog.POSIX",
 		"error cl_widgets.note: the DDL's collation is C, the database's is pg_catalog.default, the database's default",
-		"warning cl_widgets.title: the database's collation is pg_catalog.C and the DDL states none (a column that states none has the database's default)",
+		"warning cl_widgets.title: the database's collation is pg_catalog.C and the DDL states none (a column that states none has the database's default, or its type's for a domain declared with a COLLATE)",
 	})
 }
 

@@ -34,6 +34,10 @@ type recordedState struct {
 	// collations is each recorded column's collation as its definition
 	// stated it, by the column's path; a column that stated none is absent.
 	collations map[string]string
+	// keyCollations is each recorded index's key collations as its
+	// definition stated them, by the index's path, in the encoding's list
+	// form; an index whose keys stated none is absent.
+	keyCollations map[string]string
 }
 
 // declares reports whether the recorded state declared the object at path.
@@ -58,6 +62,13 @@ func (r recordedState) checkOf(path string) string { return r.checks[path] }
 // collation, which a plan makes; one equal to it while the live column has
 // another is drift, which a plan refuses.
 func (r recordedState) collationOf(path string) string { return r.collations[path] }
+
+// keyCollationsOf is the key collations the recorded state declared for the
+// index at path, in the encoding's list form (listText), and empty for none.
+// A declared index whose keys state the same is unchanged in its collations,
+// so a live index that differs from it there was changed outside the
+// definitions, which a plan refuses rather than undoes.
+func (r recordedState) keyCollationsOf(path string) string { return r.keyCollations[path] }
 
 // renamed is r read through the rename hints of h: every path recorded
 // under a name a table or an object had is the path it has now, a table's
@@ -84,7 +95,7 @@ func (r recordedState) renamed(h hints) recordedState {
 		}
 		return path
 	}
-	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults)), checks: make(map[string]string, len(r.checks)), collations: make(map[string]string, len(r.collations))}
+	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults)), checks: make(map[string]string, len(r.checks)), collations: make(map[string]string, len(r.collations)), keyCollations: make(map[string]string, len(r.keyCollations))}
 	for p := range r.declared {
 		out.declared[move(p)] = true
 	}
@@ -96,6 +107,9 @@ func (r recordedState) renamed(h hints) recordedState {
 	}
 	for p, c := range r.collations {
 		out.collations[move(p)] = c
+	}
+	for p, c := range r.keyCollations {
+		out.keyCollations[move(p)] = c
 	}
 	return out
 }
@@ -119,7 +133,7 @@ var pathWords = map[string]bool{
 // line: a retired object is one the owner no longer declared. An empty text
 // is no state recorded.
 func parseState(text string) (recordedState, error) {
-	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}}
+	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}, keyCollations: map[string]string{}}
 	if text == "" {
 		return r, nil
 	}
@@ -156,6 +170,11 @@ func parseState(text string) (recordedState, error) {
 				return recordedState{}, fmt.Errorf("%w: line %d: a collation that is not quoted: %q", errBadState, i+3, value)
 			}
 			r.collations[prefixes[len(prefixes)-1]] = coll
+		}
+		if field == "collations" && strings.Contains(prefixes[len(prefixes)-1], " index ") {
+			// An index writes its keys' own collations on its collations
+			// line (writeIndex), only when one states one.
+			r.keyCollations[prefixes[len(prefixes)-1]] = value
 		}
 		last := len(prefixes)
 		if field == "retired" {

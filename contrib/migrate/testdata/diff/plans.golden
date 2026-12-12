@@ -156,7 +156,7 @@ change: alter type table "widgets" column "qty" [breaking, rewrites] "alter type
 
 == a type change that would drop the column's collation: refused (postgres)
 finding: refused acme/widgets: table "widgets" column "sku": type: live character varying(20), declared varchar(40); the column has the collation pg_catalog.C and the definition declares none, and changing its type without one gives it the type's default: declare it with pg.ColumnCollate
-finding: acme/widgets: table "widgets" column "sku": collation: live pg_catalog.C, declared none (a column that states none has the database's default); state it with ColumnCollate to have it compared, or change the column
+finding: acme/widgets: table "widgets" column "sku": collation: live pg_catalog.C, declared none (a column that states none has the database's default, or its type's for a domain declared with a COLLATE); state it with ColumnCollate to have it compared, or change the column
 
 == a type change keeps a declared collation (postgres)
 change: alter type table "widgets" column "sku" [additive] "alter type, widens in place; type: live character varying(20), declared varchar(40)" locks "widgets" (data check)

@@ -123,6 +123,7 @@ func declaredCollation(name string) string {
 // planCollation plans the collation change cc of column c of t, at path cp,
 // on the engine's own statement.
 func (p *planner) planCollation(t ownedTable, lt catalog.Table, c schema.Column, cp string, cc *collationChange) {
+	p.markCollationChange(p.qualify(catalog.Key(t.desc.Schema, t.desc.Name)), c.Name)
 	keys := collationKeyChecks(t.desc, c.Name, cc.to)
 	switch p.engine {
 	case render.DialectPostgres:
@@ -250,4 +251,79 @@ func foldedKind(kinds ...ChangeKind) ChangeKind {
 		}
 	}
 	return ChangeAlterCollation
+}
+
+// markCollationChange records that the plan changes the collation of column
+// of table, qualified (schema.table).
+func (p *planner) markCollationChange(table, column string) {
+	if p.collationChanging == nil {
+		p.collationChanging = map[string]bool{}
+	}
+	p.collationChanging[collationColumnKey(table, column)] = true
+}
+
+// collationColumnKey is a column's key in planner.collationChanging.
+func collationColumnKey(table, column string) string { return table + "\x00" + column }
+
+// createdTable is a table the plan creates and the changes that create it,
+// p.changes[from:to].
+type createdTable struct {
+	t        ownedTable
+	from, to int
+}
+
+// createAfterCollationChanges moves the creation of every table in made
+// whose foreign key references a column the plan changes the collation of,
+// and of every created table that references one so moved, after the
+// owner's changes to its existing tables, keeping their creation order. A
+// table is created first otherwise, before the changes that may need it.
+//
+// Such a table declares the key's column with the new collation, which is
+// the only way MySQL takes the key, and is empty, so it needs nothing of the
+// collation group a live partner is changed in (plan_collation_fk.go): no
+// MODIFY, no orphan or duplicate check, no lock. What it needs is to be
+// created after the change rather than before: created first, its key joins
+// two columns of different collations, which MySQL refuses (3780) and
+// Postgres 18 refuses where one is nondeterministic (42P21), measured on
+// 2026-12-12; Postgres 17 accepts it and SQLite checks no collation, but the
+// order is right there too. A key the run adds to an existing table is a
+// constraint change, which runs after every other, and needs no move. On
+// SQLite nothing is moved: a rebuild of an existing table that gains a key
+// to the new table needs it first, and SQLite takes the key either way.
+func (p *planner) createAfterCollationChanges(made []createdTable) {
+	if len(p.collationChanging) == 0 || p.engine == render.DialectSQLite {
+		return
+	}
+	moved := map[string]bool{}
+	var later []createdTable
+	for _, m := range made {
+		self := p.qualify(catalog.Key(m.t.desc.Schema, m.t.desc.Name))
+		for _, fk := range m.t.desc.ForeignKeys {
+			ref := p.qualify(refKey(m.t.desc.Schema, fk.RefTable))
+			if moved[ref] && ref != self || slices.ContainsFunc(fk.RefColumns, func(c string) bool { return p.collationChanging[collationColumnKey(ref, c)] }) {
+				moved[self] = true
+				later = append(later, m)
+				break
+			}
+		}
+	}
+	if len(later) == 0 {
+		return
+	}
+	var tail []change
+	cut := map[int]bool{}
+	for _, m := range later {
+		for i := m.from; i < m.to; i++ {
+			cut[i] = true
+		}
+		tail = append(tail, p.changes[m.from:m.to]...)
+	}
+	kept := make([]change, 0, len(p.changes))
+	for i, c := range p.changes {
+		if !cut[i] {
+			kept = append(kept, c)
+		}
+	}
+	kept = append(kept, tail...)
+	p.changes = kept
 }

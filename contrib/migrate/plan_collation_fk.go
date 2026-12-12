@@ -390,6 +390,7 @@ func (p *planner) mysqlPartners(t ownedTable, c schema.Column, cp string, cc *co
 			continue
 		}
 		changing = append(changing, gc)
+		p.markCollationChange(gc.table, gc.column)
 		if collationIs(gc.col.Collation, gc.lc, gc.lt) {
 			continue
 		}
@@ -456,8 +457,8 @@ type mysqlGroup struct {
 }
 
 // mysqlGroupLock is the session statements around a MySQL group's change:
-// LOCK TABLES over every table of g, written, and every key's two tables
-// under the aliases its orphan check reads them by, then foreign_key_checks
+// LOCK TABLES over every table of g the database has, written, and every
+// live key's two tables under the aliases its orphan check reads them by, then foreign_key_checks
 // off; and after, foreign_key_checks on and UNLOCK TABLES. Each is a
 // statement of its own that runs outside any transaction, which is what
 // makes the runner run the first two before the checks and the last two
@@ -467,12 +468,19 @@ func mysqlGroupLock(d render.Dialect, g collationGroup, name func(string) string
 	var locks []string
 	seen := map[string]bool{}
 	for _, gc := range g.columns {
-		if !seen[gc.table] {
+		// A table the run creates is not there to lock yet; it is created
+		// after the change, already alike (createAfterCollationChanges).
+		if !seen[gc.table] && gc.live {
 			seen[gc.table] = true
 			locks = append(locks, tableRef(keyTable(name(gc.table))).Qualified(d)+" WRITE")
 		}
 	}
 	for _, k := range g.keys {
+		if k.live == nil {
+			// A key the run adds has no rows to check, and its tables
+			// may not exist yet.
+			continue
+		}
 		child, parent := orphanAliases(k.fk.Name)
 		locks = append(locks,
 			tableRef(keyTable(name(k.child))).Qualified(d)+" AS "+d.QuoteIdent(child)+" READ",
@@ -536,6 +544,7 @@ func (p *planner) postgresPartners(t ownedTable, lt catalog.Table, c schema.Colu
 				continue
 			}
 			changing = append(changing, gc)
+			p.markCollationChange(gc.table, gc.column)
 			if views := viewsOn(gc.lt, gc.column); len(views) > 0 {
 				refusals = append(refusals, fmt.Sprintf("%s, which a view uses (%s)", gc.columnName(), strings.Join(views, ", ")))
 				continue

@@ -21,10 +21,21 @@ import (
 // index is left out, because schema.Index has no place for one and comparing
 // its column list alone would call it something it is not. RefTable on a
 // foreign key is always "schema.table".
+//
+// PrimaryKeyCollations and each index's Collations are the collations a key
+// part states of its own, as catalog.Table reads them; Columns and
+// VisibleCollations are what judging them needs, the live columns (a key
+// stating none compares as its column) and the Postgres collations the
+// search path finds by their bare names. A TableKeys built by hand without
+// Columns has no key collation judged where the description states one and
+// the database's key states none.
 type TableKeys struct {
-	PrimaryKey  []string
-	Indexes     []schema.Index
-	ForeignKeys []schema.ForeignKey
+	PrimaryKey           []string
+	PrimaryKeyCollations []string
+	Indexes              []schema.Index
+	ForeignKeys          []schema.ForeignKey
+	Columns              []catalog.Column
+	VisibleCollations    map[string]bool
 }
 
 // KeyCatalogue is every table's keys, keyed by CatalogueKey as Catalogue is,
@@ -59,7 +70,8 @@ func ReadKeys(ctx context.Context, db *sql.DB, dialect string) (KeyCatalogue, er
 func keyCatalogueOf(snap catalog.Snapshot) KeyCatalogue {
 	keys := KeyCatalogue{DefaultSchema: snap.DefaultSchema, Tables: map[string]TableKeys{}}
 	for _, t := range snap.Tables {
-		tk := TableKeys{PrimaryKey: t.PrimaryKey, Indexes: t.Indexes, ForeignKeys: t.ForeignKeys}
+		tk := TableKeys{PrimaryKey: t.PrimaryKey, PrimaryKeyCollations: t.PrimaryKeyCollations, Indexes: t.Indexes, ForeignKeys: t.ForeignKeys,
+			Columns: t.Columns, VisibleCollations: t.VisibleCollations}
 		keys.Tables[CatalogueKey(t.Schema, t.Name)] = tk
 		if t.Schema == snap.DefaultSchema {
 			keys.Tables[t.Name] = tk
@@ -77,6 +89,11 @@ func keyCatalogueOf(snap catalog.Snapshot) KeyCatalogue {
 //     way, FindingIndexOrder otherwise; an unstated direction is ascending,
 //     and an unstated NULLS placement is the default for its direction, and
 //     is judged only where the catalogue reports one (Postgres);
+//   - every key of an index, and every part of the primary key, must
+//     compare under the same collation of its own as the DDL states,
+//     FindingKeyCollation otherwise (catalog.KeyCollationDifference): a key
+//     stating none compares as its column does, so one stating its
+//     column's own collation is the same;
 //   - an index the DDL declares partial must be partial in the database and
 //     the reverse, and two predicates must be the same, FindingIndexPredicate
 //     otherwise. CompareKeys has no database to ask, so predicates whose
@@ -114,8 +131,11 @@ func compareKeys(tables []schema.Table, keys KeyCatalogue, samePredicate catalog
 		if !ok {
 			continue
 		}
+		live := catalog.Table{Columns: got.Columns, VisibleCollations: got.VisibleCollations}
 		if !slices.Equal(t.PrimaryKey, got.PrimaryKey) {
 			finding(pos, fmt.Sprintf("the DDL's primary key is %s, the database's is %s", cols(t.PrimaryKey), cols(got.PrimaryKey)), false)
+		} else if d, l := catalog.KeyCollationDifference(t.PrimaryKey, t.PrimaryKeyCollations, got.PrimaryKeyCollations, live); d != nil {
+			typed(pos, FindingKeyCollation, fmt.Sprintf("the DDL's primary key is %s, the database's is %s", cols(d), cols(l)), false)
 		}
 		usedIdx := map[int]bool{}
 		for _, want := range t.Indexes {
@@ -133,6 +153,9 @@ func compareKeys(tables []schema.Table, keys KeyCatalogue, samePredicate catalog
 				g := got.Indexes[i]
 				if msg, differ := orderDifference(want, g); differ {
 					typed(pos, FindingIndexOrder, msg, false)
+				}
+				if d, l := catalog.KeyCollationDifference(want.Columns, want.Collations, g.Collations, live); d != nil {
+					typed(pos, FindingKeyCollation, fmt.Sprintf("the DDL's %s has the keys %s, the database's %s", indexWord(want), strings.Join(d, ", "), strings.Join(l, ", ")), false)
 				}
 				switch {
 				case want.Where != "" && g.Where == "":

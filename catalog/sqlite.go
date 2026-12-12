@@ -37,19 +37,23 @@ const (
 	// sqliteColumnsQuery reads the columns in the table's order; pk is the
 	// column's position in the primary key, 0 for none.
 	sqliteColumnsQuery = `SELECT name, lower(type), "notnull", pk, dflt_value FROM pragma_table_info(?) ORDER BY cid`
-	// sqlitePKIndexQuery counts the index SQLite made for a primary key. A
-	// rowid table's key has one unless the key is the rowid itself, which is
-	// the one case SQLite enforces NOT NULL without being told.
-	sqlitePKIndexQuery = `SELECT count(*) FROM pragma_index_list(?) WHERE origin = 'pk'`
+	// sqlitePKIndexQuery names the index SQLite made for a primary key, if
+	// any. A rowid table's key has one unless the key is the rowid itself,
+	// which is the one case SQLite enforces NOT NULL without being told; its
+	// keys are where a primary key part's own collation is reported.
+	sqlitePKIndexQuery = `SELECT name FROM pragma_index_list(?) WHERE origin = 'pk'`
 	// sqlitePKQuery reads a table's key columns in key order, for a foreign
 	// key that references a table Read was not asked for.
 	sqlitePKQuery = `SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk`
 	// sqliteIndexListQuery skips the primary key's own index, which is the
 	// primary key.
 	sqliteIndexListQuery = `SELECT name, "unique", partial FROM pragma_index_list(?) WHERE origin <> 'pk' ORDER BY name`
-	// sqliteIndexInfoQuery reads the key columns with their direction; key = 0
-	// rows are the rowid and other auxiliary columns, not keys.
-	sqliteIndexInfoQuery = `SELECT name, "desc" FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno`
+	// sqliteIndexInfoQuery reads the key columns with their direction and
+	// the collation each compares under, its column's unless the key states
+	// another (measured on 3.50.3: coll is the name as the key or the column
+	// wrote it, BINARY for neither); key = 0 rows are the rowid and other
+	// auxiliary columns, not keys.
+	sqliteIndexInfoQuery = `SELECT name, "desc", coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno`
 	// sqliteIndexSQLQuery reads a partial index's CREATE INDEX as written,
 	// which is the only place SQLite keeps its predicate.
 	sqliteIndexSQLQuery   = `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`
@@ -118,11 +122,13 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 	if err != nil || !found {
 		return err
 	}
-	var pkIndexes int
-	if err := queryOne(ctx, q, sqlitePKIndexQuery, []any{name}, &pkIndexes); err != nil {
+	var pkIndex string
+	if err := eachRow(ctx, q, sqlitePKIndexQuery, []any{name}, func(rows *sql.Rows) error {
+		return rows.Scan(&pkIndex)
+	}); err != nil {
 		return err
 	}
-	keyEnforced := strict || wr || pkIndexes == 0
+	keyEnforced := strict || wr || pkIndex == ""
 	var create sql.NullString
 	if err := queryOne(ctx, q, sqliteTableSQLQuery, []any{name}, &create); err != nil {
 		return err
@@ -164,7 +170,7 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 	for _, k := range key {
 		t.PrimaryKey = append(t.PrimaryKey, k.name)
 	}
-	if err := readSQLiteIndexes(ctx, q, t); err != nil {
+	if err := readSQLiteIndexes(ctx, q, t, pkIndex); err != nil {
 		return err
 	}
 	t.Checks = sqliteChecks(create.String)
@@ -361,7 +367,61 @@ func sqliteUnquote(tok string) string {
 	return tok
 }
 
-func readSQLiteIndexes(ctx context.Context, q Querier, t *Table) error {
+// sqliteIndexKeys is one index's keys as pragma_index_xinfo reports them:
+// each key column, its order, and the collation it states of its own (see
+// Table), and whether a key is an expression.
+type sqliteIndexKeys struct {
+	cols       []string
+	orders     []schema.KeyOrder
+	collations []string
+	expr       bool
+}
+
+// readSQLiteIndexKeys reads the keys of the index named index on t, whose
+// columns are already read: a key's collation is its own when it is not its
+// column's, compared without case as SQLite compares a collation's name.
+func readSQLiteIndexKeys(ctx context.Context, q Querier, t *Table, index string) (sqliteIndexKeys, error) {
+	var k sqliteIndexKeys
+	var colls []string
+	err := eachRow(ctx, q, sqliteIndexInfoQuery, []any{index}, func(rows *sql.Rows) error {
+		var c, coll sql.NullString
+		var desc bool
+		if err := rows.Scan(&c, &desc, &coll); err != nil {
+			return err
+		}
+		if !c.Valid {
+			k.expr = true
+		}
+		k.cols = append(k.cols, c.String)
+		o := schema.KeyOrder{Direction: schema.Ascending}
+		if desc {
+			o.Direction = schema.Descending
+		}
+		k.orders = append(k.orders, o)
+		own := ""
+		if i := slices.IndexFunc(t.Columns, func(lc Column) bool { return sqliteFold(lc.Name) == sqliteFold(c.String) }); c.Valid && i >= 0 && coll.Valid &&
+			!strings.EqualFold(coll.String, t.Columns[i].Collation) {
+			own = sqliteCollationName(coll.String)
+		}
+		colls = append(colls, own)
+		return nil
+	})
+	if slices.ContainsFunc(colls, func(c string) bool { return c != "" }) {
+		k.collations = colls
+	}
+	return k, err
+}
+
+// readSQLiteIndexes reads t's indexes, and the key collations of its primary
+// key's index, pkIndex, empty for a rowid key, which has none.
+func readSQLiteIndexes(ctx context.Context, q Querier, t *Table, pkIndex string) error {
+	if pkIndex != "" {
+		k, err := readSQLiteIndexKeys(ctx, q, t, pkIndex)
+		if err != nil {
+			return err
+		}
+		t.PrimaryKeyCollations = k.collations
+	}
 	type listed struct {
 		name            string
 		unique, partial bool
@@ -378,33 +438,15 @@ func readSQLiteIndexes(ctx context.Context, q Querier, t *Table) error {
 		return err
 	}
 	for _, l := range idxs {
-		var cols []string
-		var orders []schema.KeyOrder
-		expr := false
-		if err := eachRow(ctx, q, sqliteIndexInfoQuery, []any{l.name}, func(rows *sql.Rows) error {
-			var c sql.NullString
-			var desc bool
-			if err := rows.Scan(&c, &desc); err != nil {
-				return err
-			}
-			if !c.Valid {
-				expr = true
-			}
-			cols = append(cols, c.String)
-			o := schema.KeyOrder{Direction: schema.Ascending}
-			if desc {
-				o.Direction = schema.Descending
-			}
-			orders = append(orders, o)
-			return nil
-		}); err != nil {
+		k, err := readSQLiteIndexKeys(ctx, q, t, l.name)
+		if err != nil {
 			return err
 		}
-		if expr {
+		if k.expr {
 			t.EngineIndexes = append(t.EngineIndexes, schema.EngineIndexRef{Name: l.name})
 			continue
 		}
-		ix := schema.Index{Name: l.name, Columns: cols, Unique: l.unique, Orders: orders}
+		ix := schema.Index{Name: l.name, Columns: k.cols, Unique: l.unique, Orders: k.orders, Collations: k.collations}
 		if l.partial {
 			var create sql.NullString
 			if err := queryOne(ctx, q, sqliteIndexSQLQuery, []any{l.name}, &create); err != nil {

@@ -48,7 +48,11 @@ type engineQueries struct {
 // varying" or "ARRAY"; attidentity ('a' ALWAYS, 'd' BY DEFAULT), attgenerated ('s'
 // stored, 'v' virtual on Postgres 18) with the expression from pg_attrdef,
 // the serial columns (identity 'S', no default; see postgresSerial),
-// the collation by attcollation, qualified, with pg_collation_is_visible,
+// the collation by attcollation, qualified, with pg_collation_is_visible, the
+// collation the column's type gives it by the type's typcollation, which for
+// a domain declared with a COLLATE is that collation (measured on Postgres 17
+// and 18: a domain over text COLLATE "C" gives a column that states none
+// attcollation "C", and an array of the domain the same),
 // and the comments. information_schema's collation_name is NULL for a column
 // on its type's default and its column_default NULL for a generated column,
 // so neither would do. The table's comment and reltuples ride on each of its
@@ -68,7 +72,7 @@ var postgresQueries = engineQueries{
 			CASE WHEN a.attgenerated <> '' THEN pg_get_expr(ad.adbin, ad.adrelid) END,
 			COALESCE(cn.nspname::text, ''), COALESCE(co.collname::text, ''), COALESCE(pg_collation_is_visible(co.oid), false),
 			COALESCE(obj_description(t.oid, 'pg_class'), ''), '', '', t.reltuples::bigint,
-			COALESCE(tn.nspname::text, '')
+			COALESCE(tn.nspname::text, ''), COALESCE(tcn.nspname::text || '.' || tco.collname::text, '')
 		FROM information_schema.columns c
 		JOIN pg_namespace n ON n.nspname = c.table_schema::name
 		JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name::name
@@ -79,6 +83,8 @@ var postgresQueries = engineQueries{
 		LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace
 		JOIN pg_type ty ON ty.oid = a.atttypid
 		LEFT JOIN pg_namespace tn ON tn.oid = ty.typnamespace AND tn.nspname NOT IN ('pg_catalog', 'information_schema')
+		LEFT JOIN pg_collation tco ON tco.oid = ty.typcollation
+		LEFT JOIN pg_namespace tcn ON tcn.oid = tco.collnamespace
 		WHERE c.table_schema <> 'information_schema' AND left(c.table_schema, 3) <> 'pg_' AND %s
 		ORDER BY c.table_schema, c.table_name, c.ordinal_position`,
 	columnsFilter: [2]string{"c.table_schema::text", "c.table_name::text"},
@@ -128,7 +134,7 @@ var mysqlQueries = engineQueries{
 			CASE WHEN LOCATE('STORED GENERATED', c.extra) > 0 THEN 's' WHEN LOCATE('VIRTUAL GENERATED', c.extra) > 0 THEN 'v' ELSE '' END,
 			NULLIF(c.generation_expression, ''),
 			'', COALESCE(c.collation_name, ''), false,
-			t.table_comment, COALESCE(tc.character_set_name, ''), COALESCE(t.table_collation, ''), COALESCE(t.table_rows, -1), ''
+			t.table_comment, COALESCE(tc.character_set_name, ''), COALESCE(t.table_collation, ''), COALESCE(t.table_rows, -1), '', ''
 		FROM information_schema.columns c
 		JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
 		LEFT JOIN information_schema.collations tc ON tc.collation_name = t.table_collation
@@ -224,16 +230,16 @@ func readExtensions(ctx context.Context, q Querier, query string) (map[string]Ex
 func readColumns(ctx context.Context, q Querier, d render.Dialect, ts []target, e engineQueries, b *snapshotBuilder) error {
 	filter, args := pairsIn(d, e.columnsFilter, ts)
 	return eachRow(ctx, q, fmt.Sprintf(e.columns, filter), args, func(rows *sql.Rows) error {
-		var sch, table, name, typ, extra, colType, comment, identity, generated, collSchema, collName, tableComment, tableCharset, tableCollation, typeSchema string
+		var sch, table, name, typ, extra, colType, comment, identity, generated, collSchema, collName, tableComment, tableCharset, tableCollation, typeSchema, typeCollation string
 		var nullable, collVisible bool
 		var dflt, genExpr sql.NullString
 		var estimate int64
 		if err := rows.Scan(&sch, &table, &name, &typ, &nullable, &dflt, &extra, &colType,
-			&comment, &identity, &generated, &genExpr, &collSchema, &collName, &collVisible, &tableComment, &tableCharset, &tableCollation, &estimate, &typeSchema); err != nil {
+			&comment, &identity, &generated, &genExpr, &collSchema, &collName, &collVisible, &tableComment, &tableCharset, &tableCollation, &estimate, &typeSchema, &typeCollation); err != nil {
 			return err
 		}
 		col := Column{Name: name, Type: typ, Nullable: nullable, ColumnType: colType, Comment: comment,
-			Collation: Key(collSchema, collName), CollationVisible: collVisible, TypeSchema: typeSchema}
+			Collation: Key(collSchema, collName), CollationVisible: collVisible, TypeSchema: typeSchema, TypeCollation: typeCollation}
 		kind, ok := identityKinds[identity]
 		if !ok {
 			return fmt.Errorf("%w: identity %q on %s.%s", ErrUnknownColumnKind, identity, table, name)
@@ -282,7 +288,14 @@ const (
 	// described. indoption holds one flag word per key column, bit 1 DESC
 	// and bit 2 NULLS FIRST; a partial index's predicate is pg_get_expr of
 	// indpred, NULL for an index that is not. indisvalid and indisready say
-	// how far its build got.
+	// how far its build got. The last column is each key's own collation:
+	// indcollation records the collation every collatable key compares
+	// under, its column's unless the key states another, so a key whose
+	// entry differs from its column's attcollation stated one (measured on
+	// Postgres 17 and 18: pg_get_indexdef prints COLLATE for exactly those
+	// keys, and a key that states none follows its column when the column's
+	// collation changes), written qualified with whether the search path
+	// finds it, and every other key empty.
 	pgIndexQuery = `SELECT n.nspname, c.relname, i.indisprimary, i.indisunique,
 			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
 				FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
@@ -293,7 +306,15 @@ const (
 				FROM unnest(i.indoption::int2[]) WITH ORDINALITY AS o(opt, ord)
 				WHERE o.ord <= i.indnkeyatts),
 			pg_get_expr(i.indpred, i.indrelid),
-			0 = ANY (i.indkey::int2[]), i.indisvalid, i.indisready
+			0 = ANY (i.indkey::int2[]), i.indisvalid, i.indisready,
+			(SELECT string_agg(CASE WHEN k.coll <> 0 AND k.coll <> a.attcollation
+					THEN kn.nspname || '.' || ko.collname || chr(30) || CASE WHEN pg_collation_is_visible(ko.oid) THEN 't' ELSE 'f' END
+					ELSE '' END, chr(31) ORDER BY k.ord)
+				FROM unnest(i.indkey::int2[], i.indcollation::oid[]) WITH ORDINALITY AS k(attnum, coll, ord)
+				LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+				LEFT JOIN pg_collation ko ON ko.oid = k.coll
+				LEFT JOIN pg_namespace kn ON kn.oid = ko.collnamespace
+				WHERE k.ord <= i.indnkeyatts)
 		FROM pg_index i
 		JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_class x ON x.oid = i.indexrelid
@@ -424,11 +445,12 @@ func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []a
 	return eachRow(ctx, q, fmt.Sprintf(pgIndexQuery, filter), args, func(rows *sql.Rows) error {
 		var sch, table, name string
 		var primary, unique, expr, valid, ready bool
-		var cols, opts, pred sql.NullString
-		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred, &expr, &valid, &ready); err != nil {
+		var cols, opts, pred, colls sql.NullString
+		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred, &expr, &valid, &ready, &colls); err != nil {
 			return err
 		}
 		t := b.table(sch, table)
+		collations := pgKeyCollations(colls, t)
 		if !valid {
 			t.InvalidIndexes = append(t.InvalidIndexes, InvalidIndex{Name: name, Ready: ready})
 		}
@@ -439,16 +461,48 @@ func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []a
 		case primary:
 			t.PrimaryKey = splitCols(cols)
 			t.PrimaryKeyName = name
+			t.PrimaryKeyCollations = collations
 			return nil
 		}
 		orders, err := pgOrders(opts)
 		if err != nil {
 			return fmt.Errorf("sqlb/catalog: index %s: %w", name, err)
 		}
-		t.Indexes = append(t.Indexes, schema.Index{Name: name, Columns: splitCols(cols), Unique: unique, Orders: orders, Where: pred.String})
+		t.Indexes = append(t.Indexes, schema.Index{Name: name, Columns: splitCols(cols), Unique: unique, Orders: orders, Collations: collations, Where: pred.String})
 		return nil
 	})
 }
+
+// pgKeyCollations reads the index query's key collations: one entry per key,
+// "schema.name" and a visibility flag for a key that states a collation of
+// its own, empty for one that does not. The visibility of each goes into
+// t's VisibleCollations. It is nil when no key states one, which is what an
+// index described without key collations means too.
+func pgKeyCollations(s sql.NullString, t *Table) []string {
+	entries := splitCols(s)
+	var out []string
+	for i, e := range entries {
+		name, visible, ok := strings.Cut(e, pgVisibleSep)
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make([]string, len(entries))
+		}
+		out[i] = name
+		if visible == "t" {
+			if t.VisibleCollations == nil {
+				t.VisibleCollations = map[string]bool{}
+			}
+			t.VisibleCollations[name] = true
+		}
+	}
+	return out
+}
+
+// pgVisibleSep separates a key collation from its visibility flag in the
+// index query's output: chr(30), which no identifier holds.
+const pgVisibleSep = "\x1e"
 
 func readPostgresForeignKeys(ctx context.Context, q Querier, filter string, args []any, b *snapshotBuilder) error {
 	return eachRow(ctx, q, fmt.Sprintf(pgForeignKeyQuery, filter), args, func(rows *sql.Rows) error {

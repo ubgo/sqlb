@@ -36,7 +36,7 @@ import (
 // The pinned checksums. checksumFrozen may never change.
 const (
 	checksumFrozen  = "d1:d5cf583559b290991f3b46f09c7519567e5d55b1799eb46a97f80bdf4a813e4c"
-	checksumFull    = "d1:6fa360cd1b8103d50f8e017998eeb02562af8ee4c840a8572b5fc228048fd38f"
+	checksumFull    = "d1:51858e5315152fa07e527dfc7f4a96e4e977a746cdf6bcbd050c5c0ca7d4b52b"
 	checksumMinimal = "d1:a21c07a4ede6042b99395977c501cf7cbc2e43d0dd0569bc258ec0e821edf4a0"
 )
 
@@ -104,7 +104,8 @@ func frozenDefinition() []schema.Table {
 // Added with the fields for checks, identities, generated columns, collations
 // and engine indexes: an identity of each kind, a stored and a virtual
 // generated column, a collation, a check on two tables and an engine index;
-// then a table's default charset and collation (MySQL's table options).
+// then a table's default charset and collation (MySQL's table options); then
+// the collations an index key and a primary key's part state of their own.
 func fullDefinition() []schema.Table {
 	tables := frozenDefinition()
 	for i := range tables {
@@ -116,6 +117,8 @@ func fullDefinition() []schema.Table {
 			t.Charset, t.Collation = "utf8mb4", "utf8mb4_bin"
 			t.Checks = []schema.Check{{Name: "widgets_name_ok", Expr: `"name" <> ''`}}
 			t.EngineIndexes = []schema.EngineIndexRef{{Name: "widgets_name_trgm"}}
+			t.PrimaryKeyCollations = []string{"BINARY"}
+			t.Indexes[0].Collations = []string{"", "NOCASE"}
 		case "audit":
 			setColumn(t, "n", func(c *schema.Column) { c.Identity = schema.IdentityByDefault })
 			setColumn(t, "score", func(c *schema.Column) { c.Generated = schema.Generated{Expr: `("n" * 2)`, Stored: true} })
@@ -229,7 +232,7 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 		"Alias":                {how: "skipped", reason: "it names the table in queries and is not part of what the database holds"},
 		"Columns":              {how: "line", wire: "column"},
 		"PrimaryKey":           {how: "line", wire: "primary_key"},
-		"PrimaryKeyCollations": {how: "skipped", reason: "only a collation change's duplicate check reads it, from the declaration; no plan compares it with the catalogue, which does not read it"},
+		"PrimaryKeyCollations": {how: "line", wire: "primary_key_collations"},
 		"Indexes":              {how: "line", wire: "index"},
 		"ForeignKeys":          {how: "line", wire: "foreign_key"},
 		"Comment":              {how: "line", wire: "comment"},
@@ -265,7 +268,7 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 		"Columns":    {how: "line", wire: "columns"},
 		"Unique":     {how: "line", wire: "unique"},
 		"Orders":     {how: "line", wire: "orders"},
-		"Collations": {how: "skipped", reason: "only a collation change's duplicate check reads it, from the declaration; no plan compares it with the catalogue, which does not read it"},
+		"Collations": {how: "line", wire: "collations"},
 		"Where":      {how: "line", wire: "where"},
 	},
 	reflect.TypeFor[schema.KeyOrder](): {

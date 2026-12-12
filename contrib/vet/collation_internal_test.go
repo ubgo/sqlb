@@ -45,7 +45,7 @@ func TestCompareTables_Collations(t *testing.T) {
 		{"postgres bare name off the path", render.DialectPostgres, schema.Table{}, "widgets_ci", pgHidden,
 			"the DDL's collation is widgets_ci, the database's is shop.widgets_ci", false},
 		{"postgres none, made C", render.DialectPostgres, schema.Table{}, "", pgC,
-			"the database's collation is pg_catalog.C and the DDL states none (a column that states none has the database's default)", true},
+			"the database's collation is pg_catalog.C and the DDL states none (a column that states none has the database's default, or its type's for a domain declared with a COLLATE)", true},
 		{"mysql none, table default", render.DialectMySQL, schema.Table{}, "", my("utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"), "", false},
 		{"mysql bin in capitals", render.DialectMySQL, schema.Table{}, "UTF8MB4_BIN", my("utf8mb4_bin", "utf8mb4_0900_ai_ci"), "", false},
 		{"mysql old utf8 spelling", render.DialectMySQL, schema.Table{}, "utf8_bin", my("utf8mb3_bin", "utf8mb4_0900_ai_ci"), "", false},
