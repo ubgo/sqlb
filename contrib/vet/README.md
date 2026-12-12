@@ -165,7 +165,7 @@ go run github.com/ubgo/sqlb/contrib/vet/cmd/sqlb vet --dsn ./app.db ./...
 
 `--dsn` picks the driver from the connection string: a `postgres://` or `postgresql://` URL is Postgres through `pgx`, anything else is a SQLite path through `modernc.org/sqlite`. The source checks always run; `--dsn` adds the schema diff.
 
-To keep a binary instead, `go install github.com/ubgo/sqlb/contrib/vet/cmd/sqlb@latest`, or install the prebuilt `sqlb` and `sqlbvet` together from the [`sqlb` releases](https://github.com/ubgo/sqlb/releases?q=sqlb%2F&expanded=true) with the install script, which takes `VERSION=v0.1.1` to pin a release and `INSTALL_DIR=$HOME/.local/bin` to install without sudo; on Windows, `install.ps1` beside it:
+To keep a binary instead, `go install github.com/ubgo/sqlb/contrib/vet/cmd/sqlb@latest` (each release also carries the module tag `contrib/vet/cmd/sqlb/vX.Y.Z` that `@latest` resolves; `sqlb version` prints the version, commit and build time of the binary you have, `--json` as JSON), or install the prebuilt `sqlb` and `sqlbvet` together from the [`sqlb` releases](https://github.com/ubgo/sqlb/releases?q=sqlb%2F&expanded=true) with the install script, which takes `VERSION=v0.1.1` to pin a release and `INSTALL_DIR=$HOME/.local/bin` to install without sudo; on Windows, `install.ps1` beside it:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/ubgo/sqlb/main/install.sh | sh

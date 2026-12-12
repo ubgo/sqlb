@@ -4,6 +4,16 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/vet/cmd/sqlb 0.1.5] - 2026-12-12
+
+### Added
+
+- **`sqlb version` (also `sqlb --version`, `--json` for one JSON object) prints the version, commit and build time.** Use case: someone reporting a finding, or checking that an upgrade took, can say which `sqlb` they ran. The command links `github.com/ubgo/buildinfo`, so the version, commit and time volt stamps into a release binary land (the release build warned that its `-X` targets were missing, since the binary had no such symbols); a `go install …@vX` binary reports the module version.
+
+### Fixed
+
+- **`go install github.com/ubgo/sqlb/contrib/vet/cmd/sqlb@latest` installs the newest command again.** Go resolves the nested module by tags named `contrib/vet/cmd/sqlb/vX.Y.Z`, and releases were tagged `sqlb/vX.Y.Z` only, so `@latest` stayed on the hand-made `contrib/vet/cmd/sqlb/v0.1.2` (built with `contrib/vet` v0.1.2) through four releases. From this release volt (0.3.5 and later) pushes the module tag beside the CLI tag at the same commit.
+
 ## [contrib/vet/cmd/sqlb 0.1.4] - 2026-12-12
 
 ### Changed
