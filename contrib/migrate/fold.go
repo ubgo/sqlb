@@ -543,7 +543,8 @@ func describedTable(engine, defaultSchema string, t schema.Table) catalog.Table 
 	reads := catalogReads[engine]
 	lt := catalog.Table{
 		Schema: sch, Name: t.Name, Charset: t.Charset, Collation: t.Collation, EstimatedRows: estimateNotRead,
-		PrimaryKey: slices.Clone(t.PrimaryKey), Indexes: namedIndexes(engine, t), EngineIndexes: slices.Clone(t.EngineIndexes),
+		PrimaryKey: slices.Clone(t.PrimaryKey), PrimaryKeyCollations: slices.Clone(t.PrimaryKeyCollations),
+		Indexes: namedIndexes(engine, t), EngineIndexes: slices.Clone(t.EngineIndexes),
 		Checks: slices.Clone(t.Checks),
 	}
 	if reads.comments {
@@ -619,7 +620,7 @@ func namedIndexes(engine string, t schema.Table) []schema.Index {
 		taken[ix.Name] = true
 	}
 	for i, ix := range t.Indexes {
-		ix.Columns, ix.Orders = slices.Clone(ix.Columns), slices.Clone(ix.Orders)
+		ix.Columns, ix.Orders, ix.Collations = slices.Clone(ix.Columns), slices.Clone(ix.Orders), slices.Clone(ix.Collations)
 		if ix.Name == "" && engine == render.DialectMySQL && len(ix.Columns) > 0 {
 			name := ix.Columns[0]
 			for n := 2; taken[name]; n++ {

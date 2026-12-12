@@ -154,6 +154,9 @@ type planner struct {
 	// column of one group plans nothing (plan_collation_fk.go).
 	mysqlGroup    *mysqlGroup
 	groupsPlanned map[string]bool
+	// collationChanging is every column whose collation the plan changes,
+	// by collationColumnKey, which createAfterCollationChanges reads.
+	collationChanging map[string]bool
 }
 
 // diff plans one owner: o's tables against live, the catalogue's snapshot of
@@ -187,8 +190,11 @@ func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, c
 	// An extended table is never created by its extension: the owner's view
 	// holds it, empty when its owner has not created it yet (claims.view).
 	existing = append(existing, o.extends...)
+	var made []createdTable
 	for _, t := range creationOrder(create) {
+		from := len(p.changes)
 		p.createTable(t)
+		made = append(made, createdTable{t: t, from: from, to: len(p.changes)})
 	}
 	slices.SortFunc(existing, func(a, b ownedTable) int {
 		return cmp.Or(strings.Compare(a.desc.Schema, b.desc.Schema), strings.Compare(a.desc.Name, b.desc.Name))
@@ -196,6 +202,7 @@ func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, c
 	for _, t := range existing {
 		p.compareTable(t, live.Tables[catalog.Key(t.desc.Schema, t.desc.Name)])
 	}
+	p.createAfterCollationChanges(made)
 	for _, rt := range h.retiredTables {
 		if _, ok := live.Tables[catalog.Key(rt.Schema, rt.Name)]; ok {
 			p.retiredLeft(tablePath(schema.Table{Schema: rt.Schema, Name: rt.Name}))
@@ -281,6 +288,10 @@ func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 	}
 	if !slices.Equal(t.desc.PrimaryKey, lt.PrimaryKey) {
 		p.refuse(tp, fmt.Sprintf("the primary key is %s in the database and %s declared; migrate never changes a primary key", cols(lt.PrimaryKey), cols(t.desc.PrimaryKey)), nil)
+	} else if d, l := catalog.KeyCollationDifference(lt.PrimaryKey, t.desc.PrimaryKeyCollations, lt.PrimaryKeyCollations, lt); d != nil {
+		// A key part's own collation is part of what the key enforces
+		// (SQLite's PRIMARY KEY (code COLLATE NOCASE)).
+		p.refuse(tp, fmt.Sprintf("the primary key is %s in the database and %s declared; migrate never changes a primary key", cols(l), cols(d)), nil)
 	}
 	// A table's default charset and collation (MySQL's table options) are
 	// compared where the definition states them: a table adopted, or one
@@ -491,7 +502,7 @@ func defaultCollationText(engine string, lt catalog.Table) string {
 	case render.DialectSQLite:
 		return "default, " + catalog.SQLiteDefaultCollation
 	}
-	return "database's default"
+	return "database's default, or its type's for a domain declared with a COLLATE"
 }
 
 // declaredNullable is whether the declared column holds NULL as the engine
@@ -653,13 +664,16 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 			continue
 		}
 		what, differs := "the database's index has an expression key", true
-		if li, plain := liveByName[name]; plain {
-			what, differs = p.indexDifference(t.desc, ix, li, ip)
+		li, plain := liveByName[name]
+		if plain {
+			what, differs = p.indexDifference(t.desc, lt, ix, li, ip)
 		}
 		switch {
 		case !differs:
 		case !p.prev.declares(ip):
 			p.adopting(ip, what)
+		case plain && keyCollationDrift(ix, li, lt, p.prev.keyCollationsOf(ip)):
+			p.refuse(ip, fmt.Sprintf("%s; the owner's recorded state declared the same key collations, so the index was changed outside the definitions: declare the collations it has to keep it, or change it back by hand", what), nil)
 		default:
 			p.planIndex(indexChange{kind: ChangeReplaceIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: what, leftover: leftover(ix.Name)})
 		}
@@ -677,7 +691,7 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	}
 	undeclared := p.undeclaredIndexes(lt, matched)
 	for _, c := range missing {
-		dup, ok := p.sameShape(t.desc, *c.desc, undeclared)
+		dup, ok := p.sameShape(t.desc, lt, *c.desc, undeclared)
 		switch {
 		case ok && c.name == "":
 			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; declaring this key would make a second copy. Declare that index by its name instead", dup), nil)
@@ -798,25 +812,28 @@ func undeclaredNames(lt catalog.Table, undeclared []schema.Index, matched map[st
 // the declared ix, its columns, uniqueness, key orders and predicate, and
 // whether there is one: building ix would make a second copy of it (decision
 // A12). A predicate the engine could not compare is not the same shape.
-func (p *planner) sameShape(t schema.Table, ix schema.Index, undeclared []schema.Index) (string, bool) {
+func (p *planner) sameShape(t schema.Table, lt catalog.Table, ix schema.Index, undeclared []schema.Index) (string, bool) {
 	for _, li := range undeclared {
-		if _, differ := p.indexDifference(t, ix, li, ""); !differ {
+		if _, differ := p.indexDifference(t, lt, ix, li, ""); !differ {
 			return li.Name, true
 		}
 	}
 	return "", false
 }
 
-// indexDifference says how a declared index differs from a live one, and
-// whether it does: its columns, its uniqueness, the key orders it states and
-// its predicate. Two predicates whose texts differ are judged by the
+// indexDifference says how a declared index differs from a live one of lt,
+// and whether it does: its columns, its uniqueness, the key orders it states,
+// the collations its keys state of their own (catalog.KeyCollationDifference)
+// and its predicate. Two predicates whose texts differ are judged by the
 // engine's answer canonicalise gathered; one it could not give is reported
 // once, when the owner adopts the index (path not empty and not declared
 // before), and otherwise not judged.
-func (p *planner) indexDifference(t schema.Table, ix, li schema.Index, path string) (string, bool) {
+func (p *planner) indexDifference(t schema.Table, lt catalog.Table, ix, li schema.Index, path string) (string, bool) {
 	var what []string
 	if !slices.Equal(ix.Columns, li.Columns) {
 		what = append(what, fmt.Sprintf("columns: live %s, declared %s", cols(li.Columns), cols(ix.Columns)))
+	} else if d, l := catalog.KeyCollationDifference(ix.Columns, ix.Collations, li.Collations, lt); d != nil {
+		what = append(what, fmt.Sprintf("key collations: live %s, declared %s", strings.Join(l, ", "), strings.Join(d, ", ")))
 	}
 	if ix.Unique != li.Unique {
 		what = append(what, fmt.Sprintf("unique: live %t, declared %t", li.Unique, ix.Unique))
@@ -842,6 +859,28 @@ func (p *planner) indexDifference(t schema.Table, ix, li schema.Index, path stri
 		}
 	}
 	return strings.Join(what, "; "), len(what) > 0
+}
+
+// keyCollationDrift reports whether the declared index ix differs from the
+// live li of lt in its keys' own collations while its declaration states the
+// same ones the owner's recorded state did, recorded, in the encoding's list
+// form: the database's index was changed outside the definitions. Such a
+// difference is refused, never rebuilt away, as a column's collation drift
+// is (decision K2): the collation a unique key compares under is what it
+// enforces. A state written before key collations were encoded recorded
+// none, which reads as the definition having stated none.
+func keyCollationDrift(ix, li schema.Index, lt catalog.Table, recorded string) bool {
+	if !slices.Equal(ix.Columns, li.Columns) {
+		return false
+	}
+	if d, _ := catalog.KeyCollationDifference(ix.Columns, ix.Collations, li.Collations, lt); d == nil {
+		return false
+	}
+	declared := ""
+	if slices.ContainsFunc(ix.Collations, func(c string) bool { return c != "" }) {
+		declared = listText(ix.Collations)
+	}
+	return declared == recorded
 }
 
 // whereText is a predicate for a message, "none" for none.

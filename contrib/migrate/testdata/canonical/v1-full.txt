@@ -4,6 +4,7 @@ table "widgets" comment "Things for sale."
 table "widgets" charset "utf8mb4"
 table "widgets" collation "utf8mb4_bin"
 table "widgets" primary_key ["id"]
+table "widgets" primary_key_collations ["BINARY"]
 table "widgets" column "flags" type "json"
 table "widgets" column "flags" default "('{}')"
 table "widgets" column "id" type "bigint"
@@ -15,6 +16,7 @@ table "widgets" column "parent_id" type "bigint"
 table "widgets" column "parent_id" nullable true
 table "widgets" index "widgets_parent_name_key" columns ["parent_id" "name"]
 table "widgets" index "widgets_parent_name_key" unique true
+table "widgets" index "widgets_parent_name_key" collations ["" "NOCASE"]
 table "widgets" foreign_key #1 columns ["id" "name"]
 table "widgets" foreign_key #1 ref_table "app.catalogue"
 table "widgets" foreign_key #1 ref_columns ["widget_id" "label"]

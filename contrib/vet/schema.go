@@ -109,9 +109,13 @@ type CatalogueColumn struct {
 	// table, catalog.Table's Collation: MySQL's table default, BINARY on
 	// SQLite, empty on Postgres, whose default is the database's. Compare
 	// with CompareTables, never by string: see catalog.CollationIs.
+	// TypeCollation is catalog.Column's too: on Postgres the collation the
+	// column's type brings, a domain's own COLLATE for a column of such a
+	// domain, which the column has without stating it.
 	Collation        string
 	CollationVisible bool
 	TableCollation   string
+	TypeCollation    string
 }
 
 // Declarations finds every expr.Col[T] and sqlb.Col[T] call in the packages
@@ -304,7 +308,7 @@ func catalogueOf(snap catalog.Snapshot) Catalogue {
 	for _, t := range snap.Tables {
 		for _, c := range t.Columns {
 			col := CatalogueColumn{Type: c.Type, Nullable: c.Nullable, Default: c.Default, ColumnType: c.ColumnType,
-				Collation: c.Collation, CollationVisible: c.CollationVisible, TableCollation: t.Collation}
+				Collation: c.Collation, CollationVisible: c.CollationVisible, TableCollation: t.Collation, TypeCollation: c.TypeCollation}
 			cat.add(t.Schema, t.Name, c.Name, col, t.Schema == snap.DefaultSchema)
 		}
 	}
@@ -598,7 +602,7 @@ func CompareTables(dialect string, tables []schema.Table, cat Catalogue) []Findi
 // table whose default drifted is reported once, by CheckTables at the table,
 // and not again on every column that kept the declared default.
 func collationDifference(dialect string, t schema.Table, c schema.Column, got CatalogueColumn) (msg string, warn, differ bool) {
-	live := catalog.Column{Collation: got.Collation, CollationVisible: got.CollationVisible}
+	live := catalog.Column{Collation: got.Collation, CollationVisible: got.CollationVisible, TypeCollation: got.TypeCollation}
 	table := catalog.Table{Collation: cmp.Or(t.Collation, got.TableCollation)}
 	if catalog.CollationIs(c.Collation, live, table) {
 		return "", false, false
@@ -627,7 +631,7 @@ func defaultCollation(dialect, tableCollation string) string {
 	case render.DialectSQLite:
 		return "the default, " + catalog.SQLiteDefaultCollation
 	}
-	return "the database's default"
+	return "the database's default, or its type's for a domain declared with a COLLATE"
 }
 
 func deref(s *string) string {

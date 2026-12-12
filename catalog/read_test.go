@@ -69,7 +69,7 @@ func str(s string) *string { return &s }
 
 var columnCols = []string{"table_schema", "table_name", "column_name", "data_type", "nullable", "column_default", "extra", "column_type",
 	"comment", "identity", "generated", "generation_expression", "collation_schema", "collation_name", "collation_visible", "table_comment",
-	"table_charset", "table_collation", "estimate", "type_schema"}
+	"table_charset", "table_collation", "estimate", "type_schema", "type_collation"}
 
 // colRow is one row of the columns question, with every field a test does
 // not set at the value a plain column of a table with no estimate reads as.
@@ -86,7 +86,7 @@ type colRow struct {
 	charset, collation       string
 	estimate                 int64
 	estimateSet              bool
-	typeSchema               string
+	typeSchema, typeColl     string
 }
 
 func (r colRow) values() []driver.Value {
@@ -94,7 +94,7 @@ func (r colRow) values() []driver.Value {
 		r.estimate = -1
 	}
 	return []driver.Value{r.schema, r.table, r.name, r.typ, r.nullable, r.dflt, r.extra, r.colType,
-		r.comment, r.identity, r.generated, r.genExpr, r.collSchema, r.collName, r.collVisible, r.tableComment, r.charset, r.collation, r.estimate, r.typeSchema}
+		r.comment, r.identity, r.generated, r.genExpr, r.collSchema, r.collName, r.collVisible, r.tableComment, r.charset, r.collation, r.estimate, r.typeSchema, r.typeColl}
 }
 
 func colRows(rs ...colRow) [][]driver.Value {
@@ -150,16 +150,16 @@ func TestRead_Postgres(t *testing.T) {
 		{match: pgColumns, cols: columnCols, rows: colRows(
 			colRow{schema: "public", table: "orders", name: "id", typ: "bigint", identity: "a", tableComment: "the orders", estimate: 42, estimateSet: true},
 			colRow{schema: "public", table: "orders", name: "status", typ: "text", dflt: "'new'::text", comment: "where it is",
-				collSchema: "pg_catalog", collName: "default", collVisible: true, tableComment: "the orders", estimate: 42, estimateSet: true},
+				collSchema: "pg_catalog", collName: "default", collVisible: true, tableComment: "the orders", estimate: 42, estimateSet: true, typeColl: "pg_catalog.default"},
 			colRow{schema: "public", table: "orders", name: "total", typ: "bigint", generated: "s", genExpr: "(price * 2)", tableComment: "the orders", estimate: 42, estimateSet: true},
 			colRow{schema: "public", table: "orders", name: "half", typ: "bigint", nullable: true, generated: "v", genExpr: "(price / 2)", tableComment: "the orders", estimate: 42, estimateSet: true},
 			colRow{schema: "auth", table: "users", name: "id", typ: "text", nullable: true, identity: "d", collSchema: "auth", collName: "ci"},
 		)},
-		{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r"}, rows: [][]driver.Value{
-			{"public", "orders", true, true, "id", "orders_pkey", "0", nil, false, true, true},
-			{"public", "orders", false, false, "status" + sep + "id", "orders_recent", "0" + sep + "3", "(status <> 'done'::text)", false, true, true},
-			{"public", "orders", false, false, nil, "orders_lower", "0", nil, true, false, false},
-			{"auth", "users", false, true, nil, "users_bare", nil, nil, false, false, true},
+		{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r", "k"}, rows: [][]driver.Value{
+			{"public", "orders", true, true, "id", "orders_pkey", "0", nil, false, true, true, ""},
+			{"public", "orders", false, false, "status" + sep + "id", "orders_recent", "0" + sep + "3", "(status <> 'done'::text)", false, true, true, "pg_catalog.C\x1et" + sep},
+			{"public", "orders", false, false, nil, "orders_lower", "0", nil, true, false, false, nil},
+			{"auth", "users", false, true, nil, "users_bare", nil, nil, false, false, true, nil},
 		}},
 		{match: pgFKs, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}, rows: [][]driver.Value{
 			{"public", "orders", "orders_user_fk", "auth", "users", "c", "a", "user_id", "id", false},
@@ -194,7 +194,7 @@ func TestRead_Postgres(t *testing.T) {
 		Schema: "public", Name: "orders", Comment: "the orders", EstimatedRows: 42,
 		Columns: []catalog.Column{
 			{Name: "id", Type: "bigint", Identity: schema.IdentityAlways},
-			{Name: "status", Type: "text", Default: str("'new'::text"), Comment: "where it is", Collation: "pg_catalog.default", CollationVisible: true},
+			{Name: "status", Type: "text", Default: str("'new'::text"), Comment: "where it is", Collation: "pg_catalog.default", CollationVisible: true, TypeCollation: "pg_catalog.default"},
 			{Name: "total", Type: "bigint", Generated: schema.Generated{Expr: "(price * 2)", Stored: true}},
 			{Name: "half", Type: "bigint", Nullable: true, Generated: schema.Generated{Expr: "(price / 2)"}},
 		},
@@ -202,11 +202,13 @@ func TestRead_Postgres(t *testing.T) {
 		PrimaryKeyName: "orders_pkey",
 		Indexes: []schema.Index{{
 			Name: "orders_recent", Columns: []string{"status", "id"},
-			Orders: []schema.KeyOrder{{Direction: schema.Ascending, Nulls: schema.NullsLast}, {Direction: schema.Descending, Nulls: schema.NullsFirst}},
-			Where:  "(status <> 'done'::text)",
+			Orders:     []schema.KeyOrder{{Direction: schema.Ascending, Nulls: schema.NullsLast}, {Direction: schema.Descending, Nulls: schema.NullsFirst}},
+			Collations: []string{"pg_catalog.C", ""},
+			Where:      "(status <> 'done'::text)",
 		}},
-		EngineIndexes:  []schema.EngineIndexRef{{Name: "orders_lower"}},
-		InvalidIndexes: []catalog.InvalidIndex{{Name: "orders_lower"}},
+		VisibleCollations: map[string]bool{"pg_catalog.C": true},
+		EngineIndexes:     []schema.EngineIndexRef{{Name: "orders_lower"}},
+		InvalidIndexes:    []catalog.InvalidIndex{{Name: "orders_lower"}},
 		ForeignKeys: []schema.ForeignKey{{
 			Name: "orders_user_fk", Columns: []string{"user_id"}, RefTable: "auth.users", RefColumns: []string{"id"},
 			OnDelete: schema.Cascade, OnUpdate: schema.NoAction,
@@ -347,11 +349,15 @@ func TestRead_MySQL(t *testing.T) {
 }
 
 // sqliteTable is the canned answers for one SQLite table, by name.
-func sqliteTable(name string, strict, wr, pkIndexes int64, cols [][]driver.Value) []fakeQuery {
+func sqliteTable(name string, strict, wr int64, pkIndex string, cols [][]driver.Value) []fakeQuery {
 	a := []any{name}
+	var pk [][]driver.Value
+	if pkIndex != "" {
+		pk = [][]driver.Value{{pkIndex}}
+	}
 	return []fakeQuery{
 		{match: ltTable, args: a, cols: []string{"strict", "wr"}, rows: [][]driver.Value{{strict, wr}}},
-		{match: ltPKIndex, args: a, cols: []string{"n"}, rows: [][]driver.Value{{pkIndexes}}},
+		{match: ltPKIndex, args: a, cols: []string{"n"}, rows: pk},
 		{match: ltColumns, args: a, cols: []string{"name", "type", "notnull", "pk", "dflt"}, rows: cols},
 	}
 }
@@ -364,13 +370,13 @@ func sqliteTable(name string, strict, wr, pkIndexes int64, cols [][]driver.Value
 func TestRead_SQLite(t *testing.T) {
 	var qs []fakeQuery
 	// A rowid table whose TEXT key has its own index: the key may hold NULL.
-	qs = append(qs, sqliteTable("widgets", 0, 0, 1, [][]driver.Value{
+	qs = append(qs, sqliteTable("widgets", 0, 0, "sqlite_autoindex_widgets_1", [][]driver.Value{
 		{"sku", "text", int64(0), int64(2), nil},
 		{"shop", "text", int64(0), int64(1), nil},
 		{"name", "text", int64(1), int64(0), "'unnamed'"},
 	})...)
 	// A STRICT table: its key is NOT NULL whatever it says.
-	qs = append(qs, sqliteTable("orders", 1, 0, 1, [][]driver.Value{
+	qs = append(qs, sqliteTable("orders", 1, 0, "sqlite_autoindex_orders_1", [][]driver.Value{
 		{"id", "text", int64(0), int64(1), nil},
 		{"widget_shop", "text", int64(0), int64(0), nil},
 		{"widget_sku", "text", int64(0), int64(0), nil},
@@ -383,8 +389,10 @@ func TestRead_SQLite(t *testing.T) {
 			{"widgets_lower", int64(0), int64(0)},
 		}},
 		fakeQuery{match: ltIndexList, args: []any{"orders"}, cols: []string{"name", "unique", "partial"}},
-		fakeQuery{match: ltIndexInfo, args: []any{"widgets_named"}, cols: []string{"name", "desc"}, rows: [][]driver.Value{{"name", int64(1)}}},
-		fakeQuery{match: ltIndexInfo, args: []any{"widgets_lower"}, cols: []string{"name", "desc"}, rows: [][]driver.Value{{nil, int64(0)}}},
+		fakeQuery{match: ltIndexInfo, args: []any{"widgets_named"}, cols: []string{"name", "desc", "coll"}, rows: [][]driver.Value{{"name", int64(1), "BINARY"}}},
+		fakeQuery{match: ltIndexInfo, args: []any{"widgets_lower"}, cols: []string{"name", "desc", "coll"}, rows: [][]driver.Value{{nil, int64(0), "BINARY"}}},
+		fakeQuery{match: ltIndexInfo, args: []any{"sqlite_autoindex_widgets_1"}, cols: []string{"name", "desc", "coll"}, rows: [][]driver.Value{{"shop", int64(0), "rtrim"}, {"sku", int64(0), "BINARY"}}},
+		fakeQuery{match: ltIndexInfo, args: []any{"sqlite_autoindex_orders_1"}, cols: []string{"name", "desc", "coll"}, rows: [][]driver.Value{{"id", int64(0), "BINARY"}}},
 		fakeQuery{match: ltIndexSQL, args: []any{"widgets_named"}, cols: []string{"sql"}, rows: [][]driver.Value{{`CREATE INDEX widgets_named ON widgets (name DESC) WHERE name <> 'unnamed'`}}},
 		fakeQuery{match: ltFKs, args: []any{"widgets"}, cols: []string{"id", "table", "from", "to", "on_delete", "on_update"}},
 		fakeQuery{match: ltFKs, args: []any{"orders"}, cols: []string{"id", "table", "from", "to", "on_delete", "on_update"}, rows: [][]driver.Value{
@@ -407,6 +415,11 @@ func TestRead_SQLite(t *testing.T) {
 	w := snap.Tables["widgets"]
 	if w.Schema != "main" || !slices.Equal(w.PrimaryKey, []string{"shop", "sku"}) {
 		t.Fatalf("widgets key in key order: %+v", w)
+	}
+	// shop's column is NOCASE and its key part RTRIM, its own; sku's part
+	// compares as its column does.
+	if !slices.Equal(w.PrimaryKeyCollations, []string{"RTRIM", ""}) || snap.Tables["orders"].PrimaryKeyCollations != nil {
+		t.Fatalf("primary key collations: widgets %q, orders %q", w.PrimaryKeyCollations, snap.Tables["orders"].PrimaryKeyCollations)
 	}
 	if !w.Columns[0].Nullable || !w.Columns[1].Nullable || w.Columns[2].Nullable || *w.Columns[2].Default != "'unnamed'" {
 		t.Fatalf("a rowid table's TEXT key holds NULL unless NOT NULL: %+v", w.Columns)
@@ -485,7 +498,7 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		colRow{schema: "public", table: "t", name: "c", typ: "text", nullable: true},
 		colRow{schema: "public", table: "t", name: "d", typ: "text", nullable: true},
 	)}
-	pgIdx := fakeQuery{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r"}, rows: [][]driver.Value{{"public", "t", false, false, "c", "t_c", "0", nil, false, true, true}}}
+	pgIdx := fakeQuery{match: pgIndexes, cols: []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r", "k"}, rows: [][]driver.Value{{"public", "t", false, false, "c", "t_c", "0", nil, false, true, true, nil}}}
 	pgFK := fakeQuery{match: pgFKs, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}}
 	pgChk := fakeQuery{match: pgChecks, cols: []string{"s", "t", "n", "e", "v"}, rows: [][]driver.Value{{"public", "t", "t_check", "(c > 0)", true}}}
 	pgDep := fakeQuery{match: pgDependents, cols: []string{"s", "t", "a", "c", "k", "ds", "dt", "n"}, rows: [][]driver.Value{{"public", "t", int64(1), "c", "index", "public", "t", "t_c"}}}
@@ -497,11 +510,11 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 	myRef := fakeQuery{match: myReferences, cols: []string{"s", "t", "c", "fs", "ft", "n"}, rows: [][]driver.Value{{"app", "t", "c", "app", "u", "u_fk"}}}
 	myFK := fakeQuery{match: myFKs, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}, rows: [][]driver.Value{{"app", "t", "fk", "c", "app", "p", "x", "CASCADE", "NO ACTION"}}}
 	ltT := fakeQuery{match: ltTable, cols: []string{"strict", "wr"}, rows: [][]driver.Value{{int64(0), int64(0)}}}
-	ltPKI := fakeQuery{match: ltPKIndex, cols: []string{"n"}, rows: [][]driver.Value{{int64(0)}}}
+	ltPKI := fakeQuery{match: ltPKIndex, cols: []string{"n"}}
 	ltTSQL := fakeQuery{match: ltTableSQL, cols: []string{"sql"}, rows: [][]driver.Value{{"CREATE TABLE t (c TEXT COLLATE NOCASE)"}}}
 	ltCol := fakeQuery{match: ltColumns, cols: []string{"name", "type", "notnull", "pk", "dflt"}, rows: [][]driver.Value{{"c", "text", int64(0), int64(0), nil}}}
 	ltIdx := fakeQuery{match: ltIndexList, cols: []string{"name", "unique", "partial"}, rows: [][]driver.Value{{"i", int64(0), int64(1)}}}
-	ltInfo := fakeQuery{match: ltIndexInfo, cols: []string{"name", "desc"}, rows: [][]driver.Value{{"c", int64(0)}}}
+	ltInfo := fakeQuery{match: ltIndexInfo, cols: []string{"name", "desc", "coll"}, rows: [][]driver.Value{{"c", int64(0), "NOCASE"}}}
 	ltSQL := fakeQuery{match: ltIndexSQL, cols: []string{"sql"}, rows: [][]driver.Value{{"CREATE INDEX i ON t (c) WHERE c > 0"}}}
 	ltFK := fakeQuery{match: ltFKs, cols: []string{"id", "table", "from", "to", "on_delete", "on_update"}, rows: [][]driver.Value{{int64(0), "p", "c", nil, "NO ACTION", "NO ACTION"}}}
 	ltRefPK := fakeQuery{match: ltPK, cols: []string{"name"}, rows: [][]driver.Value{{"id"}}}
@@ -531,7 +544,7 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		{"pg index row fails", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, failRow(pgIdx)}},
 		{"pg index does not scan", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, noScan(pgIdx)}},
 		{"pg indoption not a number", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, with(pgIdx, func(q *fakeQuery) {
-			q.rows = [][]driver.Value{{"public", "t", false, false, "c", "t_c", "x", nil, false, true, true}}
+			q.rows = [][]driver.Value{{"public", "t", false, false, "c", "t_c", "x", nil, false, true, true, nil}}
 		})}},
 		{"pg foreign keys refused", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, refuse(pgFK)}},
 		{"pg foreign key does not scan", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, noScan(pgFK)}},

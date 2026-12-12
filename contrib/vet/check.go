@@ -47,6 +47,12 @@ const (
 	// predicates could not be compared, so nothing is claimed about them. A
 	// warning, never a silent pass.
 	FindingIndexPredicateNotCompared FindingKind = "index-predicate-not-compared"
+	// FindingKeyCollation: a key of the index, or a part of the primary key,
+	// compares under another collation of its own than the description
+	// states (pg.IndexKey(...).Collate, SQLite's Collate): a unique key that
+	// ignores case in one and not the other enforces something else. An
+	// error.
+	FindingKeyCollation FindingKind = "key-collation"
 )
 
 // Failing reports whether any finding is an error rather than a warning,

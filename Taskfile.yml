@@ -24,6 +24,7 @@ tasks:
       - task: typecheck
       - task: zerodep
       - task: deps:check
+      - task: cli:pins
       - task: reuse:check
       - task: tasks:check
       - task: docs:check
@@ -144,6 +145,11 @@ tasks:
       - |
         mods=$(find . -name go.mod -exec dirname {} \; | sort | while read -r d; do grep -qs '^internal: true' "$d/.volt.yml" || echo "$d"; done)
         go run ./internal/depcheck $mods
+
+  cli:pins:
+    desc: FAIL if a released command module (contrib/vet/cmd/sqlb) requires an older release of a module of this repository than its newest tag, which `go install` of the command would ship; needs the tags (git fetch --tags)
+    cmds:
+      - python3 scripts/check-cli-pins.py
 
   docs:check:
     desc: Verify the markdown - links resolve, anchors match, no rules, no hard wraps

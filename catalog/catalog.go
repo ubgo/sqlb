@@ -134,6 +134,21 @@ type Extension struct {
 // which is taken, and the planner must not use it. Such an index is still
 // listed where its shape puts it.
 //
+// An index key that states a collation of its own, one its column does not
+// have, has it in the index's Collations, one entry per key and empty for a
+// key that compares as its column does; Collations is nil when no key states
+// one. Postgres records the collation every key compares under (indcollation)
+// and SQLite reports it (pragma_index_xinfo's coll), so a key is read as
+// stating one exactly when it differs from its column's; a key that states
+// its own column's collation reads as stating none, which means the same.
+// PrimaryKeyCollations is the primary key's, the same way: SQLite lets a
+// primary key's part state one, Postgres's grammar does not. MySQL's index
+// keys take no collation, so both are always nil there. A Postgres key
+// collation is qualified, "schema.name", and VisibleCollations holds each one
+// the connection's search_path finds by its bare name, which is what lets a
+// declaration name it bare; compare a declared key collation with
+// [KeyCollationDifference], never as a string.
+//
 // ForeignKeys carry RefTable as "schema.table" always. Checks are the
 // table's CHECK constraints with the predicate as the engine prints it.
 // NotValid names every check and foreign key waiting for its validation, one
@@ -152,13 +167,17 @@ type Table struct {
 	Columns        []Column
 	PrimaryKey     []string
 	PrimaryKeyName string
-	Indexes        []schema.Index
-	EngineIndexes  []schema.EngineIndexRef
-	InvalidIndexes []InvalidIndex
-	ForeignKeys    []schema.ForeignKey
-	Checks         []schema.Check
-	NotValid       []string
-	Dependents     []Dependent
+	// PrimaryKeyCollations and VisibleCollations: see the key collations
+	// above.
+	PrimaryKeyCollations []string
+	VisibleCollations    map[string]bool
+	Indexes              []schema.Index
+	EngineIndexes        []schema.EngineIndexRef
+	InvalidIndexes       []InvalidIndex
+	ForeignKeys          []schema.ForeignKey
+	Checks               []schema.Check
+	NotValid             []string
+	Dependents           []Dependent
 }
 
 // InvalidIndex is an index Postgres does not use for queries, pg_index's
@@ -240,6 +259,15 @@ const (
 // declaration name it bare; compare a declared collation with
 // [SameCollation], never as a string.
 //
+// TypeCollation is, on Postgres, the collation the column's type gives a
+// column that states none, qualified as Collation is: the database's
+// default, pg_catalog.default, for text and the other built-in collatable
+// types, the domain's own for a domain declared with a COLLATE, and empty
+// for a type that takes none. It is what tells a collation the column's
+// definition stated from the one its type brings: a column of a domain
+// COLLATE "C" has the collation "C" while stating none. Always empty on
+// MySQL and SQLite, whose types bring no collation of their own.
+//
 // TypeSchema is, on Postgres, the schema of the column's type when the type
 // is not built in, an enum's, a domain's or an extension's, and empty for a
 // pg_catalog type; always empty on MySQL and SQLite, whose types have no
@@ -267,6 +295,7 @@ type Column struct {
 	CollationVisible bool
 	Unmodelled       string
 	TypeSchema       string
+	TypeCollation    string
 }
 
 // Key is the name a table is given to [Read] and kept under in

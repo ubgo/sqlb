@@ -54,7 +54,7 @@ func TestCatalog_PostgresReadsATableInItsOwnSchema(t *testing.T) {
 		}
 		unnamed := "'unnamed'::text"
 		text := func(name string, dflt *string) catalog.Column {
-			return catalog.Column{Name: name, Type: "text", ColumnType: "text", Default: dflt, Collation: "pg_catalog.default", CollationVisible: true}
+			return catalog.Column{Name: name, Type: "text", ColumnType: "text", Default: dflt, Collation: "pg_catalog.default", CollationVisible: true, TypeCollation: "pg_catalog.default"}
 		}
 		want := catalog.Table{
 			Schema: "cat_shop", Name: "cat_widgets", EstimatedRows: -1,
@@ -320,6 +320,95 @@ func TestCatalog_PostgresComparesCollationsInOneForm(t *testing.T) {
 		}
 		if want := map[string]bool{"bare": true, "qualified": true, "plain": false, "n": false}; !reflect.DeepEqual(stated, want) {
 			t.Errorf("stated collations %v, want %v", stated, want)
+		}
+	})
+}
+
+// TestCatalog_PostgresReadsDomainAndKeyCollations reads the two collations
+// that are not the column's own statement. A column of a domain declared
+// COLLATE "C" has "C" without stating it, which is its TypeCollation, so it
+// is not reported as stating one, and a column of the domain that states
+// another is. An index key that states its own collation, written by
+// pg.IndexKey(...).Collate and Collation, is read into the index's
+// Collations, qualified, with its visibility, and one that states its own
+// column's collation reads as stating none; KeyCollationDifference judges
+// both against the description. Postgres keeps a key's own collation when the
+// column's changes, and a key that states none follows the column.
+func TestCatalog_PostgresReadsDomainAndKeyCollations(t *testing.T) {
+	ctx := context.Background()
+	inTx(t, func(tx *sql.Tx) {
+		exec(t, tx,
+			`CREATE DOMAIN cat_kc_c AS text COLLATE "C"`,
+			`CREATE SCHEMA cat_kc_hidden`,
+			`CREATE COLLATION cat_kc_hidden.kc FROM "C"`,
+			`CREATE TABLE cat_kc (a cat_kc_c, b text, c cat_kc_c COLLATE "POSIX", g cat_kc_c[], n bigint)`,
+		)
+		tbl := sqlb.Table{Name: "cat_kc"}
+		a, b, c := sqlb.Col[string](tbl, "a"), sqlb.Col[string](tbl, "b"), sqlb.Col[string](tbl, "c")
+		ix := pg.CreateIndex(pg.Index{Name: "cat_kc_keys"}, tbl).Unique().
+			On(pg.IndexKey(b).Collate("C"), pg.IndexKey(a), pg.IndexKey(c).Collate("POSIX"), pg.IndexKey(b).Collation(pg.Collation{Schema: "cat_kc_hidden", Name: "kc"}).Desc())
+		s, err := ix.Build()
+		runTx(t, tx, s, err)
+		declared, err := ix.Describe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_kc"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lt := snap.Tables["cat_kc"]
+		type facts struct {
+			coll, typeColl string
+			stated         bool
+		}
+		got := map[string]facts{}
+		for _, col := range lt.Columns {
+			got[col.Name] = facts{col.Collation, col.TypeCollation, catalog.HasStatedCollation(col, lt)}
+		}
+		want := map[string]facts{
+			"a": {"pg_catalog.C", "pg_catalog.C", false},
+			"b": {"pg_catalog.default", "pg_catalog.default", false},
+			"c": {"pg_catalog.POSIX", "pg_catalog.C", true},
+			"g": {"pg_catalog.C", "pg_catalog.C", false},
+			"n": {"", "", false},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("column collations %+v, want %+v", got, want)
+		}
+		if !catalog.CollationIs("", lt.Columns[0], lt) {
+			t.Error("a column of a domain with a COLLATE, stating none, is reported as differing from a declaration stating none")
+		}
+		if len(lt.Indexes) != 1 {
+			t.Fatalf("indexes: %+v", lt.Indexes)
+		}
+		live := lt.Indexes[0]
+		if want := []string{"pg_catalog.C", "", "", "cat_kc_hidden.kc"}; !slices.Equal(live.Collations, want) {
+			t.Fatalf("key collations %q, want %q", live.Collations, want)
+		}
+		if !lt.VisibleCollations["pg_catalog.C"] || lt.VisibleCollations["cat_kc_hidden.kc"] {
+			t.Fatalf("visible collations %v", lt.VisibleCollations)
+		}
+		if d, l := catalog.KeyCollationDifference(live.Columns, declared.Collations, live.Collations, lt); d != nil {
+			t.Fatalf("the index as built differs from its description: declared %q, live %q", d, l)
+		}
+		// Declared without its own collations, or with the hidden one bare,
+		// it differs on exactly those keys.
+		if d, l := catalog.KeyCollationDifference(live.Columns, nil, live.Collations, lt); !slices.Equal(d, []string{"b", "b"}) || !slices.Equal(l, []string{"b COLLATE pg_catalog.C", "b COLLATE cat_kc_hidden.kc"}) {
+			t.Fatalf("an index declared with no key collations: declared %q, live %q", d, l)
+		}
+		if d, _ := catalog.KeyCollationDifference(live.Columns, []string{"C", "", "POSIX", "kc"}, live.Collations, lt); !slices.Equal(d, []string{"b COLLATE kc"}) {
+			t.Fatalf("a collation the search path does not find, named bare: %q", d)
+		}
+		// The key that states its own keeps it when the column changes; the
+		// one that states none follows the column.
+		exec(t, tx, `ALTER TABLE cat_kc ALTER COLUMN b TYPE text COLLATE "POSIX", ALTER COLUMN a TYPE text COLLATE "POSIX"`)
+		snap, err = catalog.Read(ctx, tx, postgres.Dialect{}, []string{"cat_kc"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snap.Tables["cat_kc"].Indexes[0].Collations; !slices.Equal(got, []string{"pg_catalog.C", "", "", "cat_kc_hidden.kc"}) {
+			t.Fatalf("after the columns changed, key collations %q", got)
 		}
 	})
 }

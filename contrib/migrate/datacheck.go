@@ -545,7 +545,7 @@ func runRestatement(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCh
 		case c.Collation != "" && !catalog.SameCollation(c.Collation, lc):
 			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with %s, which would change it; no definition declared that collation, so the column was changed after the plan was made (outside the files, for a versioned file): make its collation %s %s, then run again",
 				ErrColumnDrifted, c.Table, c.Column, lc.Collation, c.Collation, c.Collation, how)
-		case c.Collation == "" && catalog.HasStatedCollation(lc, lt):
+		case c.Collation == "" && restatedChanges(lc, lt):
 			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with none, which gives it the %s; no definition declared that collation, so the column was changed after the plan was made (outside the files, for a versioned file): make its collation that default %s, then run again",
 				ErrColumnDrifted, c.Table, c.Column, lc.Collation, restatedDefault(d, lt), how)
 		}
@@ -556,6 +556,19 @@ func runRestatement(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCh
 		}
 	}
 	return nil
+}
+
+// restatedChanges reports whether restating the column lc of lt with no
+// collation changes the collation it has: it has one a column that states
+// none would not. On Postgres that is judged against the database's default
+// and never against the collation the column's type brings
+// (catalog.Column.TypeCollation), because the only Postgres statement that
+// restates a column is a type change, SET DATA TYPE, which gives it the new
+// type's collation: a column of a domain declared COLLATE "C" changed to
+// text goes from "C" to the default, measured on Postgres 17 and 18.
+func restatedChanges(lc catalog.Column, lt catalog.Table) bool {
+	lc.TypeCollation = ""
+	return catalog.HasStatedCollation(lc, lt)
 }
 
 // restatedDefault names, for a message, the collation a restated column that

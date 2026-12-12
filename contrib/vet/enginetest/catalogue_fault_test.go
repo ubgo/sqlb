@@ -36,13 +36,13 @@ func injected(qs []fakeQuery) bool {
 // catalogueCols are the columns catalog's information_schema reader selects.
 var catalogueCols = []string{"table_schema", "table_name", "column_name", "data_type", "nullable", "column_default", "extra", "column_type",
 	"comment", "identity", "generated", "generation_expression", "collation_schema", "collation_name", "collation_visible", "table_comment",
-	"table_charset", "table_collation", "estimate", "type_schema"}
+	"table_charset", "table_collation", "estimate", "type_schema", "type_collation"}
 
 // catRow is one canned column row: the eight values vet reads, followed by
 // what catalog also reads for a plain column of a table with no estimate,
 // which vet does not look at.
 func catRow(sch, table, name, typ string, nullable bool, dflt driver.Value, extra string) []driver.Value {
-	return []driver.Value{sch, table, name, typ, nullable, dflt, extra, "", "", "", "", nil, "", "", false, "", "", "", int64(-1), ""}
+	return []driver.Value{sch, table, name, typ, nullable, dflt, extra, "", "", "", "", nil, "", "", false, "", "", "", int64(-1), "", ""}
 }
 
 // The questions catalog asks besides columns, keys and foreign keys, each
@@ -61,7 +61,7 @@ var (
 // pgIndexCols and pgForeignKeyCols are the columns of catalog's Postgres
 // index and foreign-key questions.
 var (
-	pgIndexCols      = []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r"}
+	pgIndexCols      = []string{"s", "t", "p", "u", "c", "n", "o", "w", "x", "v", "r", "k"}
 	pgForeignKeyCols = []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}
 )
 
@@ -183,11 +183,11 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 	pgDef := fakeQuery{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}}
 	pgCols := fakeQuery{match: columnsOf, cols: catalogueCols, rows: [][]driver.Value{catRow("public", "keyless", "id", "bigint", false, nil, "")}}
 	pgIdx := fakeQuery{match: pgIndexes, cols: pgIndexCols, rows: [][]driver.Value{
-		{"public", "orders", true, true, "a" + sep + "b", "orders_pkey", "0" + sep + "0", nil, false, true, true},
-		{"public", "orders", false, true, "code", "orders_code", "0", nil, false, true, true},
-		{"auth", "users", true, true, "id", "users_pkey", "0", nil, false, true, true},
-		{"public", "bare", false, false, nil, "bare_idx", nil, nil, false, true, true},
-		{"public", "runs", false, false, "account_id" + sep + "started_at", "runs_recent", "0" + sep + "3", "(record_path IS NULL)", false, true, true},
+		{"public", "orders", true, true, "a" + sep + "b", "orders_pkey", "0" + sep + "0", nil, false, true, true, nil},
+		{"public", "orders", false, true, "code", "orders_code", "0", nil, false, true, true, nil},
+		{"auth", "users", true, true, "id", "users_pkey", "0", nil, false, true, true, nil},
+		{"public", "bare", false, false, nil, "bare_idx", nil, nil, false, true, true, nil},
+		{"public", "runs", false, false, "account_id" + sep + "started_at", "runs_recent", "0" + sep + "3", "(record_path IS NULL)", false, true, true, nil},
 	}}
 	pgFK := fakeQuery{match: pgForeignKeys, cols: pgForeignKeyCols, rows: [][]driver.Value{
 		{"public", "orders", "orders_user_fk", "auth", "users", "c", "a", "user_id", "id", true},
@@ -219,7 +219,7 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 		t.Fatalf("a table without keys: %+v, %v", k, ok)
 	}
 	badOption := pgIdx
-	badOption.rows = [][]driver.Value{{"public", "runs", false, false, "a", "runs_a", "x", nil, false, true, true}}
+	badOption.rows = [][]driver.Value{{"public", "runs", false, false, "a", "runs_a", "x", nil, false, true, true, nil}}
 	if _, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgExtensions, pgCols, badOption, pgFK, pgChecks, pgDependents}}).open(), render.DialectPostgres); err == nil {
 		t.Error("an indoption word that is not a number read cleanly")
 	}

@@ -210,6 +210,7 @@ func (e *encoder) table(t schema.Table, h hints) error {
 	e.text(path, "charset", t.Charset)
 	e.text(path, "collation", t.Collation)
 	e.list(path, "primary_key", t.PrimaryKey)
+	e.collations(path, "primary_key_collations", t.PrimaryKeyCollations)
 	e.list(path, "renamed_from", h.renamedFrom[path])
 	if err := writeObjects(e, h, path, "column", false, t.Columns, func(c schema.Column) string { return c.Name }, writeColumn); err != nil {
 		return err
@@ -328,6 +329,8 @@ func writeEngineIndex(e *encoder, path string, _ schema.EngineIndexRef) {
 // writeIndex writes an index's fields. Its name is in its path. Orders is
 // written whenever it is set, even when every key takes the default order,
 // because a stated order is judged by a comparison and an unstated one is not.
+// Collations is written only when a key states one (collations), so an index
+// that states none encodes as it did before key collations were encoded.
 func writeIndex(e *encoder, path string, ix schema.Index) {
 	e.list(path, "columns", ix.Columns)
 	e.flag(path, "unique", ix.Unique)
@@ -338,6 +341,7 @@ func writeIndex(e *encoder, path string, ix schema.Index) {
 		}
 		e.line(path, "orders", "["+strings.Join(values, " ")+"]")
 	}
+	e.collations(path, "collations", ix.Collations)
 	e.text(path, "where", ix.Where)
 }
 
@@ -391,6 +395,16 @@ func (e *encoder) list(path, field string, v []string) {
 		return
 	}
 	e.line(path, field, listText(v))
+}
+
+// collations writes the collations a key's parts state of their own, one
+// per part, "" for a part that states none, only when one does: a key that
+// states none writes no line, which keeps every encoding written before key
+// collations were compared byte for byte the same.
+func (e *encoder) collations(path, field string, v []string) {
+	if slices.ContainsFunc(v, func(c string) bool { return c != "" }) {
+		e.line(path, field, listText(v))
+	}
 }
 
 // listText is a list of names as the encoding writes it: each quoted, in
