@@ -4,9 +4,11 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/vet/cmd/sqlb 0.1.4] - 2026-12-12
+
 ### Changed
 
-- **`contrib/vet/cmd/sqlb` requires the root v0.1.16 and `contrib/vet` v0.1.6**, the newest releases (it required the root v0.1.11 and `contrib/vet` v0.1.5, without the collation checks).
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.16 and `contrib/vet` v0.1.7**, the newest releases, with the key collation and domain fixes (it required the root v0.1.11 and `contrib/vet` v0.1.5, without the collation checks).
 
 ## [contrib/vet 0.1.7] - 2026-12-12
 
