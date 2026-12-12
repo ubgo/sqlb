@@ -142,6 +142,12 @@ type planner struct {
 	// both folded into the column's one change (plan_mysql.go).
 	modify      []columnDifference
 	defaultDiff *columnDifference
+	// collation is the planned collation change of the column being
+	// compared, nil for none (plan_collation.go), and rebuildCollations
+	// every one of the SQLite table being compared, by column, which its
+	// rebuild makes.
+	collation         *collationChange
+	rebuildCollations map[string]collationChange
 }
 
 // diff plans one owner: o's tables against live, the catalogue's snapshot of
@@ -413,12 +419,19 @@ func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) str
 // different one is refused when the owner adopts the column and changed
 // (alterType) when it declared it before, and one the catalogue cannot
 // compare is reported. Its nullability and default are compared as
-// plan_default_null.go says. A change of identity, generated
-// expression or collation is refused whether or not the owner declared the
-// column before: no engine changes one in place, and dropping and adding the
-// column is not a change a plan makes. A collation the column has and does
-// not declare, other than the one it would take without one, is reported.
+// plan_default_null.go says. A change of identity or generated expression is
+// refused whether or not the owner declared the column before: no engine
+// changes one in place, and dropping and adding the column is not a change a
+// plan makes. A collation is changed when the definition's changed since the
+// owner's recorded state, and refused or reported otherwise, as
+// plan_collation.go says.
 func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
+	var coll collationDecision
+	p.collation = nil
+	if p.reads.collations {
+		coll = p.decideCollation(lt, c, lc, cp)
+		p.collation = coll.change
+	}
 	if p.engine == render.DialectMySQL {
 		defer p.planMySQLColumn(t, lt, c, lc, cp)
 	}
@@ -450,15 +463,13 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 		}
 	}
 	if p.reads.collations {
-		if !catalog.SameCollation(c.Collation, lc) {
-			p.refuse(cp, fmt.Sprintf("collation: live %s, declared %s; a collation is not changed in place by a plan", lc.Collation, c.Collation), nil)
-		}
-		// A collation the column has and the definition does not state is
-		// drift a comparison of stated collations cannot see: reported on
-		// every run, never changed, since the definition may simply not
-		// say what it relies on.
-		if c.Collation == "" && catalog.HasStatedCollation(lc, lt) {
-			p.report(cp, fmt.Sprintf("collation: live %s, declared none (a column that states none has the %s); state it with ColumnCollate to have it compared, or change the column", lc.Collation, defaultCollationText(p.engine, lt)))
+		switch {
+		case coll.refuse != "":
+			p.refuse(cp, coll.refuse, nil)
+		case coll.report != "":
+			p.report(cp, coll.report)
+		case coll.change != nil:
+			p.planCollation(t, lt, c, cp, coll.change)
 		}
 	}
 	p.compareComment(t.desc, c.Name, cp, c.Comment, lc.Comment)

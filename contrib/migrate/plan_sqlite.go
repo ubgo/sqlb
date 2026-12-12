@@ -90,8 +90,8 @@ func (p *planner) needRebuild(k ChangeKind, path, what string, effect Effect, ch
 // changesAt and constraintsAt are folded into one rebuild change with it, as
 // the top of this file says; with none, the plain changes stay as planned.
 func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, constraintsAt int) {
-	diffs := p.rebuild
-	p.rebuild = nil
+	diffs, collations := p.rebuild, p.rebuildCollations
+	p.rebuild, p.rebuildCollations = nil, nil
 	if len(diffs) == 0 {
 		return
 	}
@@ -116,7 +116,7 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 		p.refuse(tp, fmt.Sprintf("%s: the table can be created but not altered: SQLite changes it by rebuilding it from its declaration, which needs sqlite.CreateTable's builder, and this table is a %T", rebuildWhat(diffs), t.def), nil)
 		return
 	}
-	if lost := p.rebuildLoses(whole, lt); len(lost) > 0 {
+	if lost := p.rebuildLoses(whole, lt, collations); len(lost) > 0 {
 		p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt from its declaration, which would drop what no definition declares: %s; declare it, or drop it first", rebuildWhat(diffs), strings.Join(lost, ", ")), nil)
 		return
 	}
@@ -125,36 +125,49 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 		p.refuse(tp, fmt.Sprintf("%s: the rebuild does not build: %v", rebuildWhat(diffs), err), nil)
 		return
 	}
-	p.addRebuild(t, ct, whole.desc, diffs, script, nil)
+	p.addRebuild(t, ct, whole.desc, diffs, script, nil, collations)
 }
 
 // rebuildCollationChecks is a CheckCollation for every column a rebuild of
 // the table desc describes restates, stating the collation its definition
 // states, empty for none: the rebuild writes each column from its
 // declaration, so a collation the live column has and the declaration does
-// not state is refused, never dropped. A generated column is not listed by
-// SQLite's catalogue and is not checked.
-func rebuildCollationChecks(desc schema.Table) checks {
-	var out checks
+// not state is refused, never dropped. A column whose collation the rebuild
+// changes, in changing, has a CheckCollationChange instead, and after every
+// column's check the duplicate checks of the keys on it. A generated column
+// is not listed by SQLite's catalogue and is not checked.
+func rebuildCollationChecks(desc schema.Table, changing map[string]collationChange) checks {
+	var out, keys checks
+	key := catalog.Key(desc.Schema, desc.Name)
 	for _, c := range desc.Columns {
-		if c.Generated.Expr == "" {
-			out = append(out, collationCheck(catalog.Key(desc.Schema, desc.Name), c.Name, c.Collation))
+		if c.Generated.Expr != "" {
+			continue
 		}
+		if cc, ok := changing[c.Name]; ok {
+			out = append(out, collationChangeCheck(key, c.Name, cc.from, cc.to))
+			keys = append(keys, collationKeyChecks(desc, c.Name, cc.to)...)
+			continue
+		}
+		out = append(out, collationCheck(key, c.Name, c.Collation))
 	}
-	return out
+	return append(out, keys...)
 }
 
 // addRebuild appends the rebuild change of t making diffs, with script its
 // statements, restated the table it writes (every owner's declaration of a
 // shared one) and loses the columns it drops on purpose: one difference names
 // its own object, several the table.
-func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Dialect], restated schema.Table, diffs []rebuildDifference, script ddl.Script, loses []string) {
+func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Dialect], restated schema.Table, diffs []rebuildDifference, script ddl.Script, loses []string, collations map[string]collationChange) {
 	path := tablePath(t.desc)
 	if len(diffs) == 1 {
 		path = diffs[0].path
 	}
+	kinds := make([]ChangeKind, len(diffs))
+	for i, d := range diffs {
+		kinds[i] = d.kind
+	}
 	ch := change{
-		owner: p.o.c.Owner, kind: RowChange, changeKind: diffs[0].kind, path: path, table: ct.Table().Qualified(p.cfg.Dialect),
+		owner: p.o.c.Owner, kind: RowChange, changeKind: foldedKind(kinds...), path: path, table: ct.Table().Qualified(p.cfg.Dialect),
 		effect: EffectAdditive, generation: int64(p.o.c.Generation), script: script, rewrites: true,
 		detail:  "rebuilds the table from its declaration: " + rebuildWhat(diffs),
 		rebuild: &rebuildSpec{table: ct.Table().Name, loses: loses},
@@ -173,7 +186,7 @@ func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Di
 			constraint = true
 		}
 	}
-	ch.check = append(ch.check, rebuildCollationChecks(restated)...)
+	ch.check = append(ch.check, rebuildCollationChecks(restated, collations)...)
 	if constraint {
 		p.constraintChanges = append(p.constraintChanges, ch)
 		return
@@ -195,7 +208,7 @@ func rebuildWhat(diffs []rebuildDifference) string {
 // the live table lt that no definition declares, for a message, sorted (a
 // check a rename hint gives the declared one's old name is renamed, not
 // lost).
-func (p *planner) rebuildLoses(t ownedTable, lt catalog.Table) []string {
+func (p *planner) rebuildLoses(t ownedTable, lt catalog.Table, changing map[string]collationChange) []string {
 	renamed := map[string]bool{}
 	for _, c := range t.desc.Checks {
 		for _, old := range p.h.renamedFrom[tablePath(t.desc)+" check "+quote(c.Name)] {
@@ -204,7 +217,13 @@ func (p *planner) rebuildLoses(t ownedTable, lt catalog.Table) []string {
 	}
 	var out []string
 	for _, l := range undeclaredInRebuild(t.desc, lt, p.live.DefaultSchema) {
-		if l.kind != lostCheck || !renamed[l.name] {
+		_, changed := changing[l.name]
+		switch {
+		case l.kind == lostCheck && renamed[l.name]:
+		case l.kind == lostCollation && changed:
+			// The definition removed the collation it declared, which
+			// is the change the rebuild makes.
+		default:
 			out = append(out, l.text)
 		}
 	}
@@ -478,7 +497,7 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 		return change{}, err
 	}
 	c.script, c.rewrites = script, true
-	c.check = append(c.check, rebuildCollationChecks(desc)...)
+	c.check = append(c.check, rebuildCollationChecks(desc, nil)...)
 	c.detail += ", by rebuilding the table from its declaration"
 	c.rebuild = &rebuildSpec{table: ct.Table().Name}
 	if t.kind == ChangeDropColumn {

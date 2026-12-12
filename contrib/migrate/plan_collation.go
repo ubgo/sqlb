@@ -1,0 +1,240 @@
+package migrate
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
+)
+
+// A column's collation is changed when its definition's changes: the
+// declared collation differs from the one the owner's recorded state
+// declared, and the live column has the recorded one. Removing a declared
+// collation is the same change, back to the one a column that states none
+// takes (the database's default on Postgres, the table's on MySQL, BINARY on
+// SQLite). Each engine makes it with the statement that restates the column:
+//
+//   - Postgres: ALTER COLUMN ... SET DATA TYPE with the column's own declared
+//     type and the new COLLATE, or none. The rows are not rewritten, but
+//     every index on the column is built again, under the table's ACCESS
+//     EXCLUSIVE lock (measured on Postgres 17 and 18: the heap's and an
+//     unrelated index's relfilenode kept, the column's index's changed; an
+//     index with its own COLLATE kept too). Postgres refuses it on a column
+//     a view uses, which the plan refuses first, a generated column or a
+//     partition key uses, which the engine refuses and the change rolls back.
+//     Folded into a type change of the same column, whose statement already
+//     states the declared collation.
+//   - MySQL: the column's one MODIFY COLUMN, restating it from its
+//     declaration with the new COLLATE, or none for the table's default;
+//     MySQL copies the table (measured on 8.4: ALGORITHM=INSTANT and, for
+//     most changes, INPLACE refused). MySQL refuses it on a column a foreign
+//     key joins unless the other side changes in the same statement (3780),
+//     which no plan does, so it is refused naming the key. A collation of
+//     another character set converts every value, so it carries
+//     CheckConvertsMySQL.
+//   - SQLite: the table's rebuild, which writes the new COLLATE from the
+//     declaration; SQLite has no other way.
+//
+// The change is breaking, since every comparison, sort, LIKE and key on the
+// column changes meaning, and checked first: CheckCollationChange, that the
+// live column still has the collation the plan read (in a versioned file,
+// the one the files last declared), and CheckCollationDuplicates for every
+// primary key and unique index on the column, which refuses it while two
+// rows hold keys the new collation makes equal, naming their values. Every
+// engine refuses such a change itself (Postgres while it builds the unique
+// index again, MySQL with 1062, SQLite while it copies the rows), naming
+// one key and only after the work began; the check names them before any.
+//
+// Drift no definition declared is never changed: a live collation other
+// than the recorded one, when the definition did not change, or when it did
+// and the column no longer has what was recorded, is refused, and a
+// versioned file's CheckCollationChange refuses it with ErrColumnDrifted.
+// The one drift a plan accepts is the column already having the declared
+// collation: Auto then plans nothing, and a versioned file's change, whose
+// check finds it, records its row and runs nothing (change.runChecks).
+
+// collationChange is a planned change of a column's collation, from the one
+// the owner's recorded state declared, which the live column has, to the
+// declared one, either empty for the one a column that states none takes.
+type collationChange struct {
+	from, to string
+	// what says, for a detail, what differs.
+	what string
+	// folded is set when a Postgres type change of the same column took
+	// the change into its own statement.
+	folded bool
+}
+
+// collationDecision is what decideCollation made of one column's collation:
+// a change, a refusal or a report, or nothing.
+type collationDecision struct {
+	change         *collationChange
+	refuse, report string
+}
+
+// decideCollation compares the declared collation of column c with the live
+// one lc of lt, at path cp, as the top of this file says.
+func (p *planner) decideCollation(lt catalog.Table, c schema.Column, lc catalog.Column, cp string) collationDecision {
+	declared := c.Collation
+	if collationIs(declared, lc, lt) {
+		return collationDecision{}
+	}
+	undeclared := fmt.Sprintf("collation: live %s, declared none (a column that states none has the %s); state it with ColumnCollate to have it compared, or change the column", lc.Collation, defaultCollationText(p.engine, lt))
+	what := fmt.Sprintf("collation: live %s, declared %s", lc.Collation, collationText(p.engine, declared, lt))
+	recorded := p.prev.collationOf(cp)
+	switch {
+	case !p.prev.declares(cp) && declared == "", p.prev.declares(cp) && declared == "" && recorded == "":
+		// A collation the column has and no definition ever stated is drift
+		// a comparison of stated collations cannot see: reported on every
+		// run, never changed, since the definition may simply not say what
+		// it relies on.
+		return collationDecision{report: undeclared}
+	case !p.prev.declares(cp):
+		return collationDecision{refuse: "adopting it, the database's differs: " + what + "; declare it as the database has it, or change the database first"}
+	case declared == recorded:
+		return collationDecision{refuse: fmt.Sprintf("%s; the owner's recorded state declared %s too, so the column was changed outside the definitions: declare the collation it has to keep it, or change it back by hand", what, collationText(p.engine, recorded, lt))}
+	case !collationIs(recorded, lc, lt):
+		return collationDecision{refuse: fmt.Sprintf("%s; the owner's recorded state declared %s, which the column no longer has, so it was changed outside the definitions to a collation none declared: change it back by hand, or declare the one it has, then plan again", what, collationText(p.engine, recorded, lt))}
+	}
+	// The change is told in the definitions' terms, the recorded and the
+	// declared collation, which the live column was just found to have and
+	// is to have: a versioned file, which reads no database, writes the
+	// same detail and the same check.
+	return collationDecision{change: &collationChange{from: recorded, to: declared,
+		what: fmt.Sprintf("collation: from %s to %s", declaredCollation(recorded), declaredCollation(declared))}}
+}
+
+// declaredCollation is a declared collation for a detail, "none" for none:
+// the same text whichever catalogue a plan read.
+func declaredCollation(name string) string {
+	if name == "" {
+		return "none (the default)"
+	}
+	return name
+}
+
+// planCollation plans the collation change cc of column c of t, at path cp,
+// on the engine's own statement.
+func (p *planner) planCollation(t ownedTable, lt catalog.Table, c schema.Column, cp string, cc *collationChange) {
+	keys := collationKeyChecks(t.desc, c.Name, cc.to)
+	switch p.engine {
+	case render.DialectPostgres:
+		if !cc.folded {
+			p.alterPostgresCollation(t, lt, c, cp, cc, keys)
+		}
+	case render.DialectMySQL:
+		if fks := foreignKeysOn(t.desc, lt, c.Name); len(fks) > 0 {
+			p.refuse(cp, fmt.Sprintf("%s; MySQL refuses to change the collation of a column a foreign key joins unless the other side changes in the same statement (3780), which a plan never does (%s): drop the key, change both columns by hand, then add it again", cc.what, strings.Join(fks, ", ")), nil)
+			return
+		}
+		check := keys
+		if cc.to != "" && mysqlCharset(cc.to) != mysqlCharset(cmp.Or(cc.from, lt.Collation)) {
+			spelling := declaredType(p.engine, c) + " COLLATE " + p.cfg.Dialect.QuoteIdent(cc.to)
+			check = append(check, mysqlValuesConvert(tableRef(t.desc).Qualified(p.cfg.Dialect), p.cfg.Dialect.QuoteIdent(c.Name), spelling)...)
+		}
+		p.needModify(columnDifference{kind: ChangeAlterCollation, what: "MySQL copies the table; " + cc.what, effect: EffectBreaking, rewrites: true, check: check})
+	case render.DialectSQLite:
+		if p.rebuildCollations == nil {
+			p.rebuildCollations = map[string]collationChange{}
+		}
+		p.rebuildCollations[c.Name] = *cc
+		p.needRebuild(ChangeAlterCollation, cp, cc.what, EffectBreaking, nil)
+	}
+}
+
+// alterPostgresCollation plans the Postgres collation change cc of column c,
+// with keys its duplicate checks: ALTER COLUMN ... SET DATA TYPE with the
+// column's declared type and collation, refused on a column a view uses.
+func (p *planner) alterPostgresCollation(t ownedTable, lt catalog.Table, c schema.Column, cp string, cc *collationChange, keys checks) {
+	if views := viewsOn(lt, c.Name); len(views) > 0 {
+		p.refuse(cp, fmt.Sprintf("%s; Postgres refuses to change the collation of a column a view uses (%s): change it by hand, dropping and creating the view around it", cc.what, strings.Join(views, ", ")), nil)
+		return
+	}
+	script, table, _, err := alterPostgresType(t.def, c, false, p.cfg.Dialect)
+	switch {
+	case errors.Is(err, errNotAlterable):
+		p.refuse(cp, fmt.Sprintf("%s; the table can be created but not altered: changing a column's collation needs the engine's own CREATE TABLE builder (%s), and this table is a %T", cc.what, builderName(p.engine), t.def), nil)
+		return
+	case err != nil:
+		p.refuse(cp, cc.what+"; the change does not build: "+err.Error(), nil)
+		return
+	}
+	p.changes = append(p.changes, change{
+		owner: p.o.c.Owner, kind: RowChange, changeKind: ChangeAlterCollation, path: cp, table: table,
+		effect: EffectBreaking, generation: int64(p.o.c.Generation), script: script,
+		detail: ChangeAlterCollation.String() + ", builds every index on the column again, the rows are not rewritten; " + cc.what,
+		check:  append(checks{collationChangeCheck(catalog.Key(t.desc.Schema, t.desc.Name), c.Name, cc.from, cc.to)}, keys...),
+	})
+}
+
+// collationKeyChecks is a CheckCollationDuplicates for the primary key and
+// every unique index of the table desc describes that holds column, whose
+// collation becomes to.
+func collationKeyChecks(desc schema.Table, column, to string) checks {
+	key := catalog.Key(desc.Schema, desc.Name)
+	var out checks
+	if slices.Contains(desc.PrimaryKey, column) {
+		ch := collationDuplicatesCheck(key, column, to, schema.Index{Columns: desc.PrimaryKey})
+		ch.Key = slices.Clone(desc.PrimaryKey)
+		out = append(out, ch)
+	}
+	for _, ix := range desc.Indexes {
+		if ix.Unique && slices.Contains(ix.Columns, column) {
+			out = append(out, collationDuplicatesCheck(key, column, to, ix))
+		}
+	}
+	return out
+}
+
+// foreignKeysOn names every foreign key that joins column of the table desc
+// declares: its own declared ones, and the ones the catalogue lists on it,
+// another table's that reference it included (none in a versioned file's
+// folded catalogue, where MySQL refuses the statement itself, rolling it
+// back).
+func foreignKeysOn(desc schema.Table, lt catalog.Table, column string) []string {
+	var out []string
+	for _, fk := range desc.ForeignKeys {
+		if slices.Contains(fk.Columns, column) {
+			out = append(out, "foreign key "+quote(fk.Name))
+		}
+	}
+	for _, d := range lt.Dependents {
+		if d.Kind == catalog.DependentForeignKey && d.Column == column {
+			name := "foreign key " + quote(d.Name) + " of " + d.Table
+			if !slices.ContainsFunc(desc.ForeignKeys, func(fk schema.ForeignKey) bool { return fk.Name == d.Name }) {
+				out = append(out, name)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// mysqlCharset is the character set a MySQL collation belongs to, the name
+// up to its first underscore (utf8mb4_bin, latin1_swedish_ci), utf8 read as
+// MySQL 8.4 reports it, utf8mb3; empty for none.
+func mysqlCharset(collation string) string {
+	cs, _, _ := strings.Cut(strings.ToLower(collation), "_")
+	if cs == "utf8" {
+		return "utf8mb3"
+	}
+	return cs
+}
+
+// foldedKind is the kind of a change that folds differences of kinds: the
+// first that is not a collation change, so that a change of kind
+// ChangeAlterCollation holds nothing else, which is what lets its checks
+// find its work done and record it without running it (change.runChecks).
+func foldedKind(kinds ...ChangeKind) ChangeKind {
+	for _, k := range kinds {
+		if k != ChangeAlterCollation {
+			return k
+		}
+	}
+	return ChangeAlterCollation
+}

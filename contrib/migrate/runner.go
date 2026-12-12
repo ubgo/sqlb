@@ -47,6 +47,12 @@ import (
 //     validation refuses one on MySQL that its author did not mark
 //     Idempotent.
 //
+// A change whose data checks find its work already done runs none of its
+// statements and writes its row, in either form: a collation change
+// (ChangeAlterCollation) on a column that already has the declared
+// collation, which a versioned file meets when the column was changed by
+// hand and the definition then declared what it had (change.runChecks).
+//
 // Nothing here waits inside a statement or an open transaction for the
 // migration lock: every Postgres wait is retryLock's series of single tries
 // with nothing held between them, because a waiter holding a snapshot is
@@ -169,10 +175,12 @@ func (r runner) inTx(ctx context.Context, tx txn, c change, planned fingerprint)
 			return 0, err
 		}
 	}
-	if c.check != nil {
-		if err := c.check.run(ctx, r.ledger.dialect, tx); err != nil {
-			return 0, err
-		}
+	done, err := c.runChecks(ctx, r.ledger.dialect, tx)
+	if err != nil {
+		return 0, err
+	}
+	if done {
+		return applied, r.record(ctx, tx, c, now.seq+1)
 	}
 	for _, st := range c.script {
 		if err := run(ctx, tx, st); err != nil {
@@ -227,13 +235,14 @@ func (r runner) applyAlone(ctx context.Context, c change, planned fingerprint) (
 			}
 		}()
 	}
-	if c.check != nil {
-		if err := c.check.run(ctx, r.ledger.dialect, conn); err != nil {
+	done, err := c.runChecks(ctx, r.ledger.dialect, conn)
+	if err != nil {
+		return 0, r.failed(ctx, conn, c, err)
+	}
+	if !done {
+		if err := execute(ctx, conn, c.script, r.ledger.beginner()); err != nil {
 			return 0, r.failed(ctx, conn, c, err)
 		}
-	}
-	if err := execute(ctx, conn, c.script, r.ledger.beginner()); err != nil {
-		return 0, r.failed(ctx, conn, c, err)
 	}
 	tx, err := r.ledger.beginner()(ctx, conn)
 	if err != nil {

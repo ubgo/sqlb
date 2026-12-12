@@ -89,7 +89,7 @@ func namesTable() migrate.Table {
 What auto mode does with them, since `contrib/migrate` v0.1.16:
 
 - **A MySQL table's default.** `mysql.DefaultCharset` and `mysql.TableCollate` describe the table's character set and collation, and a live table with another one is refused, naming both: an installation adopted with, or drifted to, another default would otherwise pass every run while each column added later takes the wrong collation. No plan changes it, since `CONVERT TO` rewrites every column; the operator does, by hand. `utf8` is read as MySQL 8.4's `utf8mb3`.
-- **A column's collation.** A declared one is compared as before, and a difference refused. A live column collation the definition does not state, other than the one a column stating none gets (the table's default on MySQL, the database's on Postgres), is reported on every run and left in place: someone changed it by hand, and the library learns of it.
+- **A column's collation.** A live column collation the definition does not state, other than the one a column stating none gets (the table's default on MySQL, the database's on Postgres), is reported on every run and left in place: someone changed it by hand, and the library learns of it. A declared one is compared, and since `contrib/migrate` v0.1.33 a collation the library's definition changes, or stops declaring, is changed by the run (`ChangeAlterCollation`, breaking, after a check that no two rows of a unique key on the column become equal), while a difference no definition declared is still refused.
 
 Before this the file store checked its fresh tables' collations in tests of its own, because an adoption test could not see a drifted collation; with the declaration that check is the library's declaration, compared on every start.
 

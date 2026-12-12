@@ -128,6 +128,16 @@ const (
 	// (Contribution.Moves): it runs no statement, and its row is the
 	// history of the move.
 	ChangeMoveTable
+	// ChangeAlterCollation changes a column's collation to the declared one,
+	// or back to the one a column that states none takes, when the
+	// definition's collation changed since the owner's recorded state:
+	// Postgres ALTER COLUMN ... TYPE ... COLLATE, MySQL MODIFY COLUMN, the
+	// SQLite rebuild. It is breaking, since every comparison, sort and key
+	// on the column changes meaning, and checked first: rows a primary or
+	// unique key holds apart that the new collation makes equal refuse it.
+	// A collation the column has that no definition declared is drift, which
+	// is refused, never changed.
+	ChangeAlterCollation
 )
 
 // changeKindNames is each kind's name as a plan, a refusal and a ledger row's
@@ -161,6 +171,7 @@ var changeKindNames = map[ChangeKind]string{
 	ChangeAddEnumValue:       "add enum value",
 	ChangeDropExtension:      "drop extension",
 	ChangeMoveTable:          "move table",
+	ChangeAlterCollation:     "alter collation",
 }
 
 // String is the kind's name, "add column"; a value outside the set is
@@ -225,6 +236,7 @@ var changeClasses = map[ChangeKind]changeClass{
 	ChangeAddEnumValue:       classSafe,
 	ChangeDropExtension:      classDrop,
 	ChangeMoveTable:          classSafe,
+	ChangeAlterCollation:     classDataChecked,
 }
 
 // support is what one engine does with one kind of change.
@@ -303,6 +315,7 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeAddEnumValue:       {supportRuns, supportSkipped, supportSkipped},
 	ChangeDropExtension:      {supportRuns, supportSkipped, supportSkipped},
 	ChangeMoveTable:          {supportRuns, supportRuns, supportRuns},
+	ChangeAlterCollation:     {supportRuns, supportRuns, supportRuns},
 }
 
 // ErrNotInPhase1 is something a run on SQLite or MySQL does not make there:

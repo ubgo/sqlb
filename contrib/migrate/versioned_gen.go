@@ -47,7 +47,7 @@ var (
 		ChangeRenameConstraint: "ChangeRenameConstraint", ChangeDropTable: "ChangeDropTable", ChangeDropColumn: "ChangeDropColumn",
 		ChangeDropIndex: "ChangeDropIndex", ChangeDropConstraint: "ChangeDropConstraint", ChangeComment: "ChangeComment",
 		ChangeCreateExtension: "ChangeCreateExtension", ChangeCreateEnum: "ChangeCreateEnum", ChangeAddEnumValue: "ChangeAddEnumValue", ChangeDropExtension: "ChangeDropExtension",
-		ChangeMoveTable: "ChangeMoveTable",
+		ChangeMoveTable: "ChangeMoveTable", ChangeAlterCollation: "ChangeAlterCollation",
 	}
 	effectConsts    = map[Effect]string{EffectAdditive: "EffectAdditive", EffectBreaking: "EffectBreaking"}
 	engineConsts    = map[Engine]string{EnginePostgres: "EnginePostgres", EngineSQLite: "EngineSQLite", EngineMySQL: "EngineMySQL"}
@@ -55,6 +55,7 @@ var (
 		CheckDuplicates: "CheckDuplicates", CheckOrphans: "CheckOrphans", CheckViolations: "CheckViolations", CheckNulls: "CheckNulls",
 		CheckConvertsPostgres: "CheckConvertsPostgres", CheckConvertsMySQL: "CheckConvertsMySQL", CheckConvertsSQLite: "CheckConvertsSQLite",
 		CheckNotReferenced: "CheckNotReferenced", CheckCollation: "CheckCollation", CheckUnmodelled: "CheckUnmodelled",
+		CheckCollationChange: "CheckCollationChange", CheckCollationDuplicates: "CheckCollationDuplicates",
 	}
 )
 
@@ -225,6 +226,7 @@ func (w *goWriter) op(op Op) {
 			w.str("Spelling", c.Spelling)
 			w.str("Affinity", c.Affinity)
 			w.str("Collation", c.Collation)
+			w.str("From", c.From)
 			w.raw("},\n")
 		}
 		w.raw("},\n")

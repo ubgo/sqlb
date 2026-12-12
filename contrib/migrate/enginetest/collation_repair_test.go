@@ -19,7 +19,7 @@ import (
 // collation", executed. A SQLite column given a collation outside the files
 // stops versioned Up at the next file that rebuilds its table, with
 // ErrColumnDrifted, and no file can repair it: the database is stuck before
-// that file, and a plan never changes a collation. SQLite has no ALTER for a
+// that file, and a file declaring the collation comes after it. SQLite has no ALTER for a
 // collation, so the repair is SQLite's own table rebuild, run by hand, from
 // the CREATE TABLE text the database keeps with only the COLLATE removed, so
 // nothing but the collation changes whichever release the database is at.
@@ -45,12 +45,15 @@ func repairedNotes(prefix string, gen int, nocase bool) migrate.Contribution {
 
 // TestRawRecipes_SQLiteRepairADriftedCollation applies generation 1's file,
 // gives title COLLATE NOCASE by hand with a table that references the notes
-// and a view over them, and requires Up to refuse generation 2's rebuild. It
-// then requires diff to refuse a definition that states the collation, runs
-// the recipe on one connection, as the page writes it under this test's
-// names, and requires Up to apply the file, the column to compare with case again, the
-// rows, the index, the reference and the view to be intact, and no
-// foreign-key violation. Measured on SQLite 3.50.3, each by taking the step
+// and a view over them, and requires Up to refuse generation 2's rebuild. A
+// definition that declares the collation now diffs to a collation change,
+// but its file comes after generation 2's, which Up still refuses: a
+// database stuck before a file already written is what the recipe is for.
+// The test runs the recipe on one connection, as the page writes it under
+// this test's names, and requires Up to apply the file, the column to
+// compare with case again, the rows, the index, the reference and the view
+// to be intact, and no foreign-key violation; then Up of the declared change
+// gives title NOCASE back, the normal way. Measured on SQLite 3.50.3, each by taking the step
 // out: without dropping the view first the RENAME fails ("error in view
 // ...: no such table"), with foreign keys on the DROP TABLE fails ("FOREIGN
 // KEY constraint failed"), and the DROP TABLE takes the index with it.
@@ -100,10 +103,15 @@ func TestRawRecipes_SQLiteRepairADriftedCollation(t *testing.T) {
 			if _, err := migrate.Up(ctx, db, cfg, dir, migrate.UpOptions{}); !errors.Is(err, migrate.ErrColumnDrifted) {
 				t.Fatalf("Up over the drifted column: %v, want ErrColumnDrifted", err)
 			}
-			// Keeping the collation instead is not a file: diff refuses a
-			// definition that states one the folded files do not have.
-			if _, err := migrate.Diff(ctx, cfg, dir, migrate.DiffOptions{Name: "nocase", Now: at.Add(3 * time.Hour)}, repairedNotes("sr", 3, true)); !errors.Is(err, migrate.ErrRefused) || !strings.Contains(err.Error(), "a collation is not changed in place by a plan") {
-				t.Fatalf("Diff stating the drifted collation: %v, want ErrRefused", err)
+			// Declaring the collation is a file of its own, the declared
+			// change, which runs after generation 2's: Up still stops there.
+			nocase, err := migrate.Diff(ctx, cfg, dir, migrate.DiffOptions{Name: "nocase", Now: at.Add(3 * time.Hour)}, repairedNotes("sr", 3, true))
+			if err != nil || !slices.ContainsFunc(nocase.Ops, func(op migrate.Op) bool { return op.Kind == migrate.ChangeAlterCollation }) {
+				t.Fatalf("Diff declaring the collation: %v, ops %+v, want an alter collation", err, nocase.Ops)
+			}
+			declared := migrate.Directory{Engine: dir.Engine, Files: append(slices.Clone(dir.Files), nocase)}
+			if _, err := migrate.Up(ctx, db, cfg, declared, migrate.UpOptions{}); !errors.Is(err, migrate.ErrColumnDrifted) {
+				t.Fatalf("Up with the declared change after the stuck file: %v, want ErrColumnDrifted at generation 2", err)
 			}
 
 			// Step 1 of the recipe: what the database keeps for the table.
@@ -178,6 +186,16 @@ func TestRawRecipes_SQLiteRepairADriftedCollation(t *testing.T) {
 			}
 			if violations := repairRowCount(t, db, `PRAGMA foreign_key_check`); violations != 0 {
 				t.Errorf("PRAGMA foreign_key_check returned %d rows", violations)
+			}
+
+			// Then the declared change, which is how a collation is
+			// changed: the rebuild keeps the rows, the reference and the
+			// view.
+			if _, err := migrate.Up(ctx, db, cfg, declared, migrate.UpOptions{}); err != nil {
+				t.Fatalf("Up of the declared change: %v", err)
+			}
+			if nocaseMatches(t, db, "sr") != 1 || repairRowCount(t, db, `SELECT title FROM sr_titles`) != 2 || repairRowCount(t, db, `SELECT note_id FROM sr_pins`) != 1 {
+				t.Error("after the declared change title does not compare without case, or the view or the reference lost a row")
 			}
 		})
 	}
