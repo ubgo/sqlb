@@ -34,6 +34,8 @@ import (
 //	1 title, code nullable VARCHAR(40)
 //	2 both NOT NULL
 //	3 both VARCHAR(80)
+//	4 code's collation changed (POSIX, RTRIM, utf8mb4_general_ci)
+//	5 code's collation removed
 func collatedLabels(e autoEngine, prefix string, gen int) migrate.Contribution {
 	w := widgetsT(prefix)
 	id := sqlb.Col[int64](w, "id")
@@ -54,12 +56,33 @@ func collatedLabels(e autoEngine, prefix string, gen int) migrate.Contribution {
 	var table migrate.Table
 	switch e.name {
 	case render.DialectPostgres:
-		table = pg.CreateTable(w).Column(ddl.Column(id), title, code).Clause(pg.PrimaryKey(id), pg.ColumnCollate(codeCol, "C"))
+		ct := pg.CreateTable(w).Column(ddl.Column(id), title, code).Clause(pg.PrimaryKey(id))
+		switch {
+		case gen < 4:
+			ct = ct.Clause(pg.ColumnCollate(codeCol, "C"))
+		case gen == 4:
+			ct = ct.Clause(pg.ColumnCollate(codeCol, "POSIX"))
+		}
+		table = ct
 	case render.DialectSQLite:
-		table = sqliteddl.CreateTable(w).Column(ddl.Column(id), title, code).Clause(sqliteddl.PrimaryKey(id), sqliteddl.ColumnCollate(codeCol, sqliteddl.NoCase))
+		ct := sqliteddl.CreateTable(w).Column(ddl.Column(id), title, code).Clause(sqliteddl.PrimaryKey(id))
+		switch {
+		case gen < 4:
+			ct = ct.Clause(sqliteddl.ColumnCollate(codeCol, sqliteddl.NoCase))
+		case gen == 4:
+			ct = ct.Clause(sqliteddl.ColumnCollate(codeCol, sqliteddl.RTrim))
+		}
+		table = ct
 	default:
-		table = mysql.CreateTable(w).Column(ddl.Column(id), title, code).
-			Clause(mysql.PrimaryKey(id), mysql.ColumnCollate(codeCol, "utf8mb4_0900_ai_ci"), mysql.DefaultCharset("utf8mb4"), mysql.TableCollate("utf8mb4_bin"))
+		ct := mysql.CreateTable(w).Column(ddl.Column(id), title, code).
+			Clause(mysql.PrimaryKey(id), mysql.DefaultCharset("utf8mb4"), mysql.TableCollate("utf8mb4_bin"))
+		switch {
+		case gen < 4:
+			ct = ct.Clause(mysql.ColumnCollate(codeCol, "utf8mb4_0900_ai_ci"))
+		case gen == 4:
+			ct = ct.Clause(mysql.ColumnCollate(codeCol, "utf8mb4_general_ci"))
+		}
+		table = ct
 	}
 	return migrate.Contribution{Owner: "acme/widgets", Generation: gen, Tables: []migrate.Table{table}}
 }
@@ -96,7 +119,9 @@ func labelShape(t *testing.T, e autoEngine, db *sql.DB, prefix string) []string 
 // TestVersioned_UpIsAutoForCollatedColumns climbs collatedLabels with Auto
 // and with a file per generation and Up, and requires after every step the
 // same columns, collations included, the same ledger rows, checksums
-// included, and nothing left for Auto. Before versioned mode stated what
+// included, and nothing left for Auto: generations 4 and 5 change code's
+// declared collation and remove it, which both modes make as one alter
+// collation. Before versioned mode stated what
 // Auto states, MySQL's MODIFY of title restated utf8mb4_bin under Auto and
 // nothing in the file, so the two change rows' checksums differed.
 func TestVersioned_UpIsAutoForCollatedColumns(t *testing.T) {
@@ -104,7 +129,7 @@ func TestVersioned_UpIsAutoForCollatedColumns(t *testing.T) {
 	eachAutoEngine(t, "vk", func(t *testing.T, e autoEngine, autoDB *sql.DB) {
 		cfg := autoConfig(e, "vk")
 		var shapes, rows [][]string
-		for gen := 1; gen <= 3; gen++ {
+		for gen := 1; gen <= 5; gen++ {
 			if _, err := migrate.Auto(ctx, autoDB, cfg, collatedLabels(e, "vk", gen)); err != nil {
 				t.Fatalf("Auto at generation %d: %v", gen, err)
 			}
@@ -112,10 +137,11 @@ func TestVersioned_UpIsAutoForCollatedColumns(t *testing.T) {
 			rows = append(rows, comparableRows(t, e, autoDB, "vk"))
 		}
 		wantCollated(t, e, shapes[2])
+		wantCodeChanged(t, e, shapes[3], shapes[4])
 		db := freshAutoDB(t, e, "vk")
 		var dir migrate.Directory
 		at := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
-		for gen := 1; gen <= 3; gen++ {
+		for gen := 1; gen <= 5; gen++ {
 			c := collatedLabels(e, "vk", gen)
 			f, err := migrate.Diff(ctx, cfg, dir, migrate.DiffOptions{Name: "labels", Now: at.Add(time.Duration(gen) * time.Hour)}, c)
 			if err != nil {
@@ -160,6 +186,27 @@ func wantCollated(t *testing.T, e autoEngine, shape []string) {
 	}
 	if !slices.Equal(shape, want) {
 		t.Fatalf("the columns after the last generation: %v, want %v", shape, want)
+	}
+}
+
+// wantCodeChanged fails unless code has the collation generation 4 declares
+// in changed and the one a column that states none takes in removed.
+func wantCodeChanged(t *testing.T, e autoEngine, changed, removed []string) {
+	t.Helper()
+	var want []string
+	switch e.name {
+	case render.DialectPostgres:
+		want = []string{"code character varying(80) NO POSIX", "code character varying(80) NO default"}
+	case render.DialectMySQL:
+		want = []string{"code varchar(80) NO utf8mb4_general_ci", "code varchar(80) NO utf8mb4_bin"}
+	default:
+		if !strings.Contains(changed[0], `"code" VARCHAR(80) COLLATE RTRIM NOT NULL`) || strings.Contains(removed[0], "COLLATE") {
+			t.Fatalf("code after generations 4 and 5: %v, %v", changed, removed)
+		}
+		return
+	}
+	if !slices.Contains(changed, want[0]) || !slices.Contains(removed, want[1]) {
+		t.Fatalf("code after generations 4 and 5: %v, %v, want %v", changed, removed, want)
 	}
 }
 

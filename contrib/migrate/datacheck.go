@@ -67,8 +67,9 @@ const (
 	// states none takes (the table's default on MySQL, the database's on
 	// Postgres, BINARY on SQLite). MySQL MODIFY COLUMN, Postgres ALTER
 	// COLUMN TYPE and a SQLite rebuild, which restates every column of the
-	// table, give a column that collation whatever it had, and a plan never
-	// changes a collation, so Auto refuses or restates what it reads; a versioned
+	// table, give a column that collation whatever it had, and a plan changes
+	// a collation only as a ChangeAlterCollation the definition asked for
+	// (CheckCollationChange), so Auto refuses or restates what it reads; a versioned
 	// file, written without reading the database, has only this check
 	// between it and a collation changed in silence. ErrColumnDrifted.
 	CheckCollation
@@ -79,11 +80,31 @@ const (
 	// would drop. Auto refuses such a column when it plans; this is the
 	// same refusal for a versioned file. ErrColumnDrifted.
 	CheckUnmodelled
+	// CheckCollationChange is the check of a change that changes column
+	// Column of the table Table names (as CheckCollation names it) from the
+	// collation From to Collation, either empty for the one a column that
+	// states none takes. The live column having From lets the change run;
+	// having Collation already, which a versioned file meets when the
+	// column was changed by hand and the definition then declared what it
+	// had, makes a change of kind ChangeAlterCollation record its row and
+	// run nothing; any other collation is drift no definition declared,
+	// refused with ErrColumnDrifted.
+	CheckCollationChange
+	// CheckCollationDuplicates refuses a collation change while two rows
+	// hold keys of a primary key or unique index that the new collation
+	// makes equal ('Alice' and 'alice' under a case-insensitive one): Table
+	// names the table (as CheckCollation names it), Name the index (empty
+	// for the primary key or an unnamed key), Columns its key, Where a partial index's
+	// predicate, Key the primary key's columns when it is the primary key,
+	// Column the column whose collation changes and Collation the new one,
+	// empty for the one a column that states none takes. ErrDuplicateKeys,
+	// naming the values.
+	CheckCollationDuplicates
 )
 
 // lastCheckKind is the last kind above, which the tests that walk every kind
 // (the generator's constants, lint's shapes) count to: a new kind moves it.
-const lastCheckKind = CheckUnmodelled
+const lastCheckKind = CheckCollationDuplicates
 
 // ErrColumnDrifted is a change refused because the live column is not the
 // column it was planned against: restating it from its declaration would
@@ -128,9 +149,13 @@ type DataCheck struct {
 	Spelling string
 	// Affinity is a SQLite type change's declared affinity.
 	Affinity string
-	// Collation is the collation a CheckCollation's statement states, empty
-	// when it states none.
+	// Collation is the collation a CheckCollation's statement states, or
+	// the one a CheckCollationChange or CheckCollationDuplicates changes the
+	// column to, empty when it states none.
 	Collation string
+	// From is the collation a CheckCollationChange changes the column from,
+	// empty for the one a column that states none takes.
+	From string
 }
 
 // ErrUnknownDataCheck is a DataCheck of no kind the planner makes, which a
@@ -145,15 +170,60 @@ func (cs checks) has(kinds ...CheckKind) bool {
 	return slices.ContainsFunc(cs, func(c DataCheck) bool { return slices.Contains(kinds, c.Kind) })
 }
 
+// errAlreadyChanged is a CheckCollationChange that found the column already
+// has the collation the change gives it. It never leaves the package:
+// checks.run returns it only when every such check of a change found that,
+// and change.runChecks turns it into "record only" or "run".
+var errAlreadyChanged = errors.New("migrate: the column already has the collation the change gives it")
+
 // run runs every check on q in the dialect d and stops at the first that
-// refuses.
+// refuses. A CheckCollationChange that finds its column already changed does
+// not stop it; when every such check of cs found that, run returns
+// errAlreadyChanged once the others passed.
 func (cs checks) run(ctx context.Context, d render.Dialect, q sqlb.DBTX) error {
+	changes, already := 0, 0
 	for _, c := range cs {
-		if err := c.run(ctx, d, q); err != nil {
+		if c.Kind == CheckCollationChange {
+			changes++
+		}
+		err := c.run(ctx, d, q)
+		if errors.Is(err, errAlreadyChanged) {
+			already++
+			continue
+		}
+		if err != nil {
 			return err
 		}
 	}
+	if changes > 0 && already == changes {
+		return errAlreadyChanged
+	}
 	return nil
+}
+
+// runChecks runs c's data checks on q, and reports whether they found the
+// change's work already done, so it is recorded and nothing of it runs. Only
+// a change of kind ChangeAlterCollation can be, every difference of which is
+// a collation change (the planner gives a folded change another kind
+// whenever it holds anything else): its checks found every column already
+// has the collation it gives it. Any other change whose collation checks
+// found that runs, since its statement restates the column with that
+// collation anyway.
+func (c change) runChecks(ctx context.Context, d render.Dialect, q sqlb.DBTX) (done bool, err error) {
+	if c.check == nil {
+		return false, nil
+	}
+	return checkOutcome(c.changeKind, c.check.run(ctx, d, q))
+}
+
+// checkOutcome is runChecks' decision from what the checks of a change of
+// kind k returned: errAlreadyChanged makes a collation change alone done and
+// lets any other change run; any other error refuses it.
+func checkOutcome(k ChangeKind, err error) (done bool, _ error) {
+	if errors.Is(err, errAlreadyChanged) {
+		return k == ChangeAlterCollation, nil
+	}
+	return false, err
 }
 
 // run runs the check on q in the dialect d.
@@ -177,6 +247,10 @@ func (c DataCheck) run(ctx context.Context, d render.Dialect, q sqlb.DBTX) error
 		return runNotReferenced(ctx, q, c)
 	case CheckCollation, CheckUnmodelled:
 		return runRestatement(ctx, d, q, c)
+	case CheckCollationChange:
+		return runCollationChange(ctx, d, q, c)
+	case CheckCollationDuplicates:
+		return runCollationDuplicates(ctx, d, q, c)
 	}
 	return fmt.Errorf("%w: %d", ErrUnknownDataCheck, c.Kind)
 }
@@ -438,19 +512,10 @@ func unmodelledCheck(key, column string) DataCheck {
 // catalogue does not have passes, since the statement then fails on its
 // own, naming it.
 func runRestatement(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
-	snap, err := catalog.Read(ctx, q, d, []string{c.Table})
-	if err != nil {
-		return fmt.Errorf("reading %s column %q before restating it: %w", c.Table, c.Column, err)
+	lt, lc, ok, err := readCheckedColumn(ctx, d, q, c, "before restating it")
+	if err != nil || !ok {
+		return err
 	}
-	lt, ok := snap.Tables[c.Table]
-	if !ok {
-		return nil
-	}
-	i := slices.IndexFunc(lt.Columns, func(lc catalog.Column) bool { return lc.Name == c.Column })
-	if i < 0 {
-		return nil
-	}
-	lc := lt.Columns[i]
 	switch c.Kind {
 	case CheckCollation:
 		// SQLite has no statement that changes a column's collation; only
@@ -461,10 +526,10 @@ func runRestatement(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCh
 		}
 		switch {
 		case c.Collation != "" && !catalog.SameCollation(c.Collation, lc):
-			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with %s, which would change it; a plan never changes a collation, and the column was changed after the plan was made (outside the files, for a versioned file): make its collation %s %s, then run again",
+			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with %s, which would change it; no definition declared that collation, so the column was changed after the plan was made (outside the files, for a versioned file): make its collation %s %s, then run again",
 				ErrColumnDrifted, c.Table, c.Column, lc.Collation, c.Collation, c.Collation, how)
 		case c.Collation == "" && catalog.HasStatedCollation(lc, lt):
-			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with none, which gives it the %s; a plan never changes a collation, and the column was changed after the plan was made (outside the files, for a versioned file): make its collation that default %s, then run again",
+			return fmt.Errorf("%w: %s column %q has the collation %s and the change restates it with none, which gives it the %s; no definition declared that collation, so the column was changed after the plan was made (outside the files, for a versioned file): make its collation that default %s, then run again",
 				ErrColumnDrifted, c.Table, c.Column, lc.Collation, restatedDefault(d, lt), how)
 		}
 	case CheckUnmodelled:
@@ -481,4 +546,156 @@ func runRestatement(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCh
 // Postgres, BINARY on SQLite.
 func restatedDefault(d render.Dialect, lt catalog.Table) string {
 	return defaultCollationText(render.DialectName(d), lt)
+}
+
+// readCheckedColumn reads the table c.Table names through catalog.Read, the
+// one reader of the live database, and the column c.Column of it; ok is
+// false when the catalogue has neither, since the change's statement then
+// fails on its own, naming it. when says, for an error, why it was read.
+func readCheckedColumn(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck, when string) (catalog.Table, catalog.Column, bool, error) {
+	snap, err := catalog.Read(ctx, q, d, []string{c.Table})
+	if err != nil {
+		return catalog.Table{}, catalog.Column{}, false, fmt.Errorf("reading %s column %q %s: %w", c.Table, c.Column, when, err)
+	}
+	lt, ok := snap.Tables[c.Table]
+	if !ok {
+		return catalog.Table{}, catalog.Column{}, false, nil
+	}
+	i := slices.IndexFunc(lt.Columns, func(lc catalog.Column) bool { return lc.Name == c.Column })
+	if i < 0 {
+		return catalog.Table{}, catalog.Column{}, false, nil
+	}
+	return lt, lt.Columns[i], true, nil
+}
+
+// collationChangeCheck is the check of a change that changes column of the
+// table named by key (catalog.Key's form) from the collation from to to,
+// either empty for the one a column that states none takes.
+func collationChangeCheck(key, column, from, to string) DataCheck {
+	return DataCheck{Kind: CheckCollationChange, Table: key, Column: column, From: from, Collation: to}
+}
+
+// runCollationChange runs a CheckCollationChange.
+func runCollationChange(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+	lt, lc, ok, err := readCheckedColumn(ctx, d, q, c, "before changing its collation")
+	if err != nil || !ok {
+		return err
+	}
+	engine := render.DialectName(d)
+	switch {
+	case collationIs(c.Collation, lc, lt):
+		return errAlreadyChanged
+	case collationIs(c.From, lc, lt):
+		return nil
+	}
+	return fmt.Errorf("%w: %s column %q has the collation %s, and the change changes it from %s to %s; no definition declared %s, so the column was changed after the plan was made (outside the files, for a versioned file): make its collation %s by hand, or declare the one it has, then run again",
+		ErrColumnDrifted, c.Table, c.Column, lc.Collation, collationText(engine, c.From, lt), collationText(engine, c.Collation, lt), lc.Collation, collationText(engine, c.From, lt))
+}
+
+// collationIs reports whether the live column lc of lt has the collation
+// want, empty for the one a column that states none takes: the planner's
+// comparers, catalog.SameCollation and catalog.HasStatedCollation, so a check
+// and a plan read a collation alike.
+func collationIs(want string, lc catalog.Column, lt catalog.Table) bool {
+	if want == "" {
+		return !catalog.HasStatedCollation(lc, lt)
+	}
+	return catalog.SameCollation(want, lc)
+}
+
+// collationText names a collation for a message, the default spelled out
+// for empty.
+func collationText(engine, name string, lt catalog.Table) string {
+	if name == "" {
+		return "the " + defaultCollationText(engine, lt)
+	}
+	return name
+}
+
+// collationDuplicatesCheck is the check of a collation change of column of
+// the table named by key that key, the primary key when its name is empty or
+// a unique index, holds: ErrDuplicateKeys when two rows hold keys collation
+// makes equal.
+func collationDuplicatesCheck(key, column, collation string, ix schema.Index) DataCheck {
+	return DataCheck{Kind: CheckCollationDuplicates, Table: key, Name: ix.Name, Columns: ix.Columns, Where: ix.Where, Column: column, Collation: collation}
+}
+
+// runCollationDuplicates runs a CheckCollationDuplicates: it groups the rows
+// by the key with the changing column under the new collation and reads one
+// group of more than one row, naming its values as the column holds them
+// now, the smallest and the largest under the old collation, which differ.
+// On MySQL the column is converted to the collation's character set first,
+// since COLLATE takes only a collation of the value's own.
+func runCollationDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+	engine := render.DialectName(d)
+	coll := c.Collation
+	if coll == "" {
+		switch engine {
+		case render.DialectPostgres:
+			coll = "default"
+		case render.DialectSQLite:
+			coll = catalog.SQLiteDefaultCollation
+		default:
+			lt, _, ok, err := readCheckedColumn(ctx, d, q, c, "for its table's default collation")
+			if err != nil || !ok {
+				return err
+			}
+			coll = lt.Collation
+		}
+	}
+	col := d.QuoteIdent(c.Column)
+	collated := col + " COLLATE " + d.QuoteIdent(coll)
+	if engine == render.DialectMySQL {
+		charset, _, _ := strings.Cut(coll, "_")
+		collated = "CONVERT(" + col + " USING " + charset + ") COLLATE " + d.QuoteIdent(coll)
+	}
+	var sel, group []string
+	for _, k := range c.Columns {
+		if k == c.Column {
+			sel = append(sel, textOf(d, "min("+col+")"), textOf(d, "max("+col+")"))
+			group = append(group, collated)
+			continue
+		}
+		sel = append(sel, textOf(d, d.QuoteIdent(k)))
+		group = append(group, d.QuoteIdent(k))
+	}
+	table := tableRef(keyTable(c.Table)).Qualified(d)
+	query := "SELECT " + strings.Join(sel, ", ") + ", " + textOf(d, "count(*)") + " FROM " + table
+	if c.Where != "" {
+		query += " WHERE " + c.Where
+	}
+	query += " GROUP BY " + strings.Join(group, ", ") + " HAVING count(*) > 1 LIMIT 1"
+	what := fmt.Sprintf("index %q", c.Name)
+	switch {
+	case c.Name != "":
+	case len(c.Key) > 0:
+		what = "the primary key"
+	default:
+		what = fmt.Sprintf("the unique key on (%s)", strings.Join(c.Columns, ", "))
+	}
+	values, found, err := firstRow(ctx, q, query, len(sel)+1)
+	if err != nil {
+		return fmt.Errorf("checking %s for keys of %s the collation %s makes equal: %w", c.Table, what, coll, err)
+	}
+	if !found {
+		return nil
+	}
+	low, high := make([]string, 0, len(c.Columns)), make([]string, 0, len(c.Columns))
+	for i, j := 0, 0; i < len(c.Columns); i, j = i+1, j+1 {
+		low, high = append(low, values[j]), append(high, values[j])
+		if c.Columns[i] == c.Column {
+			j++
+			high[i] = values[j]
+		}
+	}
+	return fmt.Errorf("%w: %s on %s: %s rows hold (%s) values the collation %s makes one key, among them (%s) and (%s); change or remove such rows, then run again",
+		ErrDuplicateKeys, what, c.Table, values[len(values)-1], strings.Join(c.Columns, ", "), coll, quoteEach(low), quoteEach(high))
+}
+
+// keyTable is the table a catalog.Key names, "schema.table" or "table".
+func keyTable(key string) schema.Table {
+	if sch, name, ok := strings.Cut(key, "."); ok {
+		return schema.Table{Schema: sch, Name: name}
+	}
+	return schema.Table{Name: key}
 }

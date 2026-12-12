@@ -108,10 +108,14 @@ func (r runner) rebuildInTx(ctx context.Context, tx txn, c change, body ddl.Scri
 	if now != planned {
 		return replan, nil
 	}
-	if c.check != nil {
-		if err := c.check.run(ctx, r.ledger.dialect, tx); err != nil {
-			return 0, err
-		}
+	done, err := c.runChecks(ctx, r.ledger.dialect, tx)
+	if err != nil {
+		return 0, err
+	}
+	if done {
+		// Every column the rebuild changes the collation of has it
+		// already: the rebuild would write the table it is.
+		return applied, r.record(ctx, tx, c, now.seq+1)
 	}
 	saved, err := savedObjects(ctx, tx, c.rebuild)
 	if err != nil {

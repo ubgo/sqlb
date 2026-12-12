@@ -124,7 +124,13 @@ func (p *planner) planMySQLColumn(t ownedTable, lt catalog.Table, c schema.Colum
 	spec, with, err := declaredColumn(ct, c.Name)
 	key := catalog.Key(t.desc.Schema, t.desc.Name)
 	restated := checks{unmodelledCheck(key, c.Name)}
-	if mysqlCharacter(declaredType(p.engine, c)) {
+	switch cc := p.collation; {
+	case cc != nil:
+		// The column's collation changes: the restatement states the
+		// declared one, and its check accepts the one the plan changes it
+		// from as well as that one.
+		restated = append(restated, collationChangeCheck(key, c.Name, cc.from, cc.to))
+	case mysqlCharacter(declaredType(p.engine, c)):
 		stated := c.Collation
 		if err == nil && stated == "" && catalog.HasStatedCollation(lc, lt) {
 			stated = lc.Collation
@@ -140,8 +146,12 @@ func (p *planner) planMySQLColumn(t ownedTable, lt catalog.Table, c schema.Colum
 		p.refuse(cp, fmt.Sprintf("%s: the MODIFY COLUMN does not build: %v", columnWhat(diffs), err), nil)
 		return
 	}
+	kinds := make([]ChangeKind, len(diffs))
+	for i, d := range diffs {
+		kinds[i] = d.kind
+	}
 	ch := change{
-		owner: p.o.c.Owner, kind: RowChange, changeKind: diffs[0].kind, path: cp, table: ct.Table().Qualified(p.cfg.Dialect),
+		owner: p.o.c.Owner, kind: RowChange, changeKind: foldedKind(kinds...), path: cp, table: ct.Table().Qualified(p.cfg.Dialect),
 		effect: EffectAdditive, generation: int64(p.o.c.Generation), script: script,
 		detail: "modify column, restating it from its declaration: " + columnWhat(diffs),
 	}

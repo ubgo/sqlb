@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"os"
@@ -387,6 +388,41 @@ var diffCases = []diffCase{
 		lt := liveOf(t, f, c.Tables[0])
 		lt.Columns[1].Collation = "pg_catalog.default"
 		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a recorded column's declared collation changed: alter collation, the keys checked, breaking", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		from, to := collationsOf(f)
+		c := widgetsOwner(skuCollated(f, to, "VARCHAR(40)"))
+		lt := liveOf(t, f, c.Tables[0])
+		liveCollation(f, &lt, from, "varchar(40)")
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, widgetsOwner(skuCollated(f, from, "VARCHAR(40)")))
+	}},
+	{name: "a declared collation the definition did not change, the column's drifted: refused (reported where none was declared)", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		from, to := collationsOf(f)
+		c := widgetsOwner(skuCollated(f, from, "VARCHAR(40)"))
+		lt := liveOf(t, f, c.Tables[0])
+		liveCollation(f, &lt, to, "varchar(40)")
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, c)
+	}},
+	{name: "a column already given the newly declared collation: nothing", build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		from, to := collationsOf(f)
+		c := widgetsOwner(skuCollated(f, to, "VARCHAR(40)"))
+		lt := liveOf(t, f, c.Tables[0])
+		liveCollation(f, &lt, to, "varchar(40)")
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, widgetsOwner(skuCollated(f, from, "VARCHAR(40)")))
+	}},
+	{name: "a declared collation changed while the column holds a third: refused", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		c := widgetsOwner(skuCollated(f, "POSIX", "VARCHAR(40)"))
+		lt := liveOf(t, f, c.Tables[0])
+		liveCollation(f, &lt, "C", "varchar(40)")
+		lt.Columns[2].Collation, lt.Columns[2].CollationVisible = "public.other", false
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, widgetsOwner(skuCollated(f, "C", "VARCHAR(40)")))
+	}},
+	{name: "a declared collation changed with the column's type: folded into the type change, one statement", engines: []string{render.DialectPostgres, render.DialectMySQL}, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
+		from, to := collationsOf(f)
+		c := widgetsOwner(skuCollated(f, to, "VARCHAR(80)"))
+		lt := liveOf(t, f, c.Tables[0])
+		liveCollation(f, &lt, from, "varchar(40)")
+		return c, snapshot(f, lt), noCanon, recordedOf(t, f.d, widgetsOwner(skuCollated(f, from, "VARCHAR(40)")))
 	}},
 	{name: "a type change on a column a view uses: refused", engines: postgresOnly, build: func(t *testing.T, f fixture) (Contribution, catalog.Snapshot, canonical, recordedState) {
 		c := widgetsOwner(f.widgets([]ddl.ColumnSpec{ddl.Column(wQty)}))
@@ -1202,5 +1238,71 @@ func TestOwnerOrder_FollowsAfter(t *testing.T) {
 	_, err := ownerOrder([]owned{ownedOf(t, app), ownedOf(t, loop)})
 	if !errors.Is(err, ErrOwnerCycle) || !strings.Contains(err.Error(), "acme/app, zeta/lib") {
 		t.Errorf("an After loop = %v, want ErrOwnerCycle naming both", err)
+	}
+}
+
+// skuCollated is widgets with sku, of the type spelling, under the
+// collation coll (none for empty) and a unique index widgets_sku_key on it.
+func skuCollated(f fixture, coll, spelling string) Table {
+	sku := ddl.Column(wSku).As(ddl.RawType[string](spelling))
+	key := "widgets_sku_key"
+	switch f.engine {
+	case render.DialectPostgres:
+		cl := []ddl.TableClause[pg.Dialect]{pg.PrimaryKey(wID)}
+		if coll != "" {
+			cl = append(cl, pg.ColumnCollate(wSku, coll))
+		}
+		return pg.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wName), sku).Clause(cl...).
+			Index(pg.CreateIndex(pg.Index{Name: byName}, widgetsT).OnColumns(wName), pg.CreateIndex(pg.Index{Name: key}, widgetsT).Unique().OnColumns(wSku))
+	case render.DialectSQLite:
+		cl := []ddl.TableClause[sqliteddl.Dialect]{sqliteddl.PrimaryKey(wID)}
+		if coll != "" {
+			cl = append(cl, sqliteddl.ColumnCollate(wSku, sqliteddl.NoCase))
+		}
+		return sqliteddl.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wName), sku).Clause(cl...).
+			Index(sqliteddl.CreateIndex(sqliteddl.Index{Name: byName}, widgetsT).OnColumns(wName), sqliteddl.CreateIndex(sqliteddl.Index{Name: key}, widgetsT).Unique().OnColumns(wSku))
+	}
+	cl := []ddl.TableClause[mysql.Dialect]{mysql.PrimaryKey(wID)}
+	if coll != "" {
+		cl = append(cl, mysql.ColumnCollate(wSku, coll))
+	}
+	return mysql.CreateTable(widgetsT).Column(ddl.Column(wID), ddl.Column(wName).As(ddl.RawType[string]("VARCHAR(100)")), sku).Clause(cl...).
+		Index(mysql.CreateIndex(mysql.Index{Name: byName}, widgetsT).OnColumns(wName), mysql.CreateIndex(mysql.Index{Name: key}, widgetsT).Unique().OnColumns(wSku))
+}
+
+// collationsOf is, on f's engine, a declared collation and another the
+// collation cases change sku from and to: on Postgres "C" to "POSIX", on
+// SQLite none to NOCASE, on MySQL utf8mb4_bin to none, the table's default.
+func collationsOf(f fixture) (from, to string) {
+	switch f.engine {
+	case render.DialectPostgres:
+		return "C", "POSIX"
+	case render.DialectSQLite:
+		return "", "NOCASE"
+	}
+	return "utf8mb4_bin", ""
+}
+
+// liveCollation gives lt's sku the type spelling (lower-case, as MySQL's
+// column_type prints it) and the declared collation coll as f's catalogue
+// reads them, and on MySQL the table utf8mb4_0900_ai_ci as its default.
+func liveCollation(f fixture, lt *catalog.Table, coll, spelling string) {
+	c := &lt.Columns[2]
+	switch f.engine {
+	case render.DialectPostgres:
+		// format_type's spelling.
+		c.Type, c.ColumnType = "character varying", strings.Replace(spelling, "varchar", "character varying", 1)
+		c.Collation, c.CollationVisible = "pg_catalog.default", false
+		if coll != "" {
+			c.Collation, c.CollationVisible = "pg_catalog."+coll, true
+		}
+	case render.DialectSQLite:
+		lt.Collation = catalog.SQLiteDefaultCollation
+		c.Collation = cmp.Or(coll, catalog.SQLiteDefaultCollation)
+	default:
+		c.Type, c.ColumnType = "varchar", spelling
+		lt.Charset, lt.Collation = "utf8mb4", "utf8mb4_0900_ai_ci"
+		lt.Columns[1].Collation = lt.Collation
+		c.Collation = cmp.Or(coll, lt.Collation)
 	}
 }

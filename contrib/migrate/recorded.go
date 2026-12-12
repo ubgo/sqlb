@@ -31,6 +31,9 @@ type recordedState struct {
 	defaults map[string]string
 	// checks is each recorded check's predicate text, by the check's path.
 	checks map[string]string
+	// collations is each recorded column's collation as its definition
+	// stated it, by the column's path; a column that stated none is absent.
+	collations map[string]string
 }
 
 // declares reports whether the recorded state declared the object at path.
@@ -48,6 +51,13 @@ func (r recordedState) defaultOf(path string) string { return r.defaults[path] }
 // whose definition changed from one MySQL only reprints, the way defaultOf
 // does for an expression default (decision A5).
 func (r recordedState) checkOf(path string) string { return r.checks[path] }
+
+// collationOf is the collation the recorded state declared for the column at
+// path, as its definition stated it, and empty for none. A declared
+// collation that differs from it is the definition changing the column's
+// collation, which a plan makes; one equal to it while the live column has
+// another is drift, which a plan refuses.
+func (r recordedState) collationOf(path string) string { return r.collations[path] }
 
 // renamed is r read through the rename hints of h: every path recorded
 // under a name a table or an object had is the path it has now, a table's
@@ -74,7 +84,7 @@ func (r recordedState) renamed(h hints) recordedState {
 		}
 		return path
 	}
-	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults)), checks: make(map[string]string, len(r.checks))}
+	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults)), checks: make(map[string]string, len(r.checks)), collations: make(map[string]string, len(r.collations))}
 	for p := range r.declared {
 		out.declared[move(p)] = true
 	}
@@ -83,6 +93,9 @@ func (r recordedState) renamed(h hints) recordedState {
 	}
 	for p, c := range r.checks {
 		out.checks[move(p)] = c
+	}
+	for p, c := range r.collations {
+		out.collations[move(p)] = c
 	}
 	return out
 }
@@ -106,7 +119,7 @@ var pathWords = map[string]bool{
 // line: a retired object is one the owner no longer declared. An empty text
 // is no state recorded.
 func parseState(text string) (recordedState, error) {
-	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}}
+	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}}
 	if text == "" {
 		return r, nil
 	}
@@ -134,6 +147,15 @@ func parseState(text string) (recordedState, error) {
 				return recordedState{}, fmt.Errorf("%w: line %d: a check predicate that is not quoted: %q", errBadState, i+3, value)
 			}
 			r.checks[prefixes[len(prefixes)-1]] = expr
+		}
+		if field == "collation" && strings.Contains(prefixes[len(prefixes)-1], " column ") {
+			// A column writes its collation on its collation line
+			// (writeColumn); a table's line is its default collation.
+			coll, err := strconv.Unquote(value)
+			if err != nil {
+				return recordedState{}, fmt.Errorf("%w: line %d: a collation that is not quoted: %q", errBadState, i+3, value)
+			}
+			r.collations[prefixes[len(prefixes)-1]] = coll
 		}
 		last := len(prefixes)
 		if field == "retired" {

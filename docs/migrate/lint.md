@@ -163,6 +163,14 @@ SB205 acme/widgets: table "widgets" column "code": changes the type in a way tha
 SB206 acme/widgets: table "widgets" index "widgets_sku_key": builds a unique index; duplicate keys refuse the change and stop the owner's run
 ```
 
+### SB207
+
+**Collation change** (`migrate.LintCollationChange`). A column's declared collation changed, or was removed, so the run changes it: every comparison, sort, `LIKE` and key on the column changes meaning, and two rows a primary key or unique index holds apart that the new collation makes equal (`'Alice'` and `'alice'` under a case-insensitive one) refuse it with `ErrDuplicateKeys`, naming their values. Raised by whatever change carries it, a MySQL `MODIFY COLUMN` or a SQLite rebuild that folds it with other differences included. The change is breaking, so `SB301` comes with it.
+
+```text
+SB207 acme/widgets: table "widgets" column "name": changes the column's collation: every comparison, sort, LIKE and key on it changes meaning, and rows a primary or unique key holds apart that the new collation makes equal refuse the change and stop the owner's run
+```
+
 ### SB301
 
 **Breaking change** (`migrate.LintOlderRefused`). A rename, a drop or a narrowing is recorded `breaking`; once it runs, a release of the owner below the change's generation refuses to start under the default `NewerRefuseBreaking`, instead of failing on its first query. The message says which generations could start before (from the highest generation of a breaking row the ledger already holds) and after. Ship the new shape in one release and the removal in the next.

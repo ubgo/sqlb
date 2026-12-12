@@ -178,6 +178,55 @@ finding: acme/widgets: table "widgets" column "name": collation: live utf8mb4_bi
 == a column with the database's default collation: nothing (postgres)
 (nothing to do)
 
+== a recorded column's declared collation changed: alter collation, the keys checked, breaking (postgres)
+change: alter collation table "widgets" column "sku" [breaking] "alter collation, builds every index on the column again, the rows are not rewritten; collation: from C to POSIX" locks "widgets" (data check)
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET DATA TYPE VARCHAR(40) COLLATE "POSIX"
+
+== a recorded column's declared collation changed: alter collation, the keys checked, breaking (sqlite)
+change: alter collation table "widgets" column "sku" [breaking, rewrites] "rebuilds the table from its declaration: alter collation table \"widgets\" column \"sku\" (collation: from none (the default) to NOCASE)" locks "widgets" (data check)
+    PRAGMA foreign_keys = OFF
+    CREATE TABLE "widgets_sqlb_new" ("id" INTEGER NOT NULL, "name" TEXT NOT NULL, "sku" VARCHAR(40) COLLATE NOCASE NOT NULL, PRIMARY KEY ("id"))
+    INSERT INTO "widgets_sqlb_new" ("id", "name", "sku") SELECT "widgets"."id", "widgets"."name", "widgets"."sku" FROM "widgets"
+    DROP TABLE "widgets"
+    ALTER TABLE "widgets_sqlb_new" RENAME TO "widgets"
+    CREATE INDEX "widgets_by_name" ON "widgets" ("name")
+    CREATE UNIQUE INDEX "widgets_sku_key" ON "widgets" ("sku")
+    PRAGMA foreign_key_check
+    PRAGMA foreign_keys = ON
+
+== a recorded column's declared collation changed: alter collation, the keys checked, breaking (mysql)
+change: alter collation table "widgets" column "sku" [breaking, rewrites] "modify column, restating it from its declaration: alter collation (MySQL copies the table; collation: from utf8mb4_bin to none (the default))" locks `widgets` (data check)
+    ALTER TABLE `widgets` MODIFY COLUMN `sku` VARCHAR(40) NOT NULL
+
+== a declared collation the definition did not change, the column's drifted: refused (reported where none was declared) (postgres)
+finding: refused acme/widgets: table "widgets" column "sku": collation: live pg_catalog.POSIX, declared C; the owner's recorded state declared C too, so the column was changed outside the definitions: declare the collation it has to keep it, or change it back by hand
+
+== a declared collation the definition did not change, the column's drifted: refused (reported where none was declared) (sqlite)
+finding: acme/widgets: table "widgets" column "sku": collation: live NOCASE, declared none (a column that states none has the default, BINARY); state it with ColumnCollate to have it compared, or change the column
+
+== a declared collation the definition did not change, the column's drifted: refused (reported where none was declared) (mysql)
+finding: refused acme/widgets: table "widgets" column "sku": collation: live utf8mb4_0900_ai_ci, declared utf8mb4_bin; the owner's recorded state declared utf8mb4_bin too, so the column was changed outside the definitions: declare the collation it has to keep it, or change it back by hand
+
+== a column already given the newly declared collation: nothing (postgres)
+(nothing to do)
+
+== a column already given the newly declared collation: nothing (sqlite)
+(nothing to do)
+
+== a column already given the newly declared collation: nothing (mysql)
+(nothing to do)
+
+== a declared collation changed while the column holds a third: refused (postgres)
+finding: refused acme/widgets: table "widgets" column "sku": collation: live public.other, declared POSIX; the owner's recorded state declared C, which the column no longer has, so it was changed outside the definitions to a collation none declared: change it back by hand, or declare the one it has, then plan again
+
+== a declared collation changed with the column's type: folded into the type change, one statement (postgres)
+change: alter type table "widgets" column "sku" [breaking] "alter type, widens in place; type: live character varying(40), declared VARCHAR(80); collation: from C to POSIX" locks "widgets" (data check)
+    ALTER TABLE "widgets" ALTER COLUMN "sku" SET DATA TYPE VARCHAR(80) COLLATE "POSIX"
+
+== a declared collation changed with the column's type: folded into the type change, one statement (mysql)
+change: alter type table "widgets" column "sku" [breaking, rewrites] "modify column, restating it from its declaration: alter type (widens, MySQL copies the table; type: live varchar(40), declared VARCHAR(80)); alter collation (MySQL copies the table; collation: from utf8mb4_bin to none (the default))" locks `widgets` (data check)
+    ALTER TABLE `widgets` MODIFY COLUMN `sku` VARCHAR(80) NOT NULL
+
 == a type change on a column a view uses: refused (postgres)
 finding: refused acme/widgets: table "widgets" column "qty": type: live integer, declared bigint; Postgres refuses to change the type of a column a view uses (public.widget_totals): change it by hand, dropping and creating the view around it
 

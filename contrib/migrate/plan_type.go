@@ -58,7 +58,13 @@ func (p *planner) alterType(t ownedTable, c schema.Column, lc catalog.Column, lt
 		p.alterMySQLType(c, cp, what, widening)
 		return
 	}
-	if c.Collation == "" && lc.Collation != "" && lc.Collation != pgDefaultCollation {
+	cc := p.collation
+	if cc != nil {
+		// The type change's statement states the declared collation, so it
+		// makes the collation change too.
+		cc.folded = true
+	}
+	if cc == nil && c.Collation == "" && lc.Collation != "" && lc.Collation != pgDefaultCollation {
 		p.refuse(cp, fmt.Sprintf("%s; the column has the collation %s and the definition declares none, and changing its type without one gives it the type's default: declare it with pg.ColumnCollate", what, lc.Collation), nil)
 		return
 	}
@@ -88,7 +94,13 @@ func (p *planner) alterType(t ownedTable, c schema.Column, lc catalog.Column, lt
 	default:
 		ch.detail, ch.rewrites, ch.effect, ch.check = ChangeAlterType.String()+", converts every value, rewrites the table: allowed by AllowTypeChange, each value checked first; "+what, true, EffectBreaking, check
 	}
-	ch.check = append(checks{collationCheck(catalog.Key(t.desc.Schema, t.desc.Name), c.Name, c.Collation)}, ch.check...)
+	key := catalog.Key(t.desc.Schema, t.desc.Name)
+	if cc != nil {
+		ch.effect, ch.detail = EffectBreaking, ch.detail+"; "+cc.what
+		ch.check = slices.Concat(checks{collationChangeCheck(key, c.Name, cc.from, cc.to)}, ch.check, collationKeyChecks(t.desc, c.Name, cc.to))
+	} else {
+		ch.check = append(checks{collationCheck(key, c.Name, c.Collation)}, ch.check...)
+	}
 	p.changes = append(p.changes, ch)
 }
 

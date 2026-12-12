@@ -64,6 +64,13 @@ const (
 	// LintUniqueIndex (SB206) is a unique index built: duplicate keys refuse
 	// it.
 	LintUniqueIndex LintCode = "SB206"
+	// LintCollationChange (SB207) is a column's collation changed: every
+	// comparison, sort, LIKE and key on the column changes meaning, and rows
+	// a primary key or unique index holds apart that the new collation makes
+	// equal refuse it. Raised by whatever change carries the collation
+	// change, a MySQL MODIFY COLUMN or a SQLite rebuild folding it with
+	// other differences included.
+	LintCollationChange LintCode = "SB207"
 	// LintOlderRefused (SB301) is a breaking change (a rename, a drop, a
 	// narrowing): once it runs, a release of the owner below the change's
 	// generation refuses to start under the default NewerRefuseBreaking.
@@ -108,7 +115,7 @@ const LongLockRows = 1_000_000
 // lintCodeList is every code in order: what LintCodes returns.
 var lintCodeList = []LintCode{
 	LintDropTable, LintDropColumn, LintDropIndex, LintDropConstraint, LintDropExtension,
-	LintSetNotNull, LintAddForeignKey, LintCheck, LintValidateConstraint, LintTypeChange, LintUniqueIndex,
+	LintSetNotNull, LintAddForeignKey, LintCheck, LintValidateConstraint, LintTypeChange, LintUniqueIndex, LintCollationChange,
 	LintOlderRefused, LintGenerationNotRaised, LintOlderBreaks, LintEnumLabel,
 	LintRewrite, LintPlainIndex,
 	LintStaleHint,
@@ -154,11 +161,14 @@ var lintKinds = map[ChangeKind][]LintCode{
 	ChangeAddEnumValue: {LintEnumLabel},
 	// A move runs no statement and changes nothing a release reads.
 	ChangeMoveTable: {},
+	// SB207 is any change's that carries a collation change, which a
+	// MySQL MODIFY COLUMN or a SQLite rebuild may fold under another kind.
+	ChangeAlterCollation: {},
 }
 
 // lintAnyKind is the codes any change may raise whatever its kind, from its
-// effect or its Rewrites flag.
-var lintAnyKind = []LintCode{LintOlderRefused, LintGenerationNotRaised, LintOlderBreaks, LintRewrite}
+// effect, its Rewrites flag or, for SB207, a collation change it carries.
+var lintAnyKind = []LintCode{LintCollationChange, LintOlderRefused, LintGenerationNotRaised, LintOlderBreaks, LintRewrite}
 
 // Diagnostic is one thing Lint reports about one change.
 type Diagnostic struct {
@@ -351,6 +361,9 @@ func lintChange(c change, engine string, policy NewerPolicy, f lintFloor, rows m
 				add(code, "builds the index without CONCURRENTLY on a table of about %d rows, estimated; writes wait for the whole build. Declare it Concurrently()", rows[k])
 			}
 		}
+	}
+	if c.check.has(CheckCollationChange) {
+		add(LintCollationChange, "changes the column's collation: every comparison, sort, LIKE and key on it changes meaning, and rows a primary or unique key holds apart that the new collation makes equal refuse the change and stop the owner's run")
 	}
 	if c.effect == EffectBreaking && c.owner != appOwner {
 		before := "every generation may start"

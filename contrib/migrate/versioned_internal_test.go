@@ -102,7 +102,7 @@ func everyFieldFile() File {
 			Rows: true, CheckViews: true, SQL: script,
 			Checks: []DataCheck{{
 				Kind: CheckOrphans, Table: `"w"`, Name: "fk", Column: `"c"`, Columns: []string{"a"}, Where: "a > 0", Expr: "a <> b",
-				RefTable: "public.v", RefColumns: []string{"id"}, Key: []string{"id"}, Spelling: "integer", Affinity: "INTEGER", Collation: "C",
+				RefTable: "public.v", RefColumns: []string{"id"}, Key: []string{"id"}, Spelling: "integer", Affinity: "INTEGER", Collation: "C", From: "POSIX",
 			}},
 			Rebuild: &Rebuild{Table: "w", DeclaredIndexes: []string{"w_by_a"}, Loses: []string{"old"}},
 			State:   "sqlb-def 1\nengine \"postgres\"\n",
@@ -177,13 +177,13 @@ func TestFileHash_CoversEveryField(t *testing.T) {
 }
 
 // TestFileHash_UnchangedWithoutACollation pins the hash of the every-field
-// file with no DataCheck.Collation to the one it had before the field
-// existed, so every file written by an earlier release still matches the
-// hash its ledger row was recorded under (V6: a changed hash is
-// ErrChecksumMismatch on every database that applied it).
+// file with no DataCheck.Collation and no DataCheck.From to the one it had
+// before either field existed, so every file written by an earlier release
+// still matches the hash its ledger row was recorded under (V6: a changed
+// hash is ErrChecksumMismatch on every database that applied it).
 func TestFileHash_UnchangedWithoutACollation(t *testing.T) {
 	f := everyFieldFile()
-	f.Ops[0].Checks[0].Collation = ""
+	f.Ops[0].Checks[0].Collation, f.Ops[0].Checks[0].From = "", ""
 	const before = "h1:2bd53bff924fdc6f80fbc4f435e04225f53af95b88a5044bfcb98addb41ab625"
 	if got := f.Hash(); got != before {
 		t.Fatalf("a file with no collation hashes %s, want %s as before DataCheck.Collation", got, before)

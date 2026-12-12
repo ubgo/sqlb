@@ -80,6 +80,10 @@ func (f File) Hash() string {
 			if c.Collation != "" {
 				line("  collation", quote(c.Collation))
 			}
+			// From came later still, under the same rule.
+			if c.From != "" {
+				line("  from", quote(c.From))
+			}
 		}
 		if r := op.Rebuild; r != nil {
 			line(" rebuild", quote(r.Table))
