@@ -34,6 +34,8 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.8.1 h1:w7B6lhMri9wdJUVmEZPGGhZzrYTPvgJArz7wNPgYKsk=
 github.com/stretchr/testify v1.8.1/go.mod h1:w2LPCIKwWwSfY2zedu0+kehJoqGctiVI29o6fzry7u4=
+github.com/ubgo/buildinfo v0.1.2 h1:Pb5wfyOCrOeqOkr7sWF3dZmXv+sRFXBv+RiEhWMqFwE=
+github.com/ubgo/buildinfo v0.1.2/go.mod h1:Hhx1hS14aH3Dw4QoKq5J9DYG5J1l6fGHYmIIwQJvT1U=
 github.com/ubgo/sqlb v0.1.16 h1:3DILnyyuLHKPqVlpH2mDMLG9UWvFjR3TSUGY6RxKLFA=
 github.com/ubgo/sqlb v0.1.16/go.mod h1:OD0l9pgY+j8GjpFMHcN364SKaFnNXIuZk3FAzJHG71U=
 github.com/ubgo/sqlb/contrib/vet v0.1.7 h1:Yui3DB61sOI6UR2qErVmqFUdw3IoMmKIWEmXM9fW0jg=

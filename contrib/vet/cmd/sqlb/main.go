@@ -4,6 +4,7 @@
 //	                                   with --dsn, also diff every Col declaration against the database
 //	sqlb migrate init --engine E       write cmd/migrate/main.go, the application's migration
 //	                                   command line (github.com/ubgo/sqlb/contrib/migrate/cli)
+//	sqlb version [--json]              print the version, commit and build time (also --version)
 //
 // It is a command with subcommands rather than a single-purpose binary so
 // one install serves every tool. The analyzers are standard
@@ -26,6 +27,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ubgo/buildinfo"
 	"github.com/ubgo/sqlb/contrib/vet"
 	"github.com/ubgo/sqlb/render"
 
@@ -70,9 +72,12 @@ func openDSN(dsn string) (*sql.DB, string, error) {
 }
 
 // usage is what sqlb prints for a command line it does not know.
-const usage = "usage: sqlb vet [--dsn DSN] [--escapes] [packages]\n       sqlb migrate init --engine postgres|mysql|sqlite [--dir cmd/migrate] [--force]"
+const usage = "usage: sqlb vet [--dsn DSN] [--escapes] [packages]\n       sqlb migrate init --engine postgres|mysql|sqlite [--dir cmd/migrate] [--force]\n       sqlb version [--json]"
 
 func main() {
+	if len(os.Args) >= 2 && (os.Args[1] == "version" || os.Args[1] == "--version") {
+		os.Exit(runVersion(os.Args[2:], buildinfo.Get(), os.Stdout, os.Stderr))
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "migrate" {
 		wd, err := os.Getwd()
 		if err != nil {

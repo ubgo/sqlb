@@ -5,6 +5,7 @@ go 1.24.0
 require (
 	github.com/go-sql-driver/mysql v1.10.1
 	github.com/jackc/pgx/v5 v5.7.5
+	github.com/ubgo/buildinfo v0.1.2
 	github.com/ubgo/sqlb v0.1.16
 	github.com/ubgo/sqlb/contrib/vet v0.1.7
 	modernc.org/sqlite v1.39.0
