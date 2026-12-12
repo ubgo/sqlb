@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/vet/cmd/sqlb 0.1.6] - 2026-12-12
+
+### Changed
+
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.17 and `contrib/vet` v0.1.8**, the newest releases (it required the root v0.1.16 and `contrib/vet` v0.1.7), so `go install` builds the command from the versions this repository releases and `task cli:pins` holds. `sqlb vet --dsn` compares `Col` declarations with the database, not keys, so the command reports nothing new; the NULLS NOT DISTINCT comparison is `vet.CheckTables` and `vet.CompareKeys`, which a library calls.
+
 ## [contrib/vet 0.1.8] - 2026-12-12
 
 ### Added

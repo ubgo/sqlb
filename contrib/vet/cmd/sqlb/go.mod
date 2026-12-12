@@ -7,7 +7,7 @@ require (
 	github.com/jackc/pgx/v5 v5.7.5
 	github.com/ubgo/buildinfo v0.1.2
 	github.com/ubgo/sqlb v0.1.17
-	github.com/ubgo/sqlb/contrib/vet v0.1.7
+	github.com/ubgo/sqlb/contrib/vet v0.1.8
 	modernc.org/sqlite v1.39.0
 )
 
