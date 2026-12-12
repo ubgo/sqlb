@@ -224,18 +224,19 @@ type canonicalField struct {
 // it, so a field schema gains is a decision, never an omission.
 var canonicalFields = map[reflect.Type]map[string]canonicalField{
 	reflect.TypeFor[schema.Table](): {
-		"Name":          {how: "path"},
-		"Schema":        {how: "path"},
-		"Alias":         {how: "skipped", reason: "it names the table in queries and is not part of what the database holds"},
-		"Columns":       {how: "line", wire: "column"},
-		"PrimaryKey":    {how: "line", wire: "primary_key"},
-		"Indexes":       {how: "line", wire: "index"},
-		"ForeignKeys":   {how: "line", wire: "foreign_key"},
-		"Comment":       {how: "line", wire: "comment"},
-		"Charset":       {how: "line", wire: "charset"},
-		"Collation":     {how: "line", wire: "collation"},
-		"Checks":        {how: "line", wire: "check"},
-		"EngineIndexes": {how: "line", wire: "engine_index"},
+		"Name":                 {how: "path"},
+		"Schema":               {how: "path"},
+		"Alias":                {how: "skipped", reason: "it names the table in queries and is not part of what the database holds"},
+		"Columns":              {how: "line", wire: "column"},
+		"PrimaryKey":           {how: "line", wire: "primary_key"},
+		"PrimaryKeyCollations": {how: "skipped", reason: "only a collation change's duplicate check reads it, from the declaration; no plan compares it with the catalogue, which does not read it"},
+		"Indexes":              {how: "line", wire: "index"},
+		"ForeignKeys":          {how: "line", wire: "foreign_key"},
+		"Comment":              {how: "line", wire: "comment"},
+		"Charset":              {how: "line", wire: "charset"},
+		"Collation":            {how: "line", wire: "collation"},
+		"Checks":               {how: "line", wire: "check"},
+		"EngineIndexes":        {how: "line", wire: "engine_index"},
 	},
 	reflect.TypeFor[schema.Column](): {
 		"Name":      {how: "path"},
@@ -260,11 +261,12 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 		"Name": {how: "path"},
 	},
 	reflect.TypeFor[schema.Index](): {
-		"Name":    {how: "path"},
-		"Columns": {how: "line", wire: "columns"},
-		"Unique":  {how: "line", wire: "unique"},
-		"Orders":  {how: "line", wire: "orders"},
-		"Where":   {how: "line", wire: "where"},
+		"Name":       {how: "path"},
+		"Columns":    {how: "line", wire: "columns"},
+		"Unique":     {how: "line", wire: "unique"},
+		"Orders":     {how: "line", wire: "orders"},
+		"Collations": {how: "skipped", reason: "only a collation change's duplicate check reads it, from the declaration; no plan compares it with the catalogue, which does not read it"},
+		"Where":      {how: "line", wire: "where"},
 	},
 	reflect.TypeFor[schema.KeyOrder](): {
 		"Direction": {how: "value"},
@@ -577,6 +579,11 @@ func setProbe(t *testing.T) func(reflect.Value) {
 		switch v.Kind() {
 		case reflect.String:
 			v.SetString("probe")
+		case reflect.Slice:
+			if v.Type().Elem().Kind() != reflect.String {
+				t.Fatalf("no probe value for a slice of %s field; add one", v.Type().Elem().Kind())
+			}
+			v.Set(reflect.ValueOf([]string{"probe"}))
 		default:
 			t.Fatalf("no probe value for a %s field; add one", v.Kind())
 		}

@@ -100,11 +100,26 @@ const (
 	// empty for the one a column that states none takes. ErrDuplicateKeys,
 	// naming the values.
 	CheckCollationDuplicates
+	// CheckCollationOrphans refuses a collation change while a row of a
+	// foreign key's table would reference nothing under the new collation
+	// (a row holding 'ALICE' that found 'alice' under a case-insensitive
+	// collation, once it is case-sensitive): Table names the referencing
+	// table and RefTable the referenced one (as CheckCollation names a
+	// table), Name the key, Columns and RefColumns its columns, Key the
+	// referenced columns whose comparison changes, each pair compared under
+	// Collation on both sides, empty for the one a column that states none
+	// takes (the referenced table's default on MySQL); every other pair is
+	// compared as it is. Every engine looks a referencing row up under the
+	// referenced column's collation (MySQL needs both sides alike), and
+	// none checks the rows again when that changes, Postgres 17, SQLite
+	// outside a rebuild, and MySQL with foreign_key_checks off.
+	// ErrOrphanRows, naming the row.
+	CheckCollationOrphans
 )
 
 // lastCheckKind is the last kind above, which the tests that walk every kind
 // (the generator's constants, lint's shapes) count to: a new kind moves it.
-const lastCheckKind = CheckCollationDuplicates
+const lastCheckKind = CheckCollationOrphans
 
 // ErrColumnDrifted is a change refused because the live column is not the
 // column it was planned against: restating it from its declaration would
@@ -251,6 +266,8 @@ func (c DataCheck) run(ctx context.Context, d render.Dialect, q sqlb.DBTX) error
 		return runCollationChange(ctx, d, q, c)
 	case CheckCollationDuplicates:
 		return runCollationDuplicates(ctx, d, q, c)
+	case CheckCollationOrphans:
+		return runCollationOrphans(ctx, d, q, c)
 	}
 	return fmt.Errorf("%w: %d", ErrUnknownDataCheck, c.Kind)
 }
@@ -649,11 +666,11 @@ func runCollationDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, 
 	var sel, group []string
 	for _, k := range c.Columns {
 		if k == c.Column {
-			sel = append(sel, textOf(d, "min("+col+")"), textOf(d, "max("+col+")"))
+			sel = append(sel, resultText(d, "min("+col+")"), resultText(d, "max("+col+")"))
 			group = append(group, collated)
 			continue
 		}
-		sel = append(sel, textOf(d, d.QuoteIdent(k)))
+		sel = append(sel, resultText(d, d.QuoteIdent(k)))
 		group = append(group, d.QuoteIdent(k))
 	}
 	table := tableRef(keyTable(c.Table)).Qualified(d)
@@ -687,6 +704,87 @@ func runCollationDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, 
 	}
 	return fmt.Errorf("%w: %s on %s: %s rows hold (%s) values the collation %s makes one key, among them (%s) and (%s); change or remove such rows, then run again",
 		ErrDuplicateKeys, what, c.Table, values[len(values)-1], strings.Join(c.Columns, ", "), coll, quoteEach(low), quoteEach(high))
+}
+
+// collationOrphansCheck is the check of a collation change of the columns
+// collated of the table named ref (catalog.Key's form), which the foreign
+// key fk of the table named child references: ErrOrphanRows naming a row of
+// child that references nothing once they are under collation.
+func collationOrphansCheck(child string, fk schema.ForeignKey, ref string, collated []string, collation string) DataCheck {
+	return DataCheck{Kind: CheckCollationOrphans, Table: child, Name: fk.Name, Columns: slices.Clone(fk.Columns), RefTable: ref,
+		RefColumns: slices.Clone(fk.RefColumns), Key: slices.Clone(collated), Collation: collation}
+}
+
+// runCollationOrphans runs a CheckCollationOrphans: one row of the
+// referencing table, its key not NULL, that no row of the referenced table
+// matches with the collated pairs compared under the new collation. The
+// tables are read by the aliases orphanAliases gives, which a MySQL group's
+// LOCK TABLES locks them by.
+func runCollationOrphans(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+	engine := render.DialectName(d)
+	coll := c.Collation
+	if coll == "" {
+		switch engine {
+		case render.DialectPostgres:
+			coll = "default"
+		case render.DialectSQLite:
+			coll = catalog.SQLiteDefaultCollation
+		default:
+			ref := DataCheck{Table: c.RefTable, Column: c.RefColumns[0]}
+			lt, _, ok, err := readCheckedColumn(ctx, d, q, ref, "for its table's default collation")
+			if err != nil || !ok {
+				return err
+			}
+			coll = lt.Collation
+		}
+	}
+	collate := func(col string) string {
+		if engine == render.DialectMySQL {
+			charset, _, _ := strings.Cut(coll, "_")
+			return "CONVERT(" + col + " USING " + charset + ") COLLATE " + d.QuoteIdent(coll)
+		}
+		return col + " COLLATE " + d.QuoteIdent(coll)
+	}
+	ca, pa := orphanAliases(c.Name)
+	child, parent := d.QuoteIdent(ca), d.QuoteIdent(pa)
+	texts := make([]string, len(c.Columns))
+	conds := make([]string, 0, len(c.Columns))
+	match := make([]string, len(c.Columns))
+	for i, col := range c.Columns {
+		cc, pc := child+"."+d.QuoteIdent(col), parent+"."+d.QuoteIdent(c.RefColumns[i])
+		texts[i] = resultText(d, cc)
+		conds = append(conds, cc+" IS NOT NULL")
+		if slices.Contains(c.Key, c.RefColumns[i]) {
+			cc, pc = collate(cc), collate(pc)
+		}
+		match[i] = pc + " = " + cc
+	}
+	query := "SELECT " + strings.Join(texts, ", ") + " FROM " + tableRef(keyTable(c.Table)).Qualified(d) + " AS " + child +
+		" WHERE " + strings.Join(conds, " AND ") +
+		" AND NOT EXISTS (SELECT 1 FROM " + tableRef(keyTable(c.RefTable)).Qualified(d) + " AS " + parent + " WHERE " + strings.Join(match, " AND ") + ") LIMIT 1"
+	values, found, err := firstRow(ctx, q, query, len(c.Columns))
+	if err != nil {
+		return fmt.Errorf("checking %s for rows foreign key %q leaves referencing nothing under the collation %s: %w", c.Table, c.Name, coll, err)
+	}
+	if !found {
+		return nil
+	}
+	return fmt.Errorf("%w: foreign key %q on %s: a row holds (%s) = (%s), which %s%s has under the collation the column has now and not under %s; change or delete such rows, or the rows they reference, then run again",
+		ErrOrphanRows, c.Name, c.Table, strings.Join(c.Columns, ", "), quoteEach(values), c.RefTable, cols(c.RefColumns), coll)
+}
+
+// resultText is expr as text for a collation check's result: on Postgres
+// under "C", whatever collation the column has. pgx prepares a statement
+// once per connection and its text, and Postgres refuses to run a prepared
+// statement whose result columns changed type since, which takes in their
+// collation (0A000, "cached plan must not change result type"); a check
+// run again on one connection after the column's collation changed, the
+// same text, would fail so. Measured on Postgres 17 and 18.
+func resultText(d render.Dialect, expr string) string {
+	if render.DialectName(d) == render.DialectPostgres {
+		return textOf(d, expr) + ` COLLATE "C"`
+	}
+	return textOf(d, expr)
 }
 
 // keyTable is the table a catalog.Key names, "schema.table" or "table".

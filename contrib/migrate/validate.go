@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
@@ -169,6 +170,14 @@ type owned struct {
 	// namespace is, while the owner is planned, who holds each name its
 	// plan may make a table or an index under (plan_names.go).
 	namespace namespace
+	// run is, while the owner is planned, every owner of the run, whose
+	// declarations a collation change of a column a foreign key joins reads
+	// (plan_collation_fk.go); nil plans with the owner's own alone.
+	run []owned
+	// readMore reads, while the owner is planned, tables beyond its own from
+	// the plan's source and snapshot: the ones a foreign key joins to a
+	// column whose collation changes. Nil reads nothing more.
+	readMore func(names []string) (catalog.Snapshot, error)
 }
 
 // ownedTable is one table with its description.

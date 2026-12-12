@@ -1012,6 +1012,8 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 	if err != nil {
 		return ownerPlan{}, err
 	}
+	o.run = s.owners
+	o.readMore = func(names []string) (catalog.Snapshot, error) { return src.read(ctx, names) }
 	changes, findings := diff(o, renames.after, canon, prev, s.cfg)
 	findings = append(renames.findings, findings...)
 	// The owner's enums come before its table changes, each committed on

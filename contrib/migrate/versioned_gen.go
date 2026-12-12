@@ -56,6 +56,7 @@ var (
 		CheckConvertsPostgres: "CheckConvertsPostgres", CheckConvertsMySQL: "CheckConvertsMySQL", CheckConvertsSQLite: "CheckConvertsSQLite",
 		CheckNotReferenced: "CheckNotReferenced", CheckCollation: "CheckCollation", CheckUnmodelled: "CheckUnmodelled",
 		CheckCollationChange: "CheckCollationChange", CheckCollationDuplicates: "CheckCollationDuplicates",
+		CheckCollationOrphans: "CheckCollationOrphans",
 	}
 )
 
