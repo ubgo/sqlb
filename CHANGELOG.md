@@ -4,6 +4,16 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.36] - 2026-12-12
+
+### Fixed
+
+- **`contrib/migrate`: the duplicate check before a new unique index compares each key under the collation the key states of its own.** Use case: a library adds a unique index on `tags (label COLLATE "und-ci", tenant)` (`pg.IndexKey(label).Collate(...)`, or SQLite's `sqlite.IndexKey(label).Collate(sqlite.NoCase)`) over a `label` column that tells case apart, and the table already holds `Widgets` and `widgets` for one tenant. `CheckDuplicates` grouped the rows under the column's collation, found no duplicate, and let the build fail in the engine instead (on Postgres a concurrent build then leaves an invalid index behind); now it groups under the key's collation and refuses with `ErrDuplicateKeys` naming both values, before any statement runs. The other way round, a key stating a byte-exact collation on a case-insensitive column, was refused although the engine builds it; it is now built. `CheckCollationDuplicates`, the check before a collation change, compares the key's other parts under their own collations the same way, and both checks now leave out rows with a `NULL` in the key, as a unique index does. A Postgres key collation qualified by its schema (`pg.IndexKeyElem.Collation`) is found through `to_regcollation`. MySQL index keys take no collation of their own (`(c COLLATE x)` in a key is error 1064 on 8.4; a functional key part is an engine index the planner does not build), so MySQL is unchanged. Proven on Postgres 17 and 18 and SQLite in Auto and versioned mode, and every case fails on 0.1.35.
+
+### Added
+
+- **`migrate.DataCheck.Collations`**, the collation each key of `Columns` states of its own, which a versioned file stores beside the check. It is hashed only when set, so every file written before it keeps its checksum.
+
 ## [contrib/vet/cmd/sqlb 0.1.5] - 2026-12-12
 
 ### Added

@@ -187,9 +187,10 @@ type Index struct {
 	// not follow its column's: a change of the column's collation leaves
 	// such a key, and the uniqueness it enforces, as it was (measured on
 	// Postgres 17 and 18 and SQLite 3.50), which is why a collation change's
-	// duplicate check passes it by. Only SQLite's builders describe it, the
-	// one engine whose index keys this module lets state a collation; no
-	// comparison judges it yet, since no catalogue reads it.
+	// duplicate check passes it by, and a new unique index's duplicate check
+	// compares the key under it. Postgres's and SQLite's builders describe
+	// it (MySQL's keys take none), and catalog reads it back where a key's
+	// collation differs from its column's.
 	Collations []string
 	// Where is a partial index's predicate, written as the engine's SQL with
 	// columns bare. Empty means the index is not partial. It is a string for

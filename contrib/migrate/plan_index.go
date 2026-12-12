@@ -194,24 +194,3 @@ func indexDetail(c indexChange, concurrent bool) string {
 	}
 	return strings.Join(parts, ", ") + ": " + c.why
 }
-
-// duplicatesQuery finds one key of ix that more than one row of table holds:
-// the key's columns as text, and how many rows hold it. Rows with a NULL in
-// the key are left out, as Postgres leaves them out of a unique index, and a
-// partial index counts only the rows its predicate takes.
-func duplicatesQuery(d render.Dialect, table string, ix schema.Index) string {
-	cols := make([]string, len(ix.Columns))
-	texts := make([]string, len(ix.Columns))
-	conds := make([]string, 0, len(ix.Columns)+1)
-	for i, c := range ix.Columns {
-		cols[i] = d.QuoteIdent(c)
-		texts[i] = textOf(d, cols[i])
-		conds = append(conds, cols[i]+" IS NOT NULL")
-	}
-	if ix.Where != "" {
-		conds = append(conds, "("+ix.Where+")")
-	}
-	return "SELECT " + strings.Join(texts, ", ") + ", count(*) FROM " + table +
-		" WHERE " + strings.Join(conds, " AND ") +
-		" GROUP BY " + strings.Join(cols, ", ") + " HAVING count(*) > 1 LIMIT 1"
-}

@@ -84,6 +84,10 @@ func (f File) Hash() string {
 			if c.From != "" {
 				line("  from", quote(c.From))
 			}
+			// Collations came after both, under the same rule.
+			if len(c.Collations) > 0 {
+				line("  collations", listText(c.Collations))
+			}
 		}
 		if r := op.Rebuild; r != nil {
 			line(" rebuild", quote(r.Table))
