@@ -4,12 +4,22 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/vet/cmd/sqlb 0.1.7] - 2026-12-12
+
+### Changed
+
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.18**, the newest release (it required v0.1.17), so `go install` builds the command from the versions this repository releases and `task cli:pins` holds. The command reports nothing new: the root's changes are `pg.CollateWith` and `catalog.SameDeclaredCollation`, which a library calls, and `sqlb migrate init` writes a runner that requires `contrib/migrate` itself.
+
 ## [contrib/migrate 0.1.38] - 2026-12-12
 
 ### Fixed
 
 - **`contrib/migrate`: a column a foreign key joins changes together with its partner when the two declarations spell one Postgres collation two ways.** Use case: a library declares `pg.ColumnCollation(users.email, pg.Collation{Schema: "public", Name: "ci"})` and the library that references it declares `pg.ColumnCollate(orders.user_email, "ci")`, the same nondeterministic collation found through the search path. The planner compared the two declared collations as lower-cased text, judged `public.ci` and `ci` two collations and changed each column alone: Postgres 17 took two changes, and Postgres 18 refused the first one with 42P21 (a key whose sides differ where one is nondeterministic cannot be implemented). They are now compared as identifiers, a bare name resolved to `pg_catalog` or the default schema, the name case-sensitive, so both columns change in one transaction that drops the key and adds it again. Proven on Postgres 17 and 18 in Auto and versioned mode, both ways round and for `C` beside `pg_catalog.C`; every case fails on 0.1.37.
 - **`contrib/migrate`: a versioned diff writes no change for a collation spelled another way.** Use case: a definition changes `pg.ColumnCollate(email, "ci")` to `pg.ColumnCollation(email, pg.Collation{Schema: "public", Name: "ci"})`, or `C` to `pg_catalog.C`, the same collation. Auto planned nothing; `diff`, which reads no database, wrote a breaking `alter collation` that rebuilt every index on the column to give it the collation it had. The owner's state now records the schema a collation is declared in (`collation_schema`, written only when set, so a state with no qualified collation keeps its checksum; one written by 0.1.37 with a qualified collation moves once: the next run records the state again and changes nothing in the database), and a column described from the files compares as a read one does. Proven on Postgres 17 and 18; the versioned cases fail on 0.1.37.
+
+### Changed
+
+- **`contrib/migrate` requires the root v0.1.18**, whose `catalog.SameDeclaredCollation` compares the partners' collations.
 
 ## [0.1.18] - 2026-12-12
 
