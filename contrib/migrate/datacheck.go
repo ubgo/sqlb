@@ -30,8 +30,12 @@ type CheckKind uint8
 // The data check kinds.
 const (
 	// CheckDuplicates refuses a unique index while two rows hold one key:
-	// Name is the index (empty for an unnamed key), Columns its key, Where a
-	// partial index's predicate. ErrDuplicateKeys.
+	// Name is the index (empty for an unnamed key), Columns its key,
+	// Collations the collation each key states of its own, Where a partial
+	// index's predicate. A key is compared as the index will compare it:
+	// under its own collation when it states one (Postgres
+	// pg.IndexKey(...).Collate, SQLite's index key or UNIQUE part COLLATE),
+	// else under its column's. ErrDuplicateKeys.
 	CheckDuplicates CheckKind = iota + 1
 	// CheckOrphans refuses a foreign key while a row references nothing:
 	// Name is the key, Columns its columns, RefTable ("schema.table" or
@@ -94,11 +98,12 @@ const (
 	// hold keys of a primary key or unique index that the new collation
 	// makes equal ('Alice' and 'alice' under a case-insensitive one): Table
 	// names the table (as CheckCollation names it), Name the index (empty
-	// for the primary key or an unnamed key), Columns its key, Where a partial index's
-	// predicate, Key the primary key's columns when it is the primary key,
-	// Column the column whose collation changes and Collation the new one,
-	// empty for the one a column that states none takes. ErrDuplicateKeys,
-	// naming the values.
+	// for the primary key or an unnamed key), Columns its key, Collations
+	// the collation each other key states of its own, under which it is
+	// compared, Where a partial index's predicate, Key the primary key's
+	// columns when it is the primary key, Column the column whose collation
+	// changes and Collation the new one, empty for the one a column that
+	// states none takes. ErrDuplicateKeys, naming the values.
 	CheckCollationDuplicates
 	// CheckCollationOrphans refuses a collation change while a row of a
 	// foreign key's table would reference nothing under the new collation
@@ -171,6 +176,12 @@ type DataCheck struct {
 	// From is the collation a CheckCollationChange changes the column from,
 	// empty for the one a column that states none takes.
 	From string
+	// Collations is the collation each key of Columns states of its own,
+	// for CheckDuplicates and CheckCollationDuplicates, as the index's
+	// description holds it (schema.Index.Collations): an empty entry for a
+	// key that states none and compares as its column does, nil when no key
+	// states one.
+	Collations []string
 }
 
 // ErrUnknownDataCheck is a DataCheck of no kind the planner makes, which a
@@ -276,42 +287,172 @@ func (c DataCheck) run(ctx context.Context, d render.Dialect, q sqlb.DBTX) error
 // ix on table: ErrDuplicateKeys naming one duplicated key and its count when
 // the rows hold one, before any statement of the change runs.
 func duplicatesCheck(table string, ix schema.Index) checks {
-	return checks{{Kind: CheckDuplicates, Table: table, Name: ix.Name, Columns: ix.Columns, Where: ix.Where}}
+	return checks{{Kind: CheckDuplicates, Table: table, Name: ix.Name, Columns: ix.Columns, Where: ix.Where, Collations: statedCollations(ix.Collations)}}
+}
+
+// statedCollations is collations, one per key, cloned, or nil when no key
+// states one, so a check of an index with no key collation is the value it
+// was before keys could state one, and a versioned file holding it keeps its
+// hash.
+func statedCollations(collations []string) []string {
+	if !slices.ContainsFunc(collations, func(c string) bool { return c != "" }) {
+		return nil
+	}
+	return slices.Clone(collations)
 }
 
 // runDuplicates runs a CheckDuplicates.
 func runDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
-	ix := schema.Index{Name: c.Name, Columns: c.Columns, Where: c.Where}
-	query := duplicatesQuery(d, c.Table, ix)
 	// what names the index, or an unnamed key by its columns, which is all
 	// it has until the engine names it.
-	what := fmt.Sprintf("index %q", ix.Name)
-	if ix.Name == "" {
-		what = fmt.Sprintf("the unique key on (%s)", strings.Join(ix.Columns, ", "))
+	what := fmt.Sprintf("index %q", c.Name)
+	if c.Name == "" {
+		what = fmt.Sprintf("the unique key on (%s)", strings.Join(c.Columns, ", "))
 	}
-	rows, err := q.QueryContext(ctx, query)
+	collated := make([]string, len(c.Columns))
+	for i, k := range c.Columns {
+		if i >= len(c.Collations) || c.Collations[i] == "" {
+			continue
+		}
+		spelled, err := collationSQL(ctx, d, q, c.Collations[i])
+		if err != nil {
+			return fmt.Errorf("checking %s for duplicate keys of %s: %w", c.Table, what, err)
+		}
+		collated[i] = collateExpr(d, d.QuoteIdent(k), c.Collations[i], spelled)
+	}
+	query := keyGroupQuery(d, c.Table, c.Columns, collated, c.Where)
+	values, found, err := firstRow(ctx, q, query, keyGroupWidth(c.Columns, collated))
 	if err != nil {
-		return fmt.Errorf("checking %s for duplicate keys of %s: %w", c.Table, what, err)
-	}
-	values := make([]string, len(ix.Columns))
-	var count int64
-	dest := make([]any, 0, len(values)+1)
-	for i := range values {
-		dest = append(dest, &values[i])
-	}
-	dest = append(dest, &count)
-	found := rows.Next()
-	if found {
-		err = rows.Scan(dest...)
-	}
-	if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
 		return fmt.Errorf("checking %s for duplicate keys of %s: %w", c.Table, what, err)
 	}
 	if !found {
 		return nil
 	}
-	return fmt.Errorf("%w: %s on %s: %d rows hold (%s) = (%s); remove or change the duplicates, then run again",
-		ErrDuplicateKeys, what, c.Table, count, strings.Join(ix.Columns, ", "), quoteEach(values))
+	low, high, count := keyGroupValues(values, collated)
+	if !slices.ContainsFunc(collated, func(e string) bool { return e != "" }) {
+		return fmt.Errorf("%w: %s on %s: %s rows hold (%s) = (%s); remove or change the duplicates, then run again",
+			ErrDuplicateKeys, what, c.Table, count, strings.Join(c.Columns, ", "), quoteEach(low))
+	}
+	return fmt.Errorf("%w: %s on %s: %s rows hold (%s) values the index compares as one key, among them (%s) and (%s); remove or change the duplicates, then run again",
+		ErrDuplicateKeys, what, c.Table, count, keysText(c.Columns, c.Collations), quoteEach(low), quoteEach(high))
+}
+
+// keysText is an index's keys for a message, each with the collation it
+// states of its own.
+func keysText(columns, collations []string) string {
+	out := make([]string, len(columns))
+	for i, k := range columns {
+		out[i] = k
+		if i < len(collations) && collations[i] != "" {
+			out[i] += " COLLATE " + collations[i]
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// keyGroupQuery is the query of both duplicate checks: one key of columns
+// that more than one row of table (as SQL names it) holds. Rows with a NULL
+// in the key are left out, as every engine leaves them out of a unique
+// index, and a partial index's predicate where keeps only the rows it
+// takes. A key with an entry in collated is grouped by that expression, the
+// key under a collation (its own, or the one a collation change gives it),
+// and selected as the smallest and the largest value its group holds as the
+// column has them, which tell apart two values only the collation makes
+// one; any other key is grouped as it is, under its column's collation,
+// and selected once. Every value is text (resultText), the count last.
+func keyGroupQuery(d render.Dialect, table string, columns, collated []string, where string) string {
+	sel := make([]string, 0, keyGroupWidth(columns, collated))
+	group := make([]string, len(columns))
+	conds := make([]string, 0, len(columns)+1)
+	for i, k := range columns {
+		col := d.QuoteIdent(k)
+		conds = append(conds, col+" IS NOT NULL")
+		if collated[i] != "" {
+			sel = append(sel, resultText(d, "min("+col+")"), resultText(d, "max("+col+")"))
+			group[i] = collated[i]
+			continue
+		}
+		sel = append(sel, resultText(d, col))
+		group[i] = col
+	}
+	if where != "" {
+		conds = append(conds, "("+where+")")
+	}
+	return "SELECT " + strings.Join(sel, ", ") + ", " + textOf(d, "count(*)") + " FROM " + table +
+		" WHERE " + strings.Join(conds, " AND ") +
+		" GROUP BY " + strings.Join(group, ", ") + " HAVING count(*) > 1 LIMIT 1"
+}
+
+// keyGroupWidth is how many values a keyGroupQuery row holds.
+func keyGroupWidth(columns, collated []string) int {
+	n := len(columns) + 1
+	for _, e := range collated {
+		if e != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// keyGroupValues splits a keyGroupQuery row: the key's values as the
+// smallest of each collated key, as the largest, and the count.
+func keyGroupValues(values, collated []string) (low, high []string, count string) {
+	low, high = make([]string, 0, len(collated)), make([]string, 0, len(collated))
+	j := 0
+	for _, e := range collated {
+		low, high = append(low, values[j]), append(high, values[j])
+		if e != "" {
+			j++
+			high[len(high)-1] = values[j]
+		}
+		j++
+	}
+	return low, high, values[j]
+}
+
+// collateExpr is the column col (quoted) under the collation name, spelled
+// as the check's SQL writes it. On MySQL the column is converted to the
+// collation's character set first, since COLLATE takes only a collation of
+// the value's own.
+func collateExpr(d render.Dialect, col, name, spelled string) string {
+	if render.DialectName(d) == render.DialectMySQL {
+		charset, _, _ := strings.Cut(name, "_")
+		return "CONVERT(" + col + " USING " + charset + ") COLLATE " + spelled
+	}
+	return col + " COLLATE " + spelled
+}
+
+// collationSQL is how a check's SQL names the collation name, as a
+// description holds it. Every engine but Postgres names it by one
+// identifier. On Postgres a key collation stated with
+// pg.IndexKey(...).Collate is described by its name and one stated with
+// Collation as schema.name, while a name can hold a dot of its own (the
+// libc collation "en_US.utf8"), so the database is asked: the name as one
+// identifier first, then split at its first dot, and the collation found is
+// written as regcollation prints it, quoted, and qualified when the search
+// path does not find it. A name it finds neither way is written as one
+// identifier, so the check fails naming it, as the index's build would.
+func collationSQL(ctx context.Context, d render.Dialect, q sqlb.DBTX, name string) (string, error) {
+	if render.DialectName(d) != render.DialectPostgres {
+		return d.QuoteIdent(name), nil
+	}
+	const query = `SELECT COALESCE(to_regcollation(quote_ident($1))::text, ` +
+		`CASE WHEN strpos($1, '.') > 0 THEN to_regcollation(quote_ident(split_part($1, '.', 1)) || '.' || quote_ident(substr($1, strpos($1, '.') + 1)))::text END, '')`
+	rows, err := q.QueryContext(ctx, query, name)
+	if err != nil {
+		return "", fmt.Errorf("finding the collation %s: %w", name, err)
+	}
+	var spelled string
+	if rows.Next() {
+		err = rows.Scan(&spelled)
+	}
+	if err := errors.Join(err, rows.Err(), rows.Close()); err != nil {
+		return "", fmt.Errorf("finding the collation %s: %w", name, err)
+	}
+	if spelled == "" {
+		return d.QuoteIdent(name), nil
+	}
+	return spelled, nil
 }
 
 // orphansCheck is the check of a change that adds or validates the foreign
@@ -644,15 +785,15 @@ func collationText(engine, name string, lt catalog.Table) string {
 // a unique index, holds: ErrDuplicateKeys when two rows hold keys collation
 // makes equal.
 func collationDuplicatesCheck(key, column, collation string, ix schema.Index) DataCheck {
-	return DataCheck{Kind: CheckCollationDuplicates, Table: key, Name: ix.Name, Columns: ix.Columns, Where: ix.Where, Column: column, Collation: collation}
+	return DataCheck{Kind: CheckCollationDuplicates, Table: key, Name: ix.Name, Columns: ix.Columns, Where: ix.Where, Column: column, Collation: collation,
+		Collations: statedCollations(ix.Collations)}
 }
 
 // runCollationDuplicates runs a CheckCollationDuplicates: it groups the rows
-// by the key with the changing column under the new collation and reads one
-// group of more than one row, naming its values as the column holds them
-// now, the smallest and the largest under the old collation, which differ.
-// On MySQL the column is converted to the collation's character set first,
-// since COLLATE takes only a collation of the value's own.
+// by the key with the changing column under the new collation and every
+// other key under the collation it states, if any (keyGroupQuery), and
+// reads one group of more than one row, naming its values as the columns
+// hold them now, the smallest and the largest, which differ.
 func runCollationDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
 	engine := render.DialectName(d)
 	coll := c.Collation
@@ -670,28 +811,6 @@ func runCollationDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, 
 			coll = lt.Collation
 		}
 	}
-	col := d.QuoteIdent(c.Column)
-	collated := col + " COLLATE " + d.QuoteIdent(coll)
-	if engine == render.DialectMySQL {
-		charset, _, _ := strings.Cut(coll, "_")
-		collated = "CONVERT(" + col + " USING " + charset + ") COLLATE " + d.QuoteIdent(coll)
-	}
-	var sel, group []string
-	for _, k := range c.Columns {
-		if k == c.Column {
-			sel = append(sel, resultText(d, "min("+col+")"), resultText(d, "max("+col+")"))
-			group = append(group, collated)
-			continue
-		}
-		sel = append(sel, resultText(d, d.QuoteIdent(k)))
-		group = append(group, d.QuoteIdent(k))
-	}
-	table := tableRef(keyTable(c.Table)).Qualified(d)
-	query := "SELECT " + strings.Join(sel, ", ") + ", " + textOf(d, "count(*)") + " FROM " + table
-	if c.Where != "" {
-		query += " WHERE " + c.Where
-	}
-	query += " GROUP BY " + strings.Join(group, ", ") + " HAVING count(*) > 1 LIMIT 1"
 	what := fmt.Sprintf("index %q", c.Name)
 	switch {
 	case c.Name != "":
@@ -700,23 +819,42 @@ func runCollationDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, 
 	default:
 		what = fmt.Sprintf("the unique key on (%s)", strings.Join(c.Columns, ", "))
 	}
-	values, found, err := firstRow(ctx, q, query, len(sel)+1)
-	if err != nil {
+	failed := func(err error) error {
 		return fmt.Errorf("checking %s for keys of %s the collation %s makes equal: %w", c.Table, what, coll, err)
+	}
+	// The changing column is compared under the new collation, and any
+	// other key that states a collation of its own under that one, as the
+	// index compares it; a key stating one for the changing column keeps it,
+	// so it has no check (collationKeyChecks).
+	collated := make([]string, len(c.Columns))
+	for i, k := range c.Columns {
+		name := ""
+		switch {
+		case k == c.Column:
+			name = coll
+		case i < len(c.Collations):
+			name = c.Collations[i]
+		}
+		if name == "" {
+			continue
+		}
+		spelled, err := collationSQL(ctx, d, q, name)
+		if err != nil {
+			return failed(err)
+		}
+		collated[i] = collateExpr(d, d.QuoteIdent(k), name, spelled)
+	}
+	query := keyGroupQuery(d, tableRef(keyTable(c.Table)).Qualified(d), c.Columns, collated, c.Where)
+	values, found, err := firstRow(ctx, q, query, keyGroupWidth(c.Columns, collated))
+	if err != nil {
+		return failed(err)
 	}
 	if !found {
 		return nil
 	}
-	low, high := make([]string, 0, len(c.Columns)), make([]string, 0, len(c.Columns))
-	for i, j := 0, 0; i < len(c.Columns); i, j = i+1, j+1 {
-		low, high = append(low, values[j]), append(high, values[j])
-		if c.Columns[i] == c.Column {
-			j++
-			high[i] = values[j]
-		}
-	}
+	low, high, count := keyGroupValues(values, collated)
 	return fmt.Errorf("%w: %s on %s: %s rows hold (%s) values the collation %s makes one key, among them (%s) and (%s); change or remove such rows, then run again",
-		ErrDuplicateKeys, what, c.Table, values[len(values)-1], strings.Join(c.Columns, ", "), coll, quoteEach(low), quoteEach(high))
+		ErrDuplicateKeys, what, c.Table, count, strings.Join(c.Columns, ", "), coll, quoteEach(low), quoteEach(high))
 }
 
 // collationOrphansCheck is the check of a collation change of the columns

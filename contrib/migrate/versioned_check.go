@@ -111,6 +111,9 @@ func normalOp(op Op) Op {
 		if len(c.Key) == 0 {
 			c.Key = nil
 		}
+		if len(c.Collations) == 0 {
+			c.Collations = nil
+		}
 		op.Checks[i] = c
 	}
 	if r := op.Rebuild; r != nil {

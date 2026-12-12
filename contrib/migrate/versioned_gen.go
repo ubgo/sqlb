@@ -228,6 +228,7 @@ func (w *goWriter) op(op Op) {
 			w.str("Affinity", c.Affinity)
 			w.str("Collation", c.Collation)
 			w.str("From", c.From)
+			w.list("Collations", c.Collations)
 			w.raw("},\n")
 		}
 		w.raw("},\n")

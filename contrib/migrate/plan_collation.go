@@ -205,12 +205,12 @@ func (p *planner) alterPostgresCollation(t ownedTable, lt catalog.Table, c schem
 // its own (SQLite's UNIQUE (email COLLATE NOCASE)) is passed by: the key
 // keeps that collation when the column's changes, so its uniqueness does
 // not change and checking it under the new one would refuse a change the
-// engine makes.
+// engine makes. A key's other parts that state one are compared under it.
 func collationKeyChecks(desc schema.Table, column, to string) checks {
 	key := catalog.Key(desc.Schema, desc.Name)
 	var out checks
 	if slices.Contains(desc.PrimaryKey, column) && !keyStatesCollation(desc.PrimaryKey, desc.PrimaryKeyCollations, column) {
-		ch := collationDuplicatesCheck(key, column, to, schema.Index{Columns: desc.PrimaryKey})
+		ch := collationDuplicatesCheck(key, column, to, schema.Index{Columns: desc.PrimaryKey, Collations: desc.PrimaryKeyCollations})
 		ch.Key = slices.Clone(desc.PrimaryKey)
 		out = append(out, ch)
 	}
