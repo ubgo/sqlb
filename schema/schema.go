@@ -181,6 +181,16 @@ type Index struct {
 	// meaning; a description made by an engine's CREATE INDEX builder states
 	// it for every key.
 	Orders []KeyOrder
+	// Collations is the collation each key states of its own, one per entry
+	// of Columns, empty for a key that states none and so compares as its
+	// column does. Nil states none for any key. A key's own collation does
+	// not follow its column's: a change of the column's collation leaves
+	// such a key, and the uniqueness it enforces, as it was (measured on
+	// Postgres 17 and 18 and SQLite 3.50), which is why a collation change's
+	// duplicate check passes it by. Only SQLite's builders describe it, the
+	// one engine whose index keys this module lets state a collation; no
+	// comparison judges it yet, since no catalogue reads it.
+	Collations []string
 	// Where is a partial index's predicate, written as the engine's SQL with
 	// columns bare. Empty means the index is not partial. It is a string for
 	// the reason Column.Default is: the expression's spelling belongs to the
@@ -238,14 +248,18 @@ type ForeignKey struct {
 // builder wants, rather than writing the name and alias out a second time where
 // a typo is a runtime surprise rather than a compile error.
 type Table struct {
-	Name        string
-	Schema      string
-	Alias       string
-	Columns     []Column
-	PrimaryKey  []string
-	Indexes     []Index
-	ForeignKeys []ForeignKey
-	Comment     string
+	Name       string
+	Schema     string
+	Alias      string
+	Columns    []Column
+	PrimaryKey []string
+	// PrimaryKeyCollations is the collation each primary-key column states
+	// of its own in the key, as Index.Collations is an index's: one per
+	// entry of PrimaryKey, empty for none, nil for none at all.
+	PrimaryKeyCollations []string
+	Indexes              []Index
+	ForeignKeys          []ForeignKey
+	Comment              string
 	// Charset and Collation are the table's default character set and
 	// collation as its definition states them, MySQL's DEFAULT CHARSET and
 	// COLLATE table options: what a column that states no collation of its

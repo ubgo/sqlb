@@ -373,6 +373,34 @@ type keyDescriber interface {
 	describeKey() (column string, order schema.KeyOrder, ok bool)
 }
 
+// keyCollator is an index key that may state a collation of its own.
+type keyCollator interface {
+	keyCollation() string
+}
+
+// keyCollation is the collation the key states, empty for none.
+func (k IndexKeyElem[T]) keyCollation() string {
+	kw, _ := k.coll.keyword()
+	return kw
+}
+
+// keyCollations is the collation each of keys states, or nil when none
+// states one.
+func keyCollations(keys []IndexElement) []string {
+	var out []string
+	for i, k := range keys {
+		c, ok := k.(keyCollator)
+		if !ok || c.keyCollation() == "" {
+			continue
+		}
+		if out == nil {
+			out = make([]string, len(keys))
+		}
+		out[i] = c.keyCollation()
+	}
+	return out
+}
+
 func (k IndexKeyElem[T]) describeKey() (string, schema.KeyOrder, bool) {
 	if k.isExpr {
 		return "", schema.KeyOrder{}, false
@@ -386,9 +414,8 @@ func (k IndexKeyElem[T]) describeKey() (string, schema.KeyOrder, bool) {
 // the description and the CREATE INDEX cannot disagree and vet.CheckTables
 // verifies the index, its order and its predicate.
 //
-// Orders is set for every key, a key given no direction stating none. A key's
-// collation is not described, because schema.Index has no place for it. An
-// expression key is ddl.ErrNotDescribable. A statement Build refuses is not
+// Orders is set for every key, a key given no direction stating none, and
+// Collations when a key states a collation of its own. An expression key is ddl.ErrNotDescribable. A statement Build refuses is not
 // described: the error is Build's.
 func (x *CreateIndexReady) Describe() (schema.Index, error) {
 	if _, err := x.Build(); err != nil {
@@ -408,6 +435,7 @@ func (x *CreateIndexReady) Describe() (schema.Index, error) {
 		ix.Columns = append(ix.Columns, col)
 		ix.Orders = append(ix.Orders, order)
 	}
+	ix.Collations = keyCollations(c.keys)
 	if c.where != nil {
 		a := sqlb.NewInlineArgs(Dialect{})
 		ix.Where = writePred(a, c.where)

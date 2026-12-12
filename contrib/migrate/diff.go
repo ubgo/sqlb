@@ -148,6 +148,12 @@ type planner struct {
 	// rebuild makes.
 	collation         *collationChange
 	rebuildCollations map[string]collationChange
+	// mysqlGroup is the columns foreign keys join to the MySQL column being
+	// compared, whose collation changes with it, nil for none; groupsPlanned
+	// is every group whose change the plan holds, by its id, so a second
+	// column of one group plans nothing (plan_collation_fk.go).
+	mysqlGroup    *mysqlGroup
+	groupsPlanned map[string]bool
 }
 
 // diff plans one owner: o's tables against live, the catalogue's snapshot of
@@ -161,7 +167,7 @@ type planner struct {
 // check a column just added. Any refused finding means none of the changes
 // may run.
 func diff(o owned, live catalog.Snapshot, canon canonical, prev recordedState, cfg Config) ([]change, []Finding) {
-	p := &planner{engine: render.DialectName(cfg.Dialect), cfg: cfg, o: o, live: live, canon: canon, prev: prev}
+	p := &planner{engine: render.DialectName(cfg.Dialect), cfg: cfg, o: o, live: live, canon: canon, prev: prev, groupsPlanned: map[string]bool{}}
 	p.reads = catalogReads[p.engine]
 	h, err := newHints(o.hintTables(), o.c.Renames, o.c.Retired)
 	if err != nil {
@@ -427,7 +433,7 @@ func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) str
 // plan_collation.go says.
 func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
 	var coll collationDecision
-	p.collation = nil
+	p.collation, p.mysqlGroup = nil, nil
 	if p.reads.collations {
 		coll = p.decideCollation(lt, c, lc, cp)
 		p.collation = coll.change

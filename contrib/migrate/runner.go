@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/render"
 )
 
@@ -235,14 +236,8 @@ func (r runner) applyAlone(ctx context.Context, c change, planned fingerprint) (
 			}
 		}()
 	}
-	done, err := c.runChecks(ctx, r.ledger.dialect, conn)
-	if err != nil {
+	if err := r.inSession(ctx, conn, c); err != nil {
 		return 0, r.failed(ctx, conn, c, err)
-	}
-	if !done {
-		if err := execute(ctx, conn, c.script, r.ledger.beginner()); err != nil {
-			return 0, r.failed(ctx, conn, c, err)
-		}
 	}
 	tx, err := r.ledger.beginner()(ctx, conn)
 	if err != nil {
@@ -256,6 +251,71 @@ func (r runner) applyAlone(ctx context.Context, c change, planned fingerprint) (
 		return 0, r.failed(ctx, conn, c, err)
 	}
 	return applied, nil
+}
+
+// inSession runs c's checks and statements on conn, outside a transaction.
+// On MySQL a planned change's leading statements that run outside any
+// transaction are its session setup and its trailing ones its teardown:
+// the setup runs before the checks, so they read what LOCK TABLES holds,
+// and the teardown runs whatever happened after it began, the setup's own
+// failure included, so the connection never goes on with tables locked or
+// foreign_key_checks off (a collation change of a column a foreign key
+// joins, plan_collation_fk.go), and the statements between run each on its
+// own, never in a transaction, whose START TRANSACTION would release the
+// tables. The ledger row is written after it, once the tables are
+// unlocked, since a locked session can reach no other table.
+func (r runner) inSession(ctx context.Context, conn *sql.Conn, c change) (err error) {
+	setup, body, teardown := ddl.Script(nil), c.script, ddl.Script(nil)
+	if render.DialectName(r.ledger.dialect) == render.DialectMySQL && c.kind == RowChange {
+		setup, body, teardown = sessionParts(c.script)
+	}
+	if len(setup) > 0 {
+		defer func() {
+			for _, st := range teardown {
+				if terr := run(context.WithoutCancel(ctx), conn, st); terr != nil && err == nil {
+					err = terr
+				}
+			}
+		}()
+		for _, st := range setup {
+			if err := run(ctx, conn, st); err != nil {
+				return err
+			}
+		}
+	}
+	done, err := c.runChecks(ctx, r.ledger.dialect, conn)
+	if err != nil || done {
+		return err
+	}
+	if len(setup) == 0 {
+		return execute(ctx, conn, body, r.ledger.beginner())
+	}
+	// Each statement on its own: MySQL's START TRANSACTION releases the
+	// tables LOCK TABLES holds, and a DDL statement commits on its own.
+	for _, st := range body {
+		if err := run(ctx, conn, st); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sessionParts splits a script into its leading statements that run outside
+// any transaction, the rest up to its trailing ones, and those; a script
+// with no leading one has none of either.
+func sessionParts(s ddl.Script) (setup, body, teardown ddl.Script) {
+	i := 0
+	for i < len(s) && s[i].OutsideTransaction {
+		i++
+	}
+	if i == 0 {
+		return nil, s, nil
+	}
+	j := len(s)
+	for j > i && s[j-1].OutsideTransaction {
+		j--
+	}
+	return s[:i], s[i:j], s[j:]
 }
 
 // aloneConn is the connection a change that runs alone runs on, and what

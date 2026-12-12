@@ -45,7 +45,9 @@ import (
 // live column still has the collation the plan read (in a versioned file,
 // the one the files last declared), and CheckCollationDuplicates for every
 // primary key and unique index on the column, which refuses it while two
-// rows hold keys the new collation makes equal, naming their values. Every
+// rows hold keys the new collation makes equal, naming their values (a key
+// that states its own collation for the column keeps it, and is passed by).
+// Every
 // engine refuses such a change itself (Postgres while it builds the unique
 // index again, MySQL with 1062, SQLite while it copies the rows), naming
 // one key and only after the work began; the check names them before any.
@@ -124,14 +126,31 @@ func (p *planner) planCollation(t ownedTable, lt catalog.Table, c schema.Column,
 	keys := collationKeyChecks(t.desc, c.Name, cc.to)
 	switch p.engine {
 	case render.DialectPostgres:
-		if !cc.folded {
-			p.alterPostgresCollation(t, lt, c, cp, cc, keys)
+		together, orphans := p.postgresPartners(t, lt, c, cp, cc, keys)
+		switch {
+		case together:
+		case cc.folded:
+			// The column's type change states the new collation: its
+			// statement is the one the orphan checks guard.
+			for i := range p.changes {
+				if ch := &p.changes[i]; ch.path == cp && ch.changeKind == ChangeAlterType {
+					ch.check = append(ch.check, orphans...)
+				}
+			}
+		default:
+			p.alterPostgresCollation(t, lt, c, cp, cc, append(keys, orphans...))
 		}
 	case render.DialectMySQL:
-		if fks := foreignKeysOn(t.desc, lt, c.Name); len(fks) > 0 {
-			p.refuse(cp, fmt.Sprintf("%s; MySQL refuses to change the collation of a column a foreign key joins unless the other side changes in the same statement (3780), which a plan never does (%s): drop the key, change both columns by hand, then add it again", cc.what, strings.Join(fks, ", ")), nil)
+		group, ok := p.mysqlPartners(t, c, cp, cc)
+		switch {
+		case !ok:
+			return
+		case group != nil && group.done:
+			// An earlier column of the group planned the change that makes
+			// this one's collation too.
 			return
 		}
+		p.mysqlGroup = group
 		check := keys
 		if cc.to != "" && mysqlCharset(cc.to) != mysqlCharset(cmp.Or(cc.from, lt.Collation)) {
 			spelling := declaredType(p.engine, c) + " COLLATE " + p.cfg.Dialect.QuoteIdent(cc.to)
@@ -143,7 +162,14 @@ func (p *planner) planCollation(t ownedTable, lt catalog.Table, c schema.Column,
 			p.rebuildCollations = map[string]collationChange{}
 		}
 		p.rebuildCollations[c.Name] = *cc
-		p.needRebuild(ChangeAlterCollation, cp, cc.what, EffectBreaking, nil)
+		var orphans checks
+		if g, why := p.gatherGroup(t, c); why != "" {
+			p.refuse(cp, cc.what+"; "+why, nil)
+			return
+		} else if len(g.keys) > 0 {
+			orphans = p.orphanChecks(g, g.columns[:1], cc.to)
+		}
+		p.needRebuild(ChangeAlterCollation, cp, cc.what, EffectBreaking, orphans)
 	}
 }
 
@@ -174,45 +200,32 @@ func (p *planner) alterPostgresCollation(t ownedTable, lt catalog.Table, c schem
 
 // collationKeyChecks is a CheckCollationDuplicates for the primary key and
 // every unique index of the table desc describes that holds column, whose
-// collation becomes to.
+// collation becomes to. A key whose part for column states a collation of
+// its own (SQLite's UNIQUE (email COLLATE NOCASE)) is passed by: the key
+// keeps that collation when the column's changes, so its uniqueness does
+// not change and checking it under the new one would refuse a change the
+// engine makes.
 func collationKeyChecks(desc schema.Table, column, to string) checks {
 	key := catalog.Key(desc.Schema, desc.Name)
 	var out checks
-	if slices.Contains(desc.PrimaryKey, column) {
+	if slices.Contains(desc.PrimaryKey, column) && !keyStatesCollation(desc.PrimaryKey, desc.PrimaryKeyCollations, column) {
 		ch := collationDuplicatesCheck(key, column, to, schema.Index{Columns: desc.PrimaryKey})
 		ch.Key = slices.Clone(desc.PrimaryKey)
 		out = append(out, ch)
 	}
 	for _, ix := range desc.Indexes {
-		if ix.Unique && slices.Contains(ix.Columns, column) {
+		if ix.Unique && slices.Contains(ix.Columns, column) && !keyStatesCollation(ix.Columns, ix.Collations, column) {
 			out = append(out, collationDuplicatesCheck(key, column, to, ix))
 		}
 	}
 	return out
 }
 
-// foreignKeysOn names every foreign key that joins column of the table desc
-// declares: its own declared ones, and the ones the catalogue lists on it,
-// another table's that reference it included (none in a versioned file's
-// folded catalogue, where MySQL refuses the statement itself, rolling it
-// back).
-func foreignKeysOn(desc schema.Table, lt catalog.Table, column string) []string {
-	var out []string
-	for _, fk := range desc.ForeignKeys {
-		if slices.Contains(fk.Columns, column) {
-			out = append(out, "foreign key "+quote(fk.Name))
-		}
-	}
-	for _, d := range lt.Dependents {
-		if d.Kind == catalog.DependentForeignKey && d.Column == column {
-			name := "foreign key " + quote(d.Name) + " of " + d.Table
-			if !slices.ContainsFunc(desc.ForeignKeys, func(fk schema.ForeignKey) bool { return fk.Name == d.Name }) {
-				out = append(out, name)
-			}
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
+// keyStatesCollation reports whether the part of a key over columns that is
+// column states a collation of its own in collations, one per column.
+func keyStatesCollation(columns, collations []string, column string) bool {
+	i := slices.Index(columns, column)
+	return i >= 0 && i < len(collations) && collations[i] != ""
 }
 
 // mysqlCharset is the character set a MySQL collation belongs to, the name

@@ -323,6 +323,32 @@ func TestDescribe_SQLiteIndexOrderAndPredicate(t *testing.T) {
 	}
 }
 
+// TestDescribe_SQLiteKeyCollations pins that a key part's own collation is
+// described, one entry per key column with none empty, in a CREATE INDEX, a
+// UniqueOn key and a PrimaryKeyOn key, and that a key stating none for any
+// part describes none at all, as it always did.
+func TestDescribe_SQLiteKeyCollations(t *testing.T) {
+	ix, err := sqlite.CreateIndex(sqlite.Index{Name: "users_email"}, tUsers).Unique().On(sqlite.IndexKey(tID), sqlite.IndexKey(tEmail).Collate(sqlite.NoCase)).Describe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ix.Collations, ",") != ",NOCASE" || len(ix.Collations) != 2 {
+		t.Fatalf("index collations %q, want [\"\" NOCASE]", ix.Collations)
+	}
+	plain, err := sqlite.CreateIndex(sqlite.Index{Name: "users_plain"}, tUsers).On(sqlite.IndexKey(tEmail)).Describe()
+	if err != nil || plain.Collations != nil {
+		t.Fatalf("an index stating no collation: %+v, %v", plain, err)
+	}
+	keyed, err := sqlite.CreateTable(tUsers).Column(ddl.Column(tID), ddl.Column(tEmail)).
+		Clause(sqlite.PrimaryKeyOn(sqlite.Key(tID), sqlite.Key(tEmail).Collate(sqlite.RTrim)), sqlite.UniqueOn(sqlite.Key(tEmail).Collate(sqlite.Binary)), sqlite.Unique(tID, tEmail)).Describe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(keyed.PrimaryKeyCollations, ",") != ",RTRIM" || strings.Join(keyed.Indexes[0].Collations, ",") != "BINARY" || keyed.Indexes[1].Collations != nil {
+		t.Fatalf("key collations: primary key %q, unique %q and %q", keyed.PrimaryKeyCollations, keyed.Indexes[0].Collations, keyed.Indexes[1].Collations)
+	}
+}
+
 // TestTableConstraint_SQLiteRefusesAnotherTable pins the declared-constraint
 // check on SQLite's two named clauses, and that an unnamed key stays legal.
 func TestTableConstraint_SQLiteRefusesAnotherTable(t *testing.T) {

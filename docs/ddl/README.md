@@ -505,7 +505,7 @@ Three of those four SQLite refuses only when the table has rows; on an empty tab
 
 ## SQLite: indexes, views, triggers and PRAGMA
 
-**Indexes.** `sqlite.Index` is declared once. `sqlite.CreateIndex(ix, t)` takes `Unique` and `IfNotExists`, has no `Build` until `On` gives a key (`IndexKey(col)` or `IndexExpr(e)`, each an `IndexElement` with `Desc`, `Asc` and `Collate`) or `OnColumns` gives plain columns, and takes `Where` for a partial index. `Describe()` returns its `schema.Index` with every key's direction as `Orders` and the predicate as `Where`; a key's collation is not described. `DropIndex(ix)` is a `DropStatement` with `IfExists`, like `DropView` and `DropTrigger`.
+**Indexes.** `sqlite.Index` is declared once. `sqlite.CreateIndex(ix, t)` takes `Unique` and `IfNotExists`, has no `Build` until `On` gives a key (`IndexKey(col)` or `IndexExpr(e)`, each an `IndexElement` with `Desc`, `Asc` and `Collate`) or `OnColumns` gives plain columns, and takes `Where` for a partial index. `Describe()` returns its `schema.Index` with every key's direction as `Orders`, the predicate as `Where`, and, when a key states a collation of its own, every key's as `Collations` (empty for a key stating none). `DropIndex(ix)` is a `DropStatement` with `IfExists`, like `DropView` and `DropTrigger`.
 
 **Views.** `sqlite.CreateView(v).IfNotExists().As(body)` over a `*sqlite.SelectQuery`, rendered inline. There is no `OrReplace`, because `CREATE OR REPLACE VIEW` is a syntax error in SQLite; replacing a view is `DropView` then `CreateView`.
 

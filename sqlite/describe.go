@@ -29,9 +29,10 @@ func schemaAction(r RefAction) schema.Action {
 func (k KeyClause) DescribeInto(t *schema.Table) {
 	if k.kw == kwPrimaryKey {
 		t.PrimaryKey = names(k.cols)
+		t.PrimaryKeyCollations = k.collations()
 		return
 	}
-	ix := schema.Index{Name: k.con.Name, Columns: names(k.cols), Unique: true}
+	ix := schema.Index{Name: k.con.Name, Columns: names(k.cols), Unique: true, Collations: k.collations()}
 	// A key made by UniqueOn states its order only when a part was given a
 	// direction; otherwise the description stays as it always was, with the
 	// order not stated.
@@ -72,3 +73,20 @@ type autoincrementKey struct {
 
 // DescribeInto makes the column the primary key.
 func (k autoincrementKey) DescribeInto(t *schema.Table) { t.PrimaryKey = []string{k.Target().Name()} }
+
+// collations is the collation each part of a key made by PrimaryKeyOn or
+// UniqueOn states, or nil when none states one, so a key that states none
+// is described as it always was.
+func (k KeyClause) collations() []string {
+	var out []string
+	for i, p := range k.parts {
+		if p.coll == 0 {
+			continue
+		}
+		if out == nil {
+			out = make([]string, len(k.parts))
+		}
+		out[i], _ = p.coll.keyword()
+	}
+	return out
+}

@@ -164,6 +164,20 @@ func (p *planner) planMySQLColumn(t ownedTable, lt catalog.Table, c schema.Colum
 		ch.rewrites = ch.rewrites || d.rewrites
 	}
 	ch.check = all
+	if g := p.mysqlGroup; g != nil && p.collation != nil {
+		// The columns foreign keys join to this one change with it, under
+		// one LOCK TABLES with foreign_key_checks off (plan_collation_fk.go):
+		// every column's own checks first, then the keys' and the orphans'.
+		ch.script = slices.Concat(g.setup, ch.script, g.script, g.teardown)
+		ch.check = slices.Concat(restated, g.check, all[len(restated):], g.keys)
+		ch.effect = EffectBreaking
+		with := strings.Join(g.names, ", ")
+		if with == "" {
+			with = "every column joined to it, which has the collation already"
+		}
+		ch.detail += fmt.Sprintf("; with %s, joined by %s, under LOCK TABLES with foreign_key_checks off, since MySQL refuses either side changed alone (3780)", with, strings.Join(g.keyNames, ", "))
+		p.groupsPlanned[g.id] = true
+	}
 	p.changes = append(p.changes, ch)
 }
 
