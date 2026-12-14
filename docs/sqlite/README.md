@@ -198,6 +198,17 @@ sqlite.UnixEpoch(DocMadeAt)                   // unixepoch("d"."made_at")
 sqlite.DateTime(DocMadeAt, sqlite.LocalTime)  // datetime("d"."made_at", 'localtime')
 ```
 
+`sqlite.UTCNow()` is the current instant as a `time.Time`, `strftime('%Y-%m-%d %H:%M:%f', 'now')`, UTC to the millisecond, and `sqlite.RandomUUID()` a random version 4 UUID as lowercase text built from `randomblob`, the two database defaults Postgres spells `now()` and `gen_random_uuid()`:
+
+```go
+sqlite.CreateTable(Notes).Column(
+	ddl.Column(NoteID).DefaultExpr(sqlite.RandomUUID()),     // DEFAULT (lower(hex(randomblob(4)) || '-' || ...))
+	ddl.Column(NoteCreated).DefaultExpr(sqlite.UTCNow()),    // DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
+)
+```
+
+`sqlite.Now()` cannot be such a default, since it is the argument `'now'` and a string. The form of `UTCNow` was measured with `modernc.org/sqlite`: the driver reads it back from a `TIMESTAMP` column (what `schema.TypeTimestamp` spells here) as a `time.Time` in UTC, and as text it sorts in time order among the times the driver writes for a bound `time.Time` in UTC, under its default format (Go's `String` form) and under `_time_format=sqlite`, a bound time on a whole second and one in the same millisecond included. A bound time in another zone sorts by its wall clock, as any text does, so write UTC; and since no literal equals the text the driver writes for a bound time, compare times with `<` and `>`. `CURRENT_TIMESTAMP` reads back too but drops the milliseconds. An expression default cannot be added with `ADD COLUMN` (`ddl.ErrAddNonConstantDefault`), so such a column arrives with its table or by a rebuild. `contrib/driver-sqlite` inserts two hundred rows under each format and reads every one back between the moments before and after, each id distinct.
+
 The modifiers are constants of a named `Modifier` type, not function calls and not strings: `StartOfDay`, `StartOfMonth`, `StartOfYear`, `LocalTime`, `UTC`, `Auto`. They are a closed set, and a typo in one is a silently different query rather than an error. Every one of these functions takes them variadically, so they compose: `sqlite.Date(DocMadeAt, sqlite.StartOfMonth, sqlite.LocalTime)`.
 
 ## rowid, and the connection-scoped functions
@@ -333,6 +344,8 @@ sqlite.References(DocAuthor, AuthorID).Deferrable(sqlite.DeferrableInitiallyDefe
 Only `DeferrableInitiallyDeferred` changes anything — it moves the check to `COMMIT`, so a batch may leave a reference dangling in the middle and repair it before the end. `NotDeferrable` is the default and `DeferrableInitiallyImmediate` means the same thing at run time; they exist because the spelling is recorded in the schema and read back by anything reading `sqlite_schema`. `Deferred()` is the shorthand for the one that matters.
 
 **What a `CREATE TABLE` describes.** `CreateTable(t)....Describe()` returns the `schema.Table` the statement creates (see [Describing a table](../ddl/README.md#describing-a-table)). Beyond the keys and references, `ColumnCollate` sets the column's `Collation` to `BINARY`, `NOCASE` or `RTRIM`; `GeneratedStored` and `GeneratedVirtual` set its `Generated`, the expression as `Build` writes it, and the column is described nullable, because no `NOT NULL` is written on a generated column; a `ddl.Check` is a `schema.Check`; and an expression index the table carries is named in `EngineIndexes`. `AutoincrementKey` describes the primary key and no identity, since SQLite has none: a rowid is assigned with or without it. `NotNullOnConflict`, `Strict`, `WithoutRowID` and `Temporary` describe nothing.
+
+**A check inside its column.** SQLite cannot add a constraint to a table that exists, so a column added later is checked only by a `CHECK` written inside it: `sqlite.ColumnOneOf(c, col, values...)` and `sqlite.ColumnCheck(c, col, p)`, which `sqlite.AddColumn` takes where it refuses a key, and which SQLite tests against the rows already there (see [A check inside its column](../ddl/README.md#a-check-inside-its-column)). The catalogue reads it back with the table's other checks, `catalog.Read` from the `CREATE TABLE` text.
 
 ## An optional reference
 
@@ -470,6 +483,13 @@ func Soundex(e sqlb.Expr[string]) sqlb.Expr[string] {
 
 Generated from the source by `task docs:reference`. Every exported name in `sqlite` appears here.
 
+### A check inside its column
+
+| Name | What it is |
+|---|---|
+| `sqlite.ColumnCheck` | a named CHECK written inside col's definition, CONSTRAINT name CHECK (p) after the rest of the column: ddl.NewColumnCheck with this engine's dialect, which says why it exists and what it refuses |
+| `sqlite.ColumnOneOf` | ColumnCheck constraining col to a closed set of values of its own Go type, CHECK (col IN (...)), the portable enum of an added column, as ddl.OneOf is for a table |
+
 ### entry
 
 | Name | What it is |
@@ -558,6 +578,7 @@ Generated from the source by `task docs:reference`. Every exported name in `sqli
 | `sqlite.TotalChanges` | total_changes(), rows modified since the connection was opened |
 | `sqlite.Random` | random(), a signed 64-bit integer |
 | `sqlite.RandomBlob` | randomblob(n), n cryptographically random bytes |
+| `sqlite.RandomUUID` | a random (version 4) UUID as lowercase text, "0b9c3e5a-1f2d-4c6b-9a7e-3d5f1c2b4a6e", built from randomblob, which is cryptographically random: SQLite has no UUID function, and this is the same text pg.GenRandomUUID writes, so a TEXT key column defaults to one with ddl.Column(id).DefaultExpr(sqlite.RandomUUID()) |
 | `sqlite.Abs` | abs(e) |
 | `sqlite.Max` | max(a, b, ...), the scalar many-argument form, which is a different function from the aggregate of the same name |
 | `sqlite.Min` | min(a, b, ...), the scalar form |
@@ -815,6 +836,7 @@ Generated from the source by `task docs:reference`. Every exported name in `sqli
 | `sqlite.UnixEpoch` | unixepoch(e, modifiers...) (3.38), seconds since 1970 |
 | `sqlite.Strftime` | strftime(format, e, modifiers...), the general formatter every other function here is a shorthand for |
 | `sqlite.Now` | the literal 'now', the argument every time function takes to mean the current instant |
+| `sqlite.UTCNow` | the current instant in UTC to the millisecond, typed as a time.Time: strftime('%Y-%m-%d %H:%M:%f', 'now'), which writes "2026-12-14 09:30:00.123" |
 | `sqlite.Offset` | a relative time modifier: Offset(-7, Day) is "-7 days" |
 | `sqlite.Weekday` | Weekday moves forward to the next date whose day of the week is n, 0 for Sunday through 6 for Saturday, and does nothing when the date already is that day |
 | `sqlite.TimeLit` | TimeLit binds a Go time as the ISO-8601 text SQLite compares and sorts correctly |
@@ -850,6 +872,6 @@ Generated from the source by `task docs:reference`. Every exported name in `sqli
 | `sqlite.OnConflict` | OnConflict targets the given columns, which must be a unique index |
 | `sqlite.Excluded` | Excluded references the row that would have been inserted, inside a DO UPDATE |
 
-305 exported names.
+309 exported names.
 
 <!-- END GENERATED REFERENCE -->

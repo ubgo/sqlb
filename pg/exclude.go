@@ -31,15 +31,36 @@ const (
 	OpAdjacent ExcludeOp = "-|-"
 )
 
-// ExcludeElement is one column of an exclusion constraint and its operator.
+// ExcludeElement is one element of an exclusion constraint, a column or an
+// expression, and its operator. ExcludeOn and ExcludeExpr make them.
 type ExcludeElement struct {
 	col ddl.ColumnRef
-	op  ExcludeOp
+	// expr is the element when it is an expression, ExcludeExpr's; col is
+	// then nil.
+	expr sqlb.SQLer
+	op   ExcludeOp
 }
 
 // ExcludeOn pairs a column with the operator two rows' values are compared by.
+// It takes a column made by Col: an expression has no name to write, and
+// fails Build with ddl.ErrNotAColumn, where ExcludeExpr is what it wants.
 func ExcludeOn[T any](col sqlb.Expr[T], op ExcludeOp) ExcludeElement {
 	return ExcludeElement{col: col, op: op}
+}
+
+// ExcludeExpr pairs an expression over the row's columns with the operator two
+// rows' values of it are compared by, written ( expression ) WITH op as
+// Postgres's grammar takes it. It is the element a table with no range
+// column needs: a booking stored as two timestamp columns refuses an overlap
+// with ExcludeExpr(TstzRangeExpr(startsAt, endsAt, BoundsIncExc),
+// OpOverlaps) beside ExcludeOn(resource, OpEquals). The expression is written
+// with its columns bare and its values as literals, as every expression in
+// DDL is, and Postgres requires it to be immutable: tstzrange over two
+// timestamptz columns is, and a function reading the clock or the session's
+// time zone is refused by the server. Its columns are not checked against the
+// table, as an IndexExpr key's are not.
+func ExcludeExpr[T any](e sqlb.Expr[T], op ExcludeOp) ExcludeElement {
+	return ExcludeElement{expr: e, op: op}
 }
 
 // ExcludeClause is an EXCLUDE table constraint.
@@ -75,11 +96,14 @@ func (x ExcludeClause) Where(p sqlb.Predicate) ExcludeClause {
 // Position places the constraint among the table's elements.
 func (ExcludeClause) Position() ddl.Position { return ddl.PositionElement }
 
-// NamedColumns is the constraint's columns.
+// NamedColumns is the constraint's column elements; an expression element
+// names none that can be checked.
 func (x ExcludeClause) NamedColumns() []ddl.ColumnRef {
-	out := make([]ddl.ColumnRef, len(x.elems))
-	for i, e := range x.elems {
-		out[i] = e.col
+	out := make([]ddl.ColumnRef, 0, len(x.elems))
+	for _, e := range x.elems {
+		if e.expr == nil {
+			out = append(out, e.col)
+		}
 	}
 	return out
 }
@@ -97,7 +121,19 @@ func (x ExcludeClause) WriteSQL(b *strings.Builder, a *sqlb.Args) {
 			a.Fail(fmt.Errorf("%w: an exclusion element needs an operator", ErrUnknownKeyword))
 			return
 		}
-		parts[i] = d.QuoteIdent(e.col.Name()) + " " + kwWith + " " + closedWord(a, e.op, e.op.valid(), "exclusion operator")
+		var el string
+		switch {
+		case e.expr != nil:
+			el = "(" + a.Bare(func() string { return e.expr.SQL(a) }) + ")"
+		case e.col == nil || e.col.Name() == "":
+			// Until 2026-12-14 an expression given to ExcludeOn rendered as
+			// the empty identifier "" and reached the server.
+			a.Fail(ddl.ErrNotAColumn)
+			return
+		default:
+			el = d.QuoteIdent(e.col.Name())
+		}
+		parts[i] = el + " " + kwWith + " " + closedWord(a, e.op, e.op.valid(), "exclusion operator")
 	}
 	b.WriteString(namedHead(a, x.con) + kwExclude)
 	if x.method != "" {

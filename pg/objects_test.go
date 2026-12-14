@@ -427,3 +427,36 @@ COMMENT ON COLLATION "auth"."ci" IS 'c'`
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
 	}
 }
+
+// TestExcludeExpr_OverTwoColumns renders an exclusion over an expression, the
+// booking stored as two timestamp columns: the range is written in
+// parentheses with its columns bare and its bounds as a literal, beside a
+// column element, and an expression given to ExcludeOn, which once rendered
+// the empty identifier "", fails with ddl.ErrNotAColumn.
+func TestExcludeExpr_OverTwoColumns(t *testing.T) {
+	bookings := sqlb.Table{Name: "bookings", Alias: "b"}
+	resource := sqlb.Col[int64](bookings, "resource_id")
+	starts, ends := sqlb.Col[time.Time](bookings, "starts_at"), sqlb.Col[time.Time](bookings, "ends_at")
+	status := sqlb.Col[string](bookings, "status")
+	con := pg.TableConstraint{Table: bookings, Name: "bookings_no_overlap"}
+	ex := pg.Exclude(con, pg.GiST, pg.ExcludeOn(resource, pg.OpEquals), pg.ExcludeExpr(pg.TstzRangeExpr(starts, ends, pg.BoundsIncExc), pg.OpOverlaps)).
+		Where(sqlb.NotEq(status, "cancelled"))
+	cols := []ddl.ColumnSpec{ddl.Column(resource), ddl.Column(starts), ddl.Column(ends), ddl.Column(status)}
+	got := buildAll(t, pg.CreateTable(bookings).Columns(cols).Clause(ex), pg.AlterTable(bookings).Clause(pg.AddConstraint(ex)))
+	want := `CREATE TABLE "bookings" ("resource_id" BIGINT NOT NULL, "starts_at" TIMESTAMPTZ NOT NULL, "ends_at" TIMESTAMPTZ NOT NULL, "status" TEXT NOT NULL, ` +
+		`CONSTRAINT "bookings_no_overlap" EXCLUDE USING "gist" ("resource_id" WITH =, (tstzrange("starts_at", "ends_at", '[)')) WITH &&) WHERE ("status" <> 'cancelled'))
+ALTER TABLE "bookings" ADD CONSTRAINT "bookings_no_overlap" EXCLUDE USING "gist" ("resource_id" WITH =, (tstzrange("starts_at", "ends_at", '[)')) WITH &&) WHERE ("status" <> 'cancelled')`
+	if got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	wrong := pg.Exclude(con, pg.GiST, pg.ExcludeOn(pg.TstzRangeExpr(starts, ends, pg.BoundsIncExc), pg.OpOverlaps))
+	if _, err := pg.CreateTable(bookings).Columns(cols).Clause(wrong).Build(); !errors.Is(err, ddl.ErrNotAColumn) {
+		t.Errorf("an expression given to ExcludeOn: %v", err)
+	}
+	if _, err := pg.AlterTable(bookings).Clause(pg.AddConstraint(wrong)).Build(); !errors.Is(err, ddl.ErrNotAColumn) {
+		t.Errorf("an expression given to ExcludeOn, added later: %v", err)
+	}
+	if _, err := pg.CreateTable(bookings).Column(ddl.Column(starts)).Clause(ex).Build(); !errors.Is(err, ddl.ErrUnknownColumn) {
+		t.Errorf("the column element on an undefined column: %v", err)
+	}
+}

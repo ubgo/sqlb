@@ -158,6 +158,26 @@ func Now() sqlb.Expr[string] {
 	return expr[string](constructTime, func(*sqlb.Args) string { return "'now'" })
 }
 
+// UTCNow is the current instant in UTC to the millisecond, typed as a
+// time.Time: strftime('%Y-%m-%d %H:%M:%f', 'now'), which writes
+// "2026-12-14 09:30:00.123". It is the database default for a time.Time
+// column, ddl.Column(createdAt).DefaultExpr(sqlite.UTCNow()), which Now cannot
+// be, since Now is the argument 'now' and a string. The form is chosen for
+// how a time is stored and read here, measured with modernc.org/sqlite: the
+// driver reads it back from a TIMESTAMP, DATETIME or DATE column (the type
+// schema.TypeTimestamp spells) as a time.Time in UTC, and as text it sorts
+// in time order among the times the driver writes for a bound time.Time in
+// UTC, by default Go's String form "2026-12-14 09:30:00.1234 +0000 UTC" and
+// with _time_format=sqlite "2026-12-14 09:30:00.1234+00:00", because each
+// starts with the same fields in the same order. A bound time in another
+// zone sorts by its wall clock, as text does whatever wrote it, so an
+// application writes UTC. CURRENT_TIMESTAMP reads back too but drops the
+// milliseconds. No literal equals a bound time's text, so compare times with
+// < and >, never =.
+func UTCNow() sqlb.Expr[time.Time] {
+	return expr[time.Time](constructTime, func(*sqlb.Args) string { return "strftime('%Y-%m-%d %H:%M:%f', 'now')" })
+}
+
 // Offset is a relative time modifier: Offset(-7, Day) is "-7 days".
 //
 // The unit is a closed set rather than a string, and that is the whole point

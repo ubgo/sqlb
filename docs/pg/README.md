@@ -397,7 +397,7 @@ pg.AlterTable(Users).Clause(
 )
 ```
 
-A column the table's `CREATE TABLE` declares is added with `pg.AddColumn(col, with...)`, which takes the column clauses `ddl.AddColumn` cannot carry, `pg.Identity`, `pg.GeneratedStored` or `pg.ColumnCollate`, and each must name the added column. Unlike `AddColumnIfNotExists` it fails when the column exists, so a tool that thought the column missing is not satisfied by one of another shape. A tool takes the column and its clauses from the declaration through `ColumnSpecs` and `TableClauses`; see [Reading a table's parts](../ddl/README.md#reading-a-tables-parts). Executed on Postgres 17 and 18 against a table holding rows.
+A column the table's `CREATE TABLE` declares is added with `pg.AddColumn(col, with...)`, which takes the column clauses `ddl.AddColumn` cannot carry, `pg.Identity`, `pg.GeneratedStored`, `pg.ColumnCollate` or a check inside the column, `pg.ColumnCheck` or `pg.ColumnOneOf` (see [A check inside its column](../ddl/README.md#a-check-inside-its-column)), and each must name the added column. Unlike `AddColumnIfNotExists` it fails when the column exists, so a tool that thought the column missing is not satisfied by one of another shape. A tool takes the column and its clauses from the declaration through `ColumnSpecs` and `TableClauses`; see [Reading a table's parts](../ddl/README.md#reading-a-tables-parts). Executed on Postgres 17 and 18 against a table holding rows.
 
 A check the table declares for every engine, `ddl.Check` or the portable enum `ddl.OneOf`, is added to the existing table with `pg.AddConstraintNotValid(pg.CheckOf(c))` and then `pg.ValidateConstraint`, each run in its own transaction. `CheckOf` writes exactly what `CREATE TABLE` writes for `c` and names it as declared, because `ADD CONSTRAINT` takes only Postgres's constraints and a portable `CREATE TABLE`'s checks are `ddl`'s. A check or foreign key declared `NotEnforced()` (Postgres 18) says so through `Enforced()`: Postgres stores one as not validated and refuses `VALIDATE CONSTRAINT` on it (measured on 18.7), so it is added with a plain `AddConstraint` and never validated. `contrib/migrate` adds constraints this way, on Postgres 17 and 18.
 
@@ -434,7 +434,7 @@ CREATE TEMPORARY TABLE "items" (..., "body" TEXT STORAGE external COMPRESSION "p
 
 Until that date the statement wrote them in the order given, so `WITH (...)` before `USING heap` built cleanly and failed on the server. Each clause now carries a rank from one table in `pg`, and `ddl` sorts by it. A clause you make yourself with `ddl.NewTableClause` has no rank and stays exactly where you put it, so a raw `TABLESPACE` belongs last in your list. The reasoning, including why the statement sorts rather than refusing a wrong order, is in [Clause order is the engine's](../ddl/README.md#clause-order-is-the-engines-not-the-callers); `ExampleOptionRank` in `examples/packages` is the compiled version, and `contrib/driver-pgx` runs the reversed statement on a real server.
 
-**A `CREATE TABLE` describes its identities, generated columns, collations and checks.** `Describe()` on `pg.CreateTable` (see [Describing a table](../ddl/README.md#describing-a-table)) sets a column's `Identity` from `Identity`, `schema.IdentityAlways` or `schema.IdentityByDefault`, or from the types `Serial` and `BigSerial`, `schema.IdentitySerial` with the column's integer type and no default, which is how `catalog.Read` reports a column whose default draws from a sequence the column owns (found by ownership, not by the sequence's name, which keeps an old table name after a rename and is cut to fit 63 bytes), and describes it `NOT NULL`, because Postgres makes every identity column `NOT NULL` whatever its definition says (measured on 17 and 18); its `Generated` from `GeneratedStored` and `GeneratedVirtual`, the expression exactly as `Build` writes it, with the column described nullable since no `NOT NULL` is written on one; and its `Collation` from `ColumnCollate`, by the name given, or `ColumnCollation`, as `schema.name` with the schema in `CollationSchema`. `Unique` adds a unique index, `NullsNotDistinct` when it is. `Check` adds a `schema.Check`, its predicate in the statement's text; `NoInherit` and `NotEnforced` are not described. An index with an expression key the table carries is named in `EngineIndexes`; one whose column key has an operator class is described as a plain index on that column, the operator class left out. `contrib/driver-pgx` creates one table using every one of them and reads each back from `pg_attribute`, `pg_constraint` and `pg_indexes`. `ColumnStorage`, `ColumnCompression`, `Exclude`, `Unlogged`, `Temporary`, `OnCommit`, `Inherits`, `TableAccessMethod`, `TableStorage` and the partitioning clauses describe nothing.
+**A `CREATE TABLE` describes its identities, generated columns, collations and checks.** `Describe()` on `pg.CreateTable` (see [Describing a table](../ddl/README.md#describing-a-table)) sets a column's `Identity` from `Identity`, `schema.IdentityAlways` or `schema.IdentityByDefault`, or from the types `Serial` and `BigSerial`, `schema.IdentitySerial` with the column's integer type and no default, which is how `catalog.Read` reports a column whose default draws from a sequence the column owns (found by ownership, not by the sequence's name, which keeps an old table name after a rename and is cut to fit 63 bytes), and describes it `NOT NULL`, because Postgres makes every identity column `NOT NULL` whatever its definition says (measured on 17 and 18); its `Generated` from `GeneratedStored` and `GeneratedVirtual`, the expression exactly as `Build` writes it, with the column described nullable since no `NOT NULL` is written on one; and its `Collation` from `ColumnCollate`, by the name given, or `ColumnCollation`, as `schema.name` with the schema in `CollationSchema`. `Unique` adds a unique index, `NullsNotDistinct` when it is. `Check`, `ColumnCheck` and `ColumnOneOf` add a `schema.Check`, its predicate in the statement's text; `NoInherit` and `NotEnforced` are not described. An index with an expression key the table carries is named in `EngineIndexes`; one whose column key has an operator class is described as a plain index on that column, the operator class left out. `contrib/driver-pgx` creates one table using every one of them and reads each back from `pg_attribute`, `pg_constraint` and `pg_indexes`. `ColumnStorage`, `ColumnCompression`, `Exclude` (with `ExcludeOn` or `ExcludeExpr` elements; an expression element is executed in `contrib/driver-pgx` as a booking over two timestamp columns), `Unlogged`, `Temporary`, `OnCommit`, `Inherits`, `TableAccessMethod`, `TableStorage` and the partitioning clauses describe nothing.
 
 **A table's comments are declared on its `CREATE TABLE`.** `TableComment(t, text)` and `ColumnComment(col, text)` are clauses like any other, but Postgres has no inline comment, so each is written as a `COMMENT ON` of its own right after the `CREATE TABLE`, before the indexes it carries (`ddl.PositionAfter`), by the same code as `CommentOnTable(t).Is(text)` and `CommentOnColumn(col).Is(text)`; the description carries both as `Comment`, which is how `contrib/migrate` creates them with the table and sets them again when the declaration changes. `TableComment` takes the table because the statement names it, and `Build` refuses another table's, or a column the statement does not define. `contrib/driver-pgx` reads both back on 17 and 18. See [A table's comments](../ddl/README.md#a-tables-comments).
 
@@ -656,6 +656,13 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.BoundsValues` | the four inclusivity combinations |
 | `pg.CompareOp` | the operator a comparison against ANY or ALL uses |
 
+### A check inside its column
+
+| Name | What it is |
+|---|---|
+| `pg.ColumnCheck` | a named CHECK written inside col's definition, CONSTRAINT name CHECK (p) after the rest of the column: ddl.NewColumnCheck with this engine's dialect, which says why it exists and what it refuses |
+| `pg.ColumnOneOf` | ColumnCheck constraining col to a closed set of values of its own Go type, CHECK (col IN (...)), the portable enum of an added column, as ddl.OneOf is for a table |
+
 ### entry
 
 | Name | What it is |
@@ -691,8 +698,9 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.OpOverlaps` | — |
 | `pg.OpEquals` | — |
 | `pg.OpAdjacent` | — |
-| `pg.ExcludeElement` | one column of an exclusion constraint and its operator |
+| `pg.ExcludeElement` | one element of an exclusion constraint, a column or an expression, and its operator |
 | `pg.ExcludeOn` | ExcludeOn pairs a column with the operator two rows' values are compared by |
+| `pg.ExcludeExpr` | ExcludeExpr pairs an expression over the row's columns with the operator two rows' values of it are compared by, written ( expression ) WITH op as Postgres's grammar takes it |
 | `pg.ExcludeClause` | an EXCLUDE table constraint |
 | `pg.Exclude` | Exclude makes a named exclusion constraint: no two rows may have every element's operator true at once |
 | `pg.LikeOption` | what CREATE TABLE .. |
@@ -1721,6 +1729,6 @@ Generated from the source by `task docs:reference`. Every exported name in `pg` 
 | `pg.UpdateFrom` | UPDATE .. |
 | `pg.DeleteUsing` | DELETE FROM t USING sources |
 
-986 exported names.
+989 exported names.
 
 <!-- END GENERATED REFERENCE -->

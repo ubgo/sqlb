@@ -34,7 +34,9 @@ func checkAddColumn(a *render.Args, spec ColumnSpec, x ColumnExtras) bool {
 	if u, ok := a.Dialect().(render.UnrestrictedAddColumn); ok && u.SupportsUnrestrictedAddColumn() {
 		return true
 	}
-	if x.ValueSource || len(x.Constraints) > 0 && !x.Computed {
+	// A CHECK is not a key: SQLite takes it on an added column and tests it
+	// against the rows already there, so only the other constraints count.
+	if x.ValueSource || len(x.Constraints) > x.Checks && !x.Computed {
 		a.Fail(fmt.Errorf("%w: %s", ErrAddConstraint, spec.ColumnName()))
 		return false
 	}

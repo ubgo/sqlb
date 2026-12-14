@@ -3,6 +3,7 @@ package ddl
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ubgo/sqlb/expr"
@@ -68,6 +69,12 @@ const (
 	// to, which fails Build with ErrNoNotNull rather than rendering a clause
 	// that reads as a constraint of its own.
 	PartAfterNotNull
+	// PartCheck is a named CHECK written inside the column's definition,
+	// after every other constraint (NewColumnCheck). It is a part of its own
+	// rather than PartConstraint because a restricted ADD COLUMN treats the
+	// two differently: SQLite refuses a key on an added column and takes a
+	// CHECK, testing it against the rows already there (measured on 3.50.3).
+	PartCheck
 )
 
 // ErrNoDefault reports a column clause that needs the column to have a default,
@@ -110,7 +117,7 @@ var ErrNoNotNull = errors.New("sqlb/ddl: clause needs a NOT NULL to attach to")
 
 // ColumnPartValues is every part a column definition renders, so a test can
 // check each is written.
-var ColumnPartValues = []ColumnPart{PartAfterType, PartConstraint, PartValueSource, PartComputed, PartAfterNotNull}
+var ColumnPartValues = []ColumnPart{PartAfterType, PartConstraint, PartValueSource, PartComputed, PartAfterNotNull, PartCheck}
 
 // ColumnClause is an engine clause that belongs inside one column's
 // definition, an identity or a collation. It goes on the statement with the
@@ -225,6 +232,12 @@ type ColumnExtras struct {
 	// DefaultRequirer. Exported, like the rest of ColumnExtras, so a
 	// ColumnSpec written outside this package can honour it.
 	RequiresDefault bool
+	// Checks is how many of Constraints, the last ones, are CHECKs
+	// (PartCheck), which a dialect without render.UnrestrictedAddColumn
+	// accepts on an added column where it refuses a key. They are in
+	// Constraints rather than a list of their own so a ColumnSpec written
+	// outside this package that writes Constraints writes them too.
+	Checks int
 }
 
 // add renders one column clause into x at its part, failing Build on a part
@@ -245,13 +258,16 @@ func (x *ColumnExtras) add(a *render.Args, cc interface {
 	case PartAfterType:
 		x.AfterType = append(x.AfterType, sql)
 	case PartConstraint:
-		x.Constraints = append(x.Constraints, sql)
+		x.addConstraint(sql)
 	case PartValueSource:
-		x.Constraints = append(x.Constraints, sql)
+		x.addConstraint(sql)
 		x.ValueSource = true
 	case PartComputed:
-		x.Constraints = append(x.Constraints, sql)
+		x.addConstraint(sql)
 		x.Computed = true
+	case PartCheck:
+		x.Constraints = append(x.Constraints, sql)
+		x.Checks++
 	case PartAfterNotNull:
 		x.AfterNotNull = append(x.AfterNotNull, sql)
 	default:
@@ -259,6 +275,14 @@ func (x *ColumnExtras) add(a *render.Args, cc interface {
 		return false
 	}
 	return true
+}
+
+// addConstraint files a constraint that is not a CHECK before the checks, so
+// a column's CHECKs are its last constraints whatever order the clauses came
+// in: MySQL's grammar has the check constraint last in a column definition.
+func (x *ColumnExtras) addConstraint(sql string) {
+	at := len(x.Constraints) - x.Checks
+	x.Constraints = slices.Insert(x.Constraints, at, sql)
 }
 
 // WriteColumnWith renders spec with column clauses that must all name it, for

@@ -64,6 +64,16 @@ import (
 // RetireColumn(users, "old")). An extension with no column and no index is
 // valid: it is what keeps the table the owner's to retire a column on once
 // the plugin declares none.
+//
+// Checks are CHECKs declared inside the extension's own columns,
+// pg.ColumnOneOf(...), sqlite.ColumnOneOf(...) or mysql.ColumnOneOf(...) and
+// their ColumnCheck, written for the run's engine: an enum column a plugin
+// adds keeps its values in the database, on SQLite too, which cannot add a
+// constraint to a table afterwards. Each arrives with its column's ADD
+// COLUMN, is the extending owner's like its columns (the table's owner never
+// sees it, and a name the owner or another extension declares is refused),
+// and is replaced when its predicate changes. A check on a column the
+// extension does not declare is refused.
 type TableExtension struct {
 	// Table is the extended table, as its owner declares it.
 	Table sqlb.Table
@@ -71,6 +81,19 @@ type TableExtension struct {
 	Columns []ddl.ColumnSpec
 	// Indexes are the indexes the extension adds, each on Table and named.
 	Indexes []ExtensionIndex
+	// Checks are the CHECKs declared inside the extension's columns.
+	Checks []ExtensionCheck
+}
+
+// ExtensionCheck is a CHECK declared inside one of an extension's columns:
+// every engine's ColumnCheck and ColumnOneOf is one. It is an interface
+// without a dialect, as ExtensionIndex is, and validation refuses one not
+// written for the run's engine.
+type ExtensionCheck interface {
+	// ColumnChecker's ColumnCheck is the check as a table constraint.
+	ddl.ColumnChecker
+	// Target is the column whose definition carries the check.
+	Target() ddl.ColumnRef
 }
 
 // ExtensionIndex is an index an extension declares: every engine's CREATE
@@ -127,9 +150,15 @@ func describeExtension[D render.Dialect](d D, x TableExtension) (ownedTable, err
 			return ownedTable{}, fmt.Errorf("%w: %w", errExtension, err)
 		}
 		if len(cd.PrimaryKey) > 0 || len(cd.ForeignKeys) > 0 || len(cd.Checks) > 0 || len(cd.Indexes) > 0 || len(cd.EngineIndexes) > 0 {
-			return ownedTable{}, fmt.Errorf("%w: a column spec declares a key, a foreign key, a check or an index; an extension adds columns and indexes only", errExtension)
+			return ownedTable{}, fmt.Errorf("%w: a column spec declares a key, a foreign key, a check or an index; an extension adds columns and indexes, and its columns' checks through Checks", errExtension)
 		}
 		desc.Columns = cd.Columns
+	}
+	if len(x.Checks) > 0 {
+		var err error
+		if ct, desc.Checks, err = extensionChecks(d, ct, x); err != nil {
+			return ownedTable{}, err
+		}
 	}
 	carried := make([]ddl.CarriedIndex[D], 0, len(x.Indexes))
 	for i, ix := range x.Indexes {
@@ -155,6 +184,38 @@ func describeExtension[D render.Dialect](d D, x TableExtension) (ownedTable, err
 		carried = append(carried, ci)
 	}
 	return ownedTable{def: ct.Index(carried...), desc: desc}, nil
+}
+
+// extensionChecks adds x's checks to ct, the extension's CREATE TABLE
+// builder, as the column clauses they are, so the column's ADD COLUMN writes
+// each, and describes them. A nil check, one written for another engine, and
+// one on a column the extension does not declare are refused.
+func extensionChecks[D render.Dialect](d D, ct *ddl.CreateTableReady[D], x TableExtension) (*ddl.CreateTableReady[D], []schema.Check, error) {
+	clauses := make([]ddl.TableClause[D], 0, len(x.Checks))
+	for i, ck := range x.Checks {
+		if isNil(ck) {
+			return nil, nil, fmt.Errorf("%w: check %d is nil", errExtension, i+1)
+		}
+		cc, ok := ck.(ddl.ColumnClause[D])
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: check %d is a %T, not a check written for %s", errExtension, i+1, ck, render.DialectName(d))
+		}
+		t := ck.Target()
+		if t == nil || !slices.ContainsFunc(x.Columns, func(c ddl.ColumnSpec) bool { return c.ColumnName() == t.Name() }) {
+			name := ""
+			if t != nil {
+				name = t.Name()
+			}
+			return nil, nil, fmt.Errorf("%w: check %d is on column %q, which the extension does not declare; an extension checks its own columns", errExtension, i+1, name)
+		}
+		clauses = append(clauses, cc)
+	}
+	ct = ct.Clause(clauses...)
+	cd, err := ct.Describe()
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", errExtension, err)
+	}
+	return ct, cd.Checks, nil
 }
 
 // extensionDescriptions describes every extension of c for d's engine, in
@@ -206,7 +267,7 @@ func claimsOf(owners []owned) (claims, []refusal) {
 	for _, o := range owners {
 		for _, x := range o.extends {
 			key := catalog.Key(x.desc.Schema, x.desc.Name)
-			cl.tables[key] = tableClaims{"column": {}, "index": {}}
+			cl.tables[key] = tableClaims{"column": {}, "index": {}, "check": {}}
 			if cl.extendedBy[o.c.Owner] == nil {
 				cl.extendedBy[o.c.Owner] = map[string]bool{}
 			}
@@ -225,7 +286,7 @@ func claimsOf(owners []owned) (claims, []refusal) {
 			// whatever the tables.
 			bothDeclare := kind == "index" && what == "declares" && prev.what == "declares"
 			if prev.owner != o.label && !bothDeclare {
-				out = append(out, refusal{owner: o.label, object: path, reason: fmt.Sprintf("%s it, and %s %s it; a column or index on a table has one owner", what, prev.owner, prev.what)})
+				out = append(out, refusal{owner: o.label, object: path, reason: fmt.Sprintf("%s it, and %s %s it; a column, index or check on a table has one owner", what, prev.owner, prev.what)})
 			}
 			return
 		}
@@ -242,6 +303,9 @@ func claimsOf(owners []owned) (claims, []refusal) {
 			}
 			for _, ix := range t.desc.EngineIndexes {
 				claim(o, tr, "index", ix.Name, "declares")
+			}
+			for _, c := range t.desc.Checks {
+				claim(o, tr, "check", c.Name, "declares")
 			}
 		}
 		for _, r := range o.c.Renames {
@@ -276,9 +340,9 @@ func (tc tableClaims) ownedBy(kind, name, owner string) (mine, claimed bool) {
 }
 
 // view is the snapshot live as owner o compares it: each table o declares
-// without the columns and indexes another owner extends it with, and each
-// table o extends holding only the columns and indexes o names, with no key,
-// foreign key, check or comment, since those are the table owner's. A table
+// without the columns, indexes and checks another owner extends it with, and
+// each table o extends holding only the columns, indexes and checks o names,
+// with no key, foreign key or comment, since those are the table owner's. A table
 // o extends that the snapshot lacks, one its owner creates in the same run,
 // is an empty table, so a plan made before it exists (PlanDB on a new
 // database) adds every column and index the extension declares, as Auto will
@@ -317,14 +381,17 @@ func (cl claims) view(o owned, live catalog.Snapshot) catalog.Snapshot {
 			return mine
 		})
 		lt.Comment, lt.PrimaryKey, lt.PrimaryKeyName = "", nil, ""
-		lt.ForeignKeys, lt.Checks, lt.NotValid, lt.Dependents = nil, nil, nil, nil
+		lt.ForeignKeys, lt.Dependents = nil, nil
 		out.Tables[key] = lt
 	}
 	return out
 }
 
-// keepObjects is lt with only the columns and indexes keep is true for.
+// keepObjects is lt with only the columns, indexes and checks keep is true
+// for.
 func keepObjects(lt catalog.Table, keep func(kind, name string) bool) catalog.Table {
+	lt.Checks = slices.DeleteFunc(slices.Clone(lt.Checks), func(c schema.Check) bool { return !keep("check", c.Name) })
+	lt.NotValid = slices.DeleteFunc(slices.Clone(lt.NotValid), func(n string) bool { return !keep("check", n) })
 	lt.Columns = slices.DeleteFunc(slices.Clone(lt.Columns), func(c catalog.Column) bool { return !keep("column", c.Name) })
 	lt.Indexes = slices.DeleteFunc(slices.Clone(lt.Indexes), func(ix schema.Index) bool { return !keep("index", ix.Name) })
 	lt.EngineIndexes = slices.DeleteFunc(slices.Clone(lt.EngineIndexes), func(ix schema.EngineIndexRef) bool { return !keep("index", ix.Name) })

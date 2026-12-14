@@ -123,6 +123,8 @@ func main() {
 	_ = sqlite.References(name, flag)                                                                                                       // a text column referencing a boolean
 	_ = sqlite.GeneratedVirtual(name, flag)                                                                                                 // a generated value of another Go type
 	_ = pg.AlterTable(t).Clause(sqlite.AddColumn(ddl.Column(name)))                                                                         // a SQLite action on a Postgres table
+	_ = sqlite.AddColumn(ddl.Column(name), pg.ColumnOneOf(pg.TableConstraint{Table: t, Name: "x"}, name, "a"))                              // a Postgres column check on a SQLite ADD COLUMN
+	_ = pg.ColumnOneOf(pg.TableConstraint{Table: t, Name: "x"}, name, 1)                                                                    // values of another Go type than the column's
 	_ = sqlite.CreateView(sqlite.View{Name: "v"}).OrReplace()                                                                               // OR REPLACE, which SQLite's CREATE VIEW does not have
 	_ = sqlite.StepUpdate(sqlite.Update(t).Set(sqlb.Set(name, "x")))                                                                        // an unfiltered UPDATE in a trigger body
 	_ = sqlite.StepInsert(pg.Insert(t).Row(sqlb.Set(name, "x")))                                                                            // a Postgres statement in a SQLite trigger

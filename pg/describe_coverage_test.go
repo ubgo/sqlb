@@ -20,7 +20,7 @@ import (
 // clauseConstructors parses every non-test file of the engine package in dir
 // and returns the exported top-level functions whose result is a clause a
 // CREATE TABLE takes, keyed prefix+name. A clause type is the package's
-// TableClause alias, ddl.TableClause or ddl.ColumnClause of any type
+// TableClause alias, ddl.TableClause, ddl.ColumnClause or ddl.ColumnCheckClause of any type
 // argument, or a type of the package with a TableClauseOf method, the marker
 // every table clause carries. It parses rather than greps, so a signature
 // gofmt aligned or wrapped, and one with type parameters, is still found.
@@ -64,7 +64,7 @@ func clauseConstructors(t *testing.T, dir, prefix string) map[string]string {
 			res := fd.Type.Results.List[0].Type
 			if ix, ok := res.(*ast.IndexExpr); ok {
 				if sel, ok := ix.X.(*ast.SelectorExpr); ok {
-					if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "ddl" && (sel.Sel.Name == "TableClause" || sel.Sel.Name == "ColumnClause") {
+					if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "ddl" && (sel.Sel.Name == "TableClause" || sel.Sel.Name == "ColumnClause" || sel.Sel.Name == "ColumnCheckClause") {
 						found[prefix+fd.Name.Name] = fset.Position(fd.Pos()).String()
 						continue
 					}
@@ -144,6 +144,8 @@ var engineClauses = map[string]clauseCase{
 	"pg.GeneratedStored":   {sample: pg.GeneratedStored(ecID, ecID)},
 	"pg.GeneratedVirtual":  {sample: pg.GeneratedVirtual(ecID, ecID)},
 	"pg.ColumnCollate":     {sample: pg.ColumnCollate(ecName, "C")},
+	"pg.ColumnCheck":       {sample: pg.ColumnCheck(ecPgCon, ecID, sqlb.Greater(ecID, 0))},
+	"pg.ColumnOneOf":       {sample: pg.ColumnOneOf(ecPgCon, ecName, "a")},
 	"pg.TableComment":      {sample: pg.TableComment(ecT, "c")},
 	"pg.ColumnComment":     {sample: pg.ColumnComment(ecName, "c")},
 	"pg.ColumnCollation":   {sample: pg.ColumnCollation(ecName, pg.Collation{Name: "ci"})},
@@ -171,6 +173,8 @@ var engineClauses = map[string]clauseCase{
 	"sqlite.GeneratedStored":   {sample: sqlite.GeneratedStored(ecID, ecID)},
 	"sqlite.GeneratedVirtual":  {sample: sqlite.GeneratedVirtual(ecID, ecID)},
 	"sqlite.ColumnCollate":     {sample: sqlite.ColumnCollate(ecName, sqlite.NoCase)},
+	"sqlite.ColumnCheck":       {sample: sqlite.ColumnCheck(ecLtCon, ecID, sqlb.Greater(ecID, 0))},
+	"sqlite.ColumnOneOf":       {sample: sqlite.ColumnOneOf(ecLtCon, ecName, "a")},
 	"sqlite.NotNullOnConflict": {sample: sqlite.NotNullOnConflict(ecName, sqlite.OrAbort), nothing: "what SQLite does when a write breaks NOT NULL, not whether the column is NOT NULL, which the column's definition describes; schema.Column has no place for it"},
 	"sqlite.Strict":            {sample: sqlite.Strict(), nothing: "whether SQLite enforces the declared types, a property of the table's storage; schema.Table has no place for it"},
 	"sqlite.WithoutRowID":      {sample: sqlite.WithoutRowID(), nothing: whyStorage},
@@ -190,6 +194,8 @@ var engineClauses = map[string]clauseCase{
 	"mysql.GeneratedStored":         {sample: mysql.GeneratedStored(ecID, ecID)},
 	"mysql.GeneratedVirtual":        {sample: mysql.GeneratedVirtual(ecID, ecID)},
 	"mysql.ColumnCollate":           {sample: mysql.ColumnCollate(ecName, "utf8mb4_bin")},
+	"mysql.ColumnCheck":             {sample: mysql.ColumnCheck(ecMyCon, ecID, sqlb.Greater(ecID, 0))},
+	"mysql.ColumnOneOf":             {sample: mysql.ColumnOneOf(ecMyCon, ecName, "a")},
 	"mysql.ColumnComment":           {sample: mysql.ColumnComment(ecName, "c")},
 	"mysql.TableComment":            {sample: mysql.TableComment("c")},
 	"mysql.ColumnInvisible":         {sample: mysql.ColumnInvisible(ecName), nothing: "whether SELECT * returns the column, not what it holds; schema.Column has no place for it"},

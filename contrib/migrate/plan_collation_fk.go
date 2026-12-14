@@ -414,6 +414,7 @@ func (p *planner) mysqlPartners(t ownedTable, c schema.Column, cp string, cc *co
 			continue
 		}
 		spec, with, err := declaredColumn(ct, gc.column)
+		with = withoutColumnChecks(with) // kept by the table; see planMySQLColumn
 		var script ddl.Script
 		if err == nil {
 			script, err = mysql.AlterTable(ct.Table()).Clause(mysql.ModifyColumn(spec, with...)).Build()
