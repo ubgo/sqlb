@@ -4,12 +4,18 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.19** (it required v0.1.18), so `go install` builds the command from the versions this repository releases and `task cli:pins` holds; the command reports nothing new.
+
 ## [contrib/migrate 0.1.39] - 2026-12-14
 
 ### Added
 
 - **`contrib/migrate`: a CHECK declared inside its column arrives with the column.** Use case: a library adds an enum column to another library's table, which already holds rows, and declares the column's values with `sqlite.ColumnOneOf` (or `pg.`/`mysql.ColumnOneOf`). The check is described as the table's, so without this the planner added the column and then planned the check again: a duplicate on Postgres and MySQL and a needless rebuild on SQLite. Now a check whose column the live table lacks is created by the column's `ADD COLUMN`, or SQLite's rebuild; a changed predicate is replaced as the table check it is (`ddl.ColumnChecker`, `pg.CheckOf`, `mysql.CheckOf`); and a MySQL `MODIFY COLUMN` restating the column leaves it out, since a second check of the name is refused (3822). `TestAuto_ColumnCheckArrivesWithItsColumn` runs each on SQLite, Postgres 17 and MySQL 8.4.
 - **`contrib/migrate`: `TableExtension.Checks`, a plugin's column checked on another owner's table.** Use case: a library's plugin adds an enum column to the library's table through `Contribution.Extend` and wants its values checked there; an extension could declare columns and indexes only. `Checks` takes each engine's `ColumnCheck` or `ColumnOneOf` (`ExtensionCheck`) on the extension's own columns; each arrives with its column, is the extending owner's (the table's owner never reports it, and a name both declare is refused), and is replaced under that owner. `TestExtend_ColumnCheckOnAnotherOwnersTable` on every engine.
+
+### Changed
+
+- **`contrib/migrate` requires the root v0.1.19**, whose `ddl.ColumnChecker` and `ddl.ColumnCheckClause` it reads.
 
 ## [0.1.19] - 2026-12-14
 
