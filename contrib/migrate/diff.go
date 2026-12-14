@@ -1023,6 +1023,11 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 					violationsCheck(tableRef(t).Qualified(p.cfg.Dialect), t.PrimaryKey, c))
 				continue
 			}
+			if addedWithItsColumn(ot.def, c.Name, lt) {
+				// The column's ADD COLUMN, or the rebuild that adds it,
+				// writes the check inside the column (ddl.ColumnChecker).
+				continue
+			}
 			p.planConstraint(constraintChange{kind: ChangeAddCheck, t: ot, name: c.Name, path: cp, why: "the database does not have it", check: &c})
 			continue
 		}

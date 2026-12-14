@@ -407,12 +407,13 @@ func TestColumnClauses_RenderInTheirPart(t *testing.T) {
 		Column(ddl.Column(id), ddl.Column(email).Default("x"), ddl.Column(stat)).
 		Clause(cc(id, ddl.PartValueSource, "IDENTITY"), cc(email, ddl.PartAfterType, "COLLATE C"), cc(email, ddl.PartConstraint, "UNIQUE"),
 			cc(id, ddl.PartAfterNotNull, "ON CONFLICT REPLACE"),
-			cc(stat, ddl.PartComputed, "GENERATED")).Build())
-	want := `CREATE TABLE "users" ("id" BIGINT NOT NULL ON CONFLICT REPLACE IDENTITY, "email" TEXT COLLATE C NOT NULL DEFAULT 'x' UNIQUE, "status" TEXT GENERATED)`
+			cc(stat, ddl.PartComputed, "GENERATED"), cc(email, ddl.PartCheck, "CHECK (b)"), cc(email, ddl.PartConstraint, "REFERENCES x"),
+			cc(email, ddl.PartCheck, "CHECK (c)")).Build())
+	want := `CREATE TABLE "users" ("id" BIGINT NOT NULL ON CONFLICT REPLACE IDENTITY, "email" TEXT COLLATE C NOT NULL DEFAULT 'x' UNIQUE REFERENCES x CHECK (b) CHECK (c), "status" TEXT GENERATED)`
 	if sql != want {
 		t.Fatalf("got  %s\nwant %s", sql, want)
 	}
-	if len(ddl.ColumnPartValues) != 5 {
+	if len(ddl.ColumnPartValues) != 6 {
 		t.Fatalf("a new column part must be rendered and added to this test: %v", ddl.ColumnPartValues)
 	}
 }

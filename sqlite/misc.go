@@ -43,6 +43,22 @@ func RandomBlob(n int) sqlb.Expr[[]byte] {
 	return fn[[]byte](constructMisc, "randomblob", sqlb.Param(n))
 }
 
+// RandomUUID is a random (version 4) UUID as lowercase text,
+// "0b9c3e5a-1f2d-4c6b-9a7e-3d5f1c2b4a6e", built from randomblob, which is
+// cryptographically random: SQLite has no UUID function, and this is the
+// same text pg.GenRandomUUID writes, so a TEXT key column defaults to one
+// with ddl.Column(id).DefaultExpr(sqlite.RandomUUID()). The version digit is
+// 4 and the variant digit one of 8, 9, a or b, as RFC 9562 sets them; the
+// variant's two bits come from random() & 3, never abs(random()), which
+// raises on the most negative integer. Measured: every value matches the
+// UUID form, and ten thousand are distinct.
+func RandomUUID() sqlb.Expr[string] {
+	return expr[string](constructMisc, func(*sqlb.Args) string {
+		return "lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || " +
+			"substr('89ab', 1 + (random() & 3), 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))"
+	})
+}
+
 // Abs renders abs(e). SQLite returns NULL rather than raising on the most
 // negative 64-bit integer, where other engines raise.
 func Abs[T sqlb.Number](e sqlb.Expr[T]) sqlb.Expr[T] { return fn[T](constructMisc, "abs", e) }

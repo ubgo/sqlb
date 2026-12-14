@@ -122,6 +122,9 @@ func (p *planner) planMySQLColumn(t ownedTable, lt catalog.Table, c schema.Colum
 		return
 	}
 	spec, with, err := declaredColumn(ct, c.Name)
+	// The table keeps the column's CHECK through MODIFY COLUMN, and a second
+	// one of its name is refused (3822), so the restatement leaves it out.
+	with = withoutColumnChecks(with)
 	key := catalog.Key(t.desc.Schema, t.desc.Name)
 	restated := checks{unmodelledCheck(key, c.Name)}
 	switch cc := p.collation; {
@@ -306,8 +309,9 @@ func (p *planner) planMySQLConstraint(c constraintChange) {
 
 // findMySQLConstraint is the declaration of the foreign key or check named
 // name on a MySQL table: a mysql.ForeignKey or mysql.Check among its clauses,
-// or a check declared through ddl.Check or ddl.OneOf, restated by
-// mysql.CheckOf; errNoConstraintBuilder when it declares none.
+// or a check declared through ddl.Check or ddl.OneOf, or inside its column
+// (mysql.ColumnCheck), restated by mysql.CheckOf; errNoConstraintBuilder when
+// it declares none.
 func findMySQLConstraint(ct *ddl.CreateTableReady[mysql.Dialect], name string) (mysql.Constraint, error) {
 	for _, cl := range ct.TableClauses() {
 		var t schema.Table
@@ -324,7 +328,7 @@ func findMySQLConstraint(ct *ddl.CreateTableReady[mysql.Dialect], name string) (
 			}
 		}
 	}
-	for _, con := range ct.Constraints() {
+	for _, con := range declaredChecks(ct.Constraints(), ct.TableClauses()) {
 		if ref, ok := ddl.ConstraintRef(con); ok && ref.Name == name {
 			return mysql.CheckOf(con), nil
 		}

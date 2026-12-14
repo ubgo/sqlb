@@ -187,7 +187,8 @@ type postgresConstraint struct {
 
 // findPostgresConstraint is the declaration of the foreign key or check named
 // name on a Postgres table: a pg.ForeignKey or pg.Check among its clauses, or
-// a check declared through ddl.Check or ddl.OneOf, restated by pg.CheckOf.
+// a check declared through ddl.Check or ddl.OneOf, or inside its column
+// (pg.ColumnCheck), restated by pg.CheckOf.
 // errNotAlterable when the table is not pg.CreateTable's builder, and
 // errNoConstraintBuilder when it declares no such constraint.
 func findPostgresConstraint(def Table, name string) (postgresConstraint, error) {
@@ -210,7 +211,7 @@ func findPostgresConstraint(def Table, name string) (postgresConstraint, error) 
 			}
 		}
 	}
-	for _, con := range ct.Constraints() {
+	for _, con := range declaredChecks(ct.Constraints(), ct.TableClauses()) {
 		if ref, ok := ddl.ConstraintRef(con); ok && ref.Name == name {
 			return postgresConstraint{table: ct.Table(), clause: pg.CheckOf(con), enforced: true}, nil
 		}

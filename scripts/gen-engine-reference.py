@@ -27,7 +27,7 @@ END = "<!-- END GENERATED REFERENCE -->"
 # entry here falls back to its own name, so adding a file degrades to something
 # readable rather than to a crash.
 TITLES = {
-    "agg": "Aggregates", "array": "Arrays", "ext": "Extension plumbing",
+    "columncheck": "A check inside its column", "agg": "Aggregates", "array": "Arrays", "ext": "Extension plumbing",
     "fts": "Full-text search", "json": "JSON and JSONB",
     "jsontable": "JSON_TABLE", "lock": "Advisory locks and row locking",
     "locktable": "LOCK TABLE", "math": "Maths", "merge": "MERGE",

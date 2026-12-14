@@ -4,6 +4,25 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.39] - 2026-12-14
+
+### Added
+
+- **`contrib/migrate`: a CHECK declared inside its column arrives with the column.** Use case: a library adds an enum column to another library's table, which already holds rows, and declares the column's values with `sqlite.ColumnOneOf` (or `pg.`/`mysql.ColumnOneOf`). The check is described as the table's, so without this the planner added the column and then planned the check again: a duplicate on Postgres and MySQL and a needless rebuild on SQLite. Now a check whose column the live table lacks is created by the column's `ADD COLUMN`, or SQLite's rebuild; a changed predicate is replaced as the table check it is (`ddl.ColumnChecker`, `pg.CheckOf`, `mysql.CheckOf`); and a MySQL `MODIFY COLUMN` restating the column leaves it out, since a second check of the name is refused (3822). `TestAuto_ColumnCheckArrivesWithItsColumn` runs each on SQLite, Postgres 17 and MySQL 8.4.
+- **`contrib/migrate`: `TableExtension.Checks`, a plugin's column checked on another owner's table.** Use case: a library's plugin adds an enum column to the library's table through `Contribution.Extend` and wants its values checked there; an extension could declare columns and indexes only. `Checks` takes each engine's `ColumnCheck` or `ColumnOneOf` (`ExtensionCheck`) on the extension's own columns; each arrives with its column, is the extending owner's (the table's owner never reports it, and a name both declare is refused), and is replaced under that owner. `TestExtend_ColumnCheckOnAnotherOwnersTable` on every engine.
+
+## [0.1.19] - 2026-12-14
+
+### Added
+
+- **`pg.ExcludeExpr(e, op)`, an exclusion constraint element that is an expression.** Use case: a booking system that must refuse two overlapping live bookings of one resource stores each booking as two timestamp columns, not a range. `pg.Exclude(name, pg.GiST, pg.ExcludeOn(resource, pg.OpEquals), pg.ExcludeExpr(pg.TstzRangeExpr(startsAt, endsAt, pg.BoundsIncExc), pg.OpOverlaps)).Where(...)` writes `EXCLUDE USING gist ("resource_id" WITH =, (tstzrange("starts_at", "ends_at", '[)')) WITH &&) WHERE (...)`. Executed on Postgres: an overlap of one resource is refused, another resource's, a back-to-back pair and a cancelled overlap are taken.
+- **`sqlite.UTCNow()` and `sqlite.RandomUUID()`, typed database defaults for SQLite.** Use case: a SQLite application that wants the database to stamp a row's creation time and give it a random id, as `pg.Now()`/`mysql.UTCNow()` and `pg.GenRandomUUID()`/`mysql.UUID()` do. `UTCNow` is a `time.Time`, `strftime('%Y-%m-%d %H:%M:%f', 'now')`, measured with `modernc.org/sqlite`: read back from a `TIMESTAMP` column as a `time.Time` in UTC, and sorting in time order among the times the driver writes for bound UTC times under both of its write formats. `RandomUUID` is a version 4 UUID as lowercase text from `randomblob`. `sqlite.Now()` stays the argument `'now'`.
+- **A CHECK inside its column: `pg.ColumnCheck`, `pg.ColumnOneOf` and the same in `sqlite` and `mysql`, over `ddl.NewColumnCheck`, `ddl.NewColumnOneOf`, `ddl.ColumnCheckClause`, `ddl.PartCheck` and `ddl.ColumnChecker`.** Use case: a library adds an enum column to another library's table with `ALTER TABLE ... ADD COLUMN`, which carries a column's own constraints and no table constraint; SQLite cannot add a constraint to a table afterwards, so the column went unchecked there. The check is written last in its column, described as the table's `schema.Check`, and taken by SQLite's `ADD COLUMN`, which still refuses a key (`ColumnExtras.Checks`). Executed on SQLite, Postgres and MySQL against tables holding rows; MySQL refuses a column's check naming another column (3813), measured.
+
+### Fixed
+
+- **`pg.ExcludeOn` given an expression fails `Build` with `ddl.ErrNotAColumn`.** It wrote the empty identifier `""` WITH op, which reached the server.
+
 ## [contrib/vet/cmd/sqlb 0.1.7] - 2026-12-12
 
 ### Changed
