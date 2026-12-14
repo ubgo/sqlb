@@ -4,7 +4,11 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
-- **`contrib/vet/cmd/sqlb` requires the root v0.1.19** (it required v0.1.18), so `go install` builds the command from the versions this repository releases and `task cli:pins` holds; the command reports nothing new.
+## [contrib/vet/cmd/sqlb 0.1.8] - 2026-12-14
+
+### Changed
+
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.19** (it required v0.1.18; #2), so `go install` builds the command from the versions this repository releases and `task cli:pins` holds. The command reports nothing new: the root's changes are constructs a library calls.
 
 ## [contrib/migrate 0.1.39] - 2026-12-14
 
