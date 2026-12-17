@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/vet/cmd/sqlb 0.1.9] - 2026-12-17
+
+### Changed
+
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.20** (it required v0.1.19), so `go install` builds the command from the versions this repository releases and `task cli:pins` holds. The command reports nothing new: the root's change is a document column, `bind.JSON`, `stmt.SetJSON` and `expr.JSONParam`, which a library calls.
+
 ## [0.1.20] - 2026-12-17
 
 ### Added
