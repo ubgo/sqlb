@@ -191,6 +191,10 @@ func AssignTarget(col string, target func(a *Args) string, value SQLer) Assignme
 // Set assigns a bound value to a column of the same Go type.
 func Set[T any](col Expr[T], v T) Assignment { return stmt.Set[T](col, v) }
 
+// SetJSON assigns v as its JSON text, for a column that stores a document. See
+// stmt.SetJSON.
+func SetJSON[T any](col Expr[T], v T) Assignment { return stmt.SetJSON[T](col, v) }
+
 // SetExpr assigns an expression of the column's type: SET n = n + 1.
 func SetExpr[T any](col Expr[T], e Expr[T]) Assignment { return stmt.SetExpr[T](col, e) }
 

@@ -28,6 +28,7 @@ A library that ships its own tables has a problem no ORM solves for it. It must 
 
 - **A column is an `Expr[T]`.** Comparing it with the wrong type, joining it to a mismatched column, or binding it to the wrong pointer is a compile error, not a runtime surprise.
 - **A query carries its own scan targets.** The column list and the destinations come from one slice, so inserting a column in the middle cannot silently shift a scan.
+- **A document column is a Go value.** `SetJSON(col, v)` writes a struct, map or slice as its JSON text and `bind.JSON(col, &dst)` reads it back, the same on Postgres `json`/`jsonb`, MySQL `JSON` and SQLite `TEXT` ([bind](./docs/bind/README.md#a-column-that-stores-a-document)).
 - **Zero third-party dependencies in the core**, enforced by a gate rather than by good intentions. Embedding `sqlb` adds no driver, no cgo and no version conflict.
 - **Engine packages carry what one engine spells differently.** JSONB, arrays, ranges, full-text search, `DISTINCT ON`, `ON CONFLICT`, `MERGE` and `RETURNING` in `pg`; JSON1, FTS5 and both upsert forms in `sqlite`; `PREWHERE`, `FINAL` and `LIMIT BY` in `ch`. The `pg` surface is the large one — about five hundred constructs to the core's two hundred and sixty, which is what the universality rule produces: almost nothing is spelled identically by four engines.
 - **Extensions are sub-packages over exported guarded constructors**, so adding pgvector support, or the next extension nobody has written yet, never edits the engine package.

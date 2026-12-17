@@ -63,7 +63,12 @@ var (
 //	                      active boolean not null)
 //	sqlb_conformance_post(id integer primary key, user_id integer not null,
 //	                      title text not null, views integer not null)
-const Schema = `sqlb_conformance_user(id, email, name, age, active); sqlb_conformance_post(id, user_id, title, views)`
+//	sqlb_conformance_doc(id integer primary key, doc json null,
+//	                     doc_json json null)
+//
+// doc and doc_json are the engine's JSON column type: jsonb and json on
+// Postgres, which has two, JSON on MySQL, TEXT on SQLite.
+const Schema = `sqlb_conformance_user(id, email, name, age, active); sqlb_conformance_post(id, user_id, title, views); sqlb_conformance_doc(id, doc, doc_json)`
 
 // Config is what a driver integration passes to Run.
 type Config struct {
@@ -76,7 +81,7 @@ type Config struct {
 	Dialect sqlb.Dialect
 
 	// Setup runs once before the suite, and Teardown once after. Both are
-	// raw DDL because sqlb generates none. Setup must create the two tables
+	// raw DDL because sqlb generates none. Setup must create the three tables
 	// Schema describes; Teardown usually drops them.
 	Setup    []string
 	Teardown []string
@@ -117,6 +122,7 @@ func Cases() []Case {
 		{"subqueries", "EXISTS, IN over a subquery and a row IN list select the same rows", caseSubqueries},
 		{"case_fold", "EqFold, InFold, NotInFold, ContainsFold, StartsWithFold and EndsWithFold select the same ids on every engine, and filter an UPDATE and a DELETE", caseFold},
 		{"crud_transcript", "one scripted create, read, update and delete workload produces CRUDTranscript line for line: every row, aggregate, page and rows-affected count", caseCRUDTranscript},
+		{"json_document", "a document written with SetJSON (nested fields, a slice, a map, escapes) reads back equal through bind.JSON in both JSON column types, a nil pointer writes SQL NULL and a nil map JSON null, and the two stay apart", caseJSONDocument},
 		{"case_sensitive_eq", "Eq and In compare exactly, so folding happens only where it is asked for; needs text compared by its bytes", caseCaseSensitiveEq},
 	}
 }
@@ -157,12 +163,12 @@ func Run(t *testing.T, c Config) {
 	}
 }
 
-// reset empties both tables, so each case starts from a known state and the
+// reset empties every suite table, so each case starts from a known state and the
 // order of the cases cannot matter.
 func reset(t *testing.T, c Config) {
 	t.Helper()
 	ctx := context.Background()
-	for _, tb := range []sqlb.Table{Posts, Users} {
+	for _, tb := range []sqlb.Table{Docs, Posts, Users} {
 		q, err := sqlb.NewDelete(c.Dialect).From(tb).All().Build()
 		if err != nil {
 			t.Fatalf("reset build: %v", err)

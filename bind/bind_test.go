@@ -1,6 +1,8 @@
 package bind_test
 
 import (
+	"database/sql"
+	"fmt"
 	"go/build"
 	"strings"
 	"testing"
@@ -19,6 +21,8 @@ var allowed = map[string]bool{
 	"github.com/ubgo/sqlb/expr":   true,
 	"github.com/ubgo/sqlb/render": true,
 	"github.com/ubgo/sqlb/stmt":   true,
+	// The JSON column rule shared with scan, a standard-library leaf.
+	"github.com/ubgo/sqlb/internal/jsoncol": true,
 }
 
 // TestBind_ImportsOnlyTheLayersBelow pins that bind stays a peer of scan.
@@ -97,5 +101,83 @@ func TestBindings_ComposeAcrossPackages(t *testing.T) {
 func TestTargets_EmptyIsNil(t *testing.T) {
 	if bind.Targets(nil) != nil {
 		t.Fatal("Targets of an empty list must be nil")
+	}
+}
+
+type profile struct {
+	Name string   `json:"name"`
+	Tags []string `json:"tags"`
+}
+
+var doc = expr.Col[*profile](users, "profile")
+
+// TestJSON_RendersTheColumnAndDecodesWhatDriversReturn pins both halves:
+// the select list is the column, exactly as Bind renders it, and the scan
+// target decodes each shape a driver returns for a JSON column into dst.
+func TestJSON_RendersTheColumnAndDecodesWhatDriversReturn(t *testing.T) {
+	var dst *profile
+	b := bind.JSON(doc, &dst)
+	q, err := stmt.NewSelect(postgres.Dialect{}).Columns(b).From(users).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `SELECT "u"."profile" FROM "app_user" AS "u"`; q.SQL != want || b.ColumnName() != "profile" {
+		t.Fatalf("got %q, column %q", q.SQL, b.ColumnName())
+	}
+	s, ok := b.Target().(sql.Scanner)
+	if !ok {
+		t.Fatalf("the target is %T, not a sql.Scanner", b.Target())
+	}
+	for _, src := range []any{[]byte(`{"name":"alice","tags":["a"]}`), `{"name":"alice","tags":["a"]}`} {
+		dst = nil
+		if err := s.Scan(src); err != nil || dst == nil || dst.Name != "alice" || len(dst.Tags) != 1 {
+			t.Fatalf("%T: got %+v, %v", src, dst, err)
+		}
+	}
+	// SQL NULL is the zero value, here a nil pointer, whatever dst held.
+	if err := s.Scan(nil); err != nil || dst != nil {
+		t.Fatalf("NULL: got %+v, %v; want nil", dst, err)
+	}
+	// A value no driver returns for a JSON column is a named error.
+	if err := s.Scan(42); err == nil || !strings.Contains(err.Error(), "int") {
+		t.Fatalf("an int: got %v, want an error naming the type", err)
+	}
+	// Malformed JSON is the decoder's error, not a silent zero.
+	if err := s.Scan(`{"name":`); err == nil {
+		t.Fatal("malformed JSON was accepted")
+	}
+}
+
+// TestJSON_TheDocumentedRoundTrip pins the snippet on the bind page: the
+// INSERT that writes a document with SetJSON and the SELECT that reads it.
+func TestJSON_TheDocumentedRoundTrip(t *testing.T) {
+	type Profile struct {
+		Name   string            `json:"name"`
+		Tags   []string          `json:"tags"`
+		Labels map[string]string `json:"labels"`
+	}
+	userProfile := expr.Col[*Profile](users, "profile")
+	d := postgres.Dialect{}
+	ins, err := stmt.NewInsert(d).Into(users).Row(
+		stmt.Set(id, "u1"),
+		stmt.SetJSON(userProfile, &Profile{Name: "alice", Tags: []string{"admin"}}),
+	).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `INSERT INTO "app_user" AS "u" ("id", "profile") VALUES ($1, $2)`; ins.SQL != want {
+		t.Fatalf("got  %q\nwant %q", ins.SQL, want)
+	}
+	if got := fmt.Sprint(ins.Args); got != `[u1 {"name":"alice","tags":["admin"],"labels":null}]` {
+		t.Fatalf("args %s", got)
+	}
+	var libProfile *Profile
+	q, err := stmt.NewSelect(d).Columns(bind.JSON(userProfile, &libProfile)).
+		From(users).Where(expr.Eq(id, "u1")).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `SELECT "u"."profile" FROM "app_user" AS "u" WHERE ("u"."id" = $1)`; q.SQL != want {
+		t.Fatalf("got  %q\nwant %q", q.SQL, want)
 	}
 }

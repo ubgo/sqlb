@@ -19,7 +19,10 @@
 package bind
 
 import (
+	"fmt"
+
 	"github.com/ubgo/sqlb/expr"
+	"github.com/ubgo/sqlb/internal/jsoncol"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/stmt"
 )
@@ -49,6 +52,34 @@ func (b binding) ColumnName() string        { return b.name }
 // destination lives. See One and ErrQueryInUse.
 func Bind[T any](e expr.Expr[T], dst *T) stmt.Binding {
 	return binding{render: e.SQL, target: dst, name: e.Name()}
+}
+
+// JSON pairs a column that stores a document with dst, decoding the
+// column's JSON text into it on every row.
+//
+// The scan target accepts what each engine's driver returns for a JSON column,
+// []byte for Postgres json and jsonb and for MySQL JSON, a string for SQLite,
+// whose JSON is TEXT; the rule is the one scan.JSON reads by. SQL NULL sets
+// *dst to its zero value rather than failing, which is what a nullable column
+// and a LEFT JOIN miss both mean. A JSON document is decoded into a zeroed
+// *dst, so a row never keeps a field or map key from the row before it, which
+// json.Unmarshal alone would do when Each scans through the same pointer.
+//
+// Everything Bind says about the captured pointer holds here too: the query is
+// NOT SAFE FOR CONCURRENT USE. Write the column with stmt.SetJSON.
+func JSON[T any](e expr.Expr[T], dst *T) stmt.Binding {
+	return binding{render: e.SQL, target: jsonTarget[T]{dst: dst}, name: e.Name()}
+}
+
+// jsonTarget is the sql.Scanner JSON hands to rows.Scan.
+type jsonTarget[T any] struct{ dst *T }
+
+// Scan implements sql.Scanner.
+func (j jsonTarget[T]) Scan(src any) error {
+	if err := jsoncol.Decode(src, j.dst); err != nil {
+		return fmt.Errorf("sqlb/bind: JSON column: %w", err)
+	}
+	return nil
 }
 
 // Bindings concatenates binding groups in order. A composite destination uses

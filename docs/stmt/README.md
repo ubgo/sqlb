@@ -255,7 +255,7 @@ DELETE FROM "app_user" AS "u" WHERE ("u"."id" = $1)
 [u1]
 ```
 
-Each item passed to `Row` or `Set` is an `Assignment`, a column paired with the value or expression going into it. `stmt.Set` binds a value of the column's Go type, `SetExpr` assigns an expression of that type — `SET n = n + 1` — and `AssignTarget` is the engine door: it assigns to an expression over a column, a JSONB subscript such as `doc['customer']['tier']` or an array element, keeping the base column name for the `INSERT` column list and for error messages. `UPDATE` accepts a target; `INSERT` does not, because a column list needs names.
+Each item passed to `Row` or `Set` is an `Assignment`, a column paired with the value or expression going into it. `stmt.Set` binds a value of the column's Go type, `SetJSON` binds it as its JSON text for a column that stores a document (a nil pointer writes SQL NULL; [bind](../bind/README.md#a-column-that-stores-a-document) reads it back with `bind.JSON`), `SetExpr` assigns an expression of that type — `SET n = n + 1` — and `AssignTarget` is the engine door: it assigns to an expression over a column, a JSONB subscript such as `doc['customer']['tier']` or an array element, keeping the base column name for the `INSERT` column list and for error messages. `UPDATE` accepts a target; `INSERT` does not, because a column list needs names.
 
 Every row of a multi-row insert must be the same width as the first, since the column list is taken from it. A row that is not fails `Build` with `ErrRowWidth` rather than reaching the server as a column-count error about SQL the caller never wrote.
 

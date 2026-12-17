@@ -3,6 +3,7 @@ package stmt
 import (
 	"errors"
 	"fmt"
+	"github.com/ubgo/sqlb/expr"
 	"github.com/ubgo/sqlb/render"
 	"sort"
 	"strings"
@@ -50,6 +51,14 @@ func AssignTarget(col string, target func(a *Args) string, value SQLer) Assignme
 
 // Set assigns a bound value to a column of the same Go type.
 func Set[T any](col Expr[T], v T) Assignment { return Assignment{col: col.Name(), value: Param(v)} }
+
+// SetJSON assigns v as its JSON text, for a column that stores a document. It
+// is SetExpr(col, JSONParam(v)): a nil pointer writes SQL NULL, any other
+// value its encoding/json text, and an encoding error fails Build with
+// expr.ErrJSONValue. Read the column back with bind.JSON.
+func SetJSON[T any](col Expr[T], v T) Assignment {
+	return Assignment{col: col.Name(), value: expr.JSONParam(v)}
+}
 
 // SetExpr assigns an expression of the column's type: SET n = n + 1.
 func SetExpr[T any](col Expr[T], e Expr[T]) Assignment { return Assignment{col: col.Name(), value: e} }

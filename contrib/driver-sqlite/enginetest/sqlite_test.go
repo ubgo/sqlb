@@ -29,9 +29,15 @@ var setupDDL = []string{
 		title   TEXT    NOT NULL,
 		views   INTEGER NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS sqlb_conformance_doc (
+		id       INTEGER PRIMARY KEY,
+		doc      TEXT,
+		doc_json TEXT
+	)`,
 }
 
 var teardownDDL = []string{
+	`DROP TABLE IF EXISTS sqlb_conformance_doc`,
 	`DROP TABLE IF EXISTS sqlb_conformance_post`,
 	`DROP TABLE IF EXISTS sqlb_conformance_user`,
 }

@@ -4,6 +4,13 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [0.1.20] - 2026-12-17
+
+### Added
+
+- **A column that stores a document: `bind.JSON`, `stmt.SetJSON` and `expr.JSONParam` (and `sqlb.JSON`, `sqlb.SetJSON`, `sqlb.JSONParam`, `sqlb.ErrJSONValue`).** Use case: a library keeps a settings or profile document in a JSON column and wants to write and read it as a Go struct through sqlb, without an adapter of its own that knows each driver's JSON type. `SetJSON(col, v)` binds `v` as its JSON text, a string parameter every engine takes into its JSON column with no cast (Postgres `json` and `jsonb`, MySQL `JSON`, SQLite `TEXT`); `bind.JSON(col, &dst)` decodes the column into `dst`. A nil pointer writes SQL NULL and a nil map or slice the JSON text `null`; SQL NULL reads as the zero value; each row is decoded into a zeroed destination, so a row never keeps a field of the one before. An unencodable value fails `Build` with `expr.ErrJSONValue`. The value is encoded when the call is made, so a map changed afterwards does not change the statement. `bind.JSON` and `scan.JSON` share one rule for what a driver may return (`internal/jsoncol`).
+- **Conformance case `json_document`**, run on SQLite, Postgres 17 and 18 and MySQL 8.4: a nested document with a slice, a map and escapes round-trips through both Postgres JSON types, SQL NULL and JSON null stay apart, and an UPDATE writes both ways. **An integration running `sqlbtest.Run` must now create a third table, `sqlb_conformance_doc(id, doc, doc_json)`** in its engine's JSON type; `sqlbtest.Schema` names it.
+
 ## [contrib/vet/cmd/sqlb 0.1.8] - 2026-12-14
 
 ### Changed

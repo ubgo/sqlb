@@ -27,6 +27,7 @@ Rendering SQL and executing it are two different claims. The builder's own tests
 | `subqueries` | `EXISTS`, `IN` over a subquery and a row `IN` list select the same rows |
 | `case_fold` | `EqFold`, `InFold`, `NotInFold`, `ContainsFold`, `StartsWithFold` and `EndsWithFold` select one fixed list of ids on every engine, and filter an UPDATE and a DELETE |
 | `crud_transcript` | one scripted create, read, update and delete workload produces `CRUDTranscript` line for line: every row read back, every aggregate, page and join, and every rows-affected count |
+| `json_document` | a document written with `SetJSON` (nested fields, a slice, a map, quotes and backslashes) reads back equal through `bind.JSON` from both JSON column types, a nil pointer writes SQL NULL and a nil map the JSON text `null`, and the two stay apart |
 | `case_sensitive_eq` | `Eq` and `In` stay exact, so folding happens only where it is asked for; needs text compared by its bytes, which on MySQL means `utf8mb4_bin` |
 | `returning` | `INSERT ... RETURNING` fills its bindings, where the dialect has it |
 
@@ -40,7 +41,7 @@ It runs on SQLite (twice, in memory and file-backed), on Postgres 17 and on MySQ
 
 ## Running it
 
-The suite does not create its own tables, so the caller supplies the schema in its engine's own spelling; [`ddl`](./ddl/README.md) can write it, or plain SQL can. The table and column declarations the suite binds to are exported, and `sqlbtest.Schema` documents the shape they expect.
+The suite does not create its own tables, so the caller supplies the schema in its engine's own spelling, three tables since `json_document` added `sqlb_conformance_doc` (both JSON columns are `jsonb` and `json` on Postgres, `JSON` on MySQL, `TEXT` on SQLite); [`ddl`](./ddl/README.md) can write it, or plain SQL can. The table and column declarations the suite binds to are exported, and `sqlbtest.Schema` documents the shape they expect.
 
 ```go
 func TestConformance(t *testing.T) {
@@ -59,7 +60,7 @@ func TestConformance(t *testing.T) {
 }
 ```
 
-Each case empties both tables first, so the order of the cases cannot matter and a failure is never inherited from the case before it.
+Each case empties the suite's tables first, so the order of the cases cannot matter and a failure is never inherited from the case before it.
 
 ## Skipping
 
