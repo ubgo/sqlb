@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/ubgo/sqlb/internal/jsoncol"
 	"github.com/ubgo/sqlb/render"
 )
 
@@ -73,20 +74,16 @@ func JSON[T any](e render.SQLer) Reader[T] {
 }
 
 // rawScanner accepts what a driver hands back for a JSON column, which is
-// []byte for some and string for others, and never a typed value.
+// []byte for some and string for others, and never a typed value. The rule is
+// internal/jsoncol's, shared with bind.JSON so the two result strategies
+// read exactly the same set.
 type rawScanner struct{ dst *[]byte }
 
 func (r *rawScanner) Scan(src any) error {
-	switch v := src.(type) {
-	case nil:
-		*r.dst = nil
-	case []byte:
-		// Copied: the driver may reuse its buffer for the next row.
-		*r.dst = append([]byte(nil), v...)
-	case string:
-		*r.dst = []byte(v)
-	default:
-		return fmt.Errorf("sqlb/scan: cannot read %T as a JSON column", src)
+	raw, err := jsoncol.Raw(src)
+	if err != nil {
+		return fmt.Errorf("sqlb/scan: %w", err)
 	}
+	*r.dst = raw
 	return nil
 }

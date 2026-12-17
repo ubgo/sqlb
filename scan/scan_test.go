@@ -77,6 +77,8 @@ var allowed = map[string]bool{
 	"github.com/ubgo/sqlb/expr":   true,
 	"github.com/ubgo/sqlb/render": true,
 	"github.com/ubgo/sqlb/stmt":   true,
+	// The JSON column rule shared with bind, a standard-library leaf.
+	"github.com/ubgo/sqlb/internal/jsoncol": true,
 }
 
 // TestScan_ImportsOnlyTheLayersBelow keeps this a peer of the binding API

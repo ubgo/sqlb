@@ -33,6 +33,7 @@ func openOrSkip(t *testing.T) *sql.DB {
 // every integration writes this once, and the conformance suite binds to the
 // names it declares.
 var setupDDL = []string{
+	`DROP TABLE IF EXISTS sqlb_conformance_doc`,
 	`DROP TABLE IF EXISTS sqlb_conformance_post`,
 	`DROP TABLE IF EXISTS sqlb_conformance_user`,
 	`CREATE TABLE sqlb_conformance_user (
@@ -48,9 +49,15 @@ var setupDDL = []string{
 		title   TEXT   NOT NULL,
 		views   BIGINT NOT NULL
 	)`,
+	`CREATE TABLE sqlb_conformance_doc (
+		id       BIGINT PRIMARY KEY,
+		doc      JSONB,
+		doc_json JSON
+	)`,
 }
 
 var teardownDDL = []string{
+	`DROP TABLE IF EXISTS sqlb_conformance_doc`,
 	`DROP TABLE IF EXISTS sqlb_conformance_post`,
 	`DROP TABLE IF EXISTS sqlb_conformance_user`,
 }

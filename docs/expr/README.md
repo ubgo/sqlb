@@ -335,6 +335,14 @@ expr.Lower(expr.Param("ADA"))   // lower($1), with ADA bound
 
 This is what a JSON path with a bound key, a vector distance with a bound vector, or any function with a bound argument needs.
 
+`JSONParam` binds a value as its JSON text instead, for a column that stores a document:
+
+```go
+expr.JSONParam(map[string]any{"theme": "dark"})   // $1, with {"theme":"dark"} bound as a string
+```
+
+The value is encoded when `JSONParam` is called, so a map changed afterwards does not change the expression. A nil pointer binds SQL NULL; a nil map or slice binds the JSON text `null`, as `json.Marshal` writes it. A value that cannot be encoded fails `Build` with `ErrJSONValue`. `stmt.SetJSON` is the assignment spelling and `bind.JSON` reads the column back; [bind](../bind/README.md#a-column-that-stores-a-document) has the per-engine detail. It is for where a value goes, not for comparing a JSON column, which is not universal.
+
 ## Nullability is a Go type
 
 The same physical column is non-null under an inner join and nullable under a left join. Nothing about the SQL changes; the Go type does:

@@ -13,6 +13,7 @@ That property is the reason the library exists in this shape. The other strategy
 - [Setup](#setup)
 - [Binding a column](#binding-a-column)
 - [Composing across packages](#composing-across-packages)
+- [A column that stores a document](#a-column-that-stores-a-document)
 - [Not safe for concurrent use](#not-safe-for-concurrent-use)
 - [Why Binding is an interface](#why-binding-is-an-interface)
 
@@ -63,7 +64,17 @@ var (
 	UserID    = expr.Col[string](Users, "id")
 	UserEmail = expr.Col[string](Users, "email")
 	UserAge   = expr.Col[int](Users, "age")
+	// A document column: json or jsonb on Postgres, JSON on MySQL, TEXT on
+	// SQLite. The pointer makes it nullable.
+	UserProfile = expr.Col[*Profile](Users, "profile")
 )
+
+// Profile is the document UserProfile stores.
+type Profile struct {
+	Name   string            `json:"name"`
+	Tags   []string          `json:"tags"`
+	Labels map[string]string `json:"labels"`
+}
 
 // The application declares its own, and never imports the library's schema.
 var (
@@ -81,8 +92,9 @@ var (
 
 // The destinations the snippets bind into.
 var (
-	libEmail string
-	appTotal int
+	libEmail   string
+	appTotal   int
+	libProfile *Profile
 )
 ```
 
@@ -106,6 +118,40 @@ SELECT "u"."email", "i"."total" FROM "app_user" AS "u" INNER JOIN "invoice" AS "
 ```
 
 A library exports a function returning its own `[]stmt.Binding` for a struct it owns; the application concatenates that with its own and never learns the library's column layout.
+
+## A column that stores a document
+
+`bind.JSON` is `Bind` for a column holding JSON: the column's JSON text is decoded into the destination on every row. Write the column with `stmt.SetJSON`, which binds a Go value as its JSON text.
+
+```go
+stmt.NewInsert(d).Into(Users).Row(
+	stmt.Set(UserID, "u1"),
+	stmt.SetJSON(UserProfile, &Profile{Name: "alice", Tags: []string{"admin"}}),
+).Build()
+
+q, err := stmt.NewSelect(d).
+	Columns(bind.JSON(UserProfile, &libProfile)).
+	From(Users).
+	Where(expr.Eq(UserID, "u1")).
+	Build()
+```
+
+```
+INSERT INTO "app_user" AS "u" ("id", "profile") VALUES ($1, $2)
+[u1 {"name":"alice","tags":["admin"],"labels":null}]
+SELECT "u"."profile" FROM "app_user" AS "u" WHERE ("u"."id" = $1)
+```
+
+What each half does, and why:
+
+- **Reading.** The target accepts what each engine's driver returns for a JSON column: `[]byte` for Postgres `json` and `jsonb` and for MySQL `JSON`, a string for SQLite, whose JSON is `TEXT`. The rule is the same one `scan.JSON` reads by, so the two strategies accept exactly the same values. Any other value fails the scan naming its type.
+- **SQL NULL is the zero value**, here a nil `*Profile`, not an error: that is what a nullable column and a `LEFT JOIN` miss both mean.
+- **Each row starts from zero.** The destination is zeroed before the text is decoded, so a row never keeps a field or a map key from the row before it, which `json.Unmarshal` alone would do when `Each` scans every row through the same pointer.
+- **Writing.** The value is encoded with `encoding/json` when `SetJSON` (or `expr.JSONParam`) is called and bound as a string parameter. Every engine takes JSON text where a JSON column's value goes, with no cast: Postgres reads it as `json` or `jsonb` by the column's type, MySQL parses it into its JSON type, SQLite stores the text. A string rather than `[]byte`, because MySQL refuses a JSON value from a binary string.
+- **A nil pointer writes SQL NULL; a nil map or slice writes the JSON text `null`**, exactly as `json.Marshal` writes it. A pointer is how a nullable column is spelled in this module, so give the column a pointer type when absent should mean NULL. The two stay apart on every engine: only the SQL NULL row matches `IS NULL`.
+- A value `encoding/json` cannot encode, a channel, a function, a NaN, fails `Build` with `expr.ErrJSONValue`.
+
+The conformance case `json_document` runs all of this on SQLite, Postgres 17 and 18 (both `jsonb` and `json`) and MySQL 8.4. Comparing a JSON column for equality is not universal (Postgres has no `=` for `json`), so this is for writing and reading a document, not for filtering by one; an engine's JSON operators are in its own package.
 
 ## Not safe for concurrent use
 

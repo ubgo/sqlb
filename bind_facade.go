@@ -24,6 +24,11 @@ type Binding = stmt.Binding
 // github.com/ubgo/sqlb/scan for the strategy that returns values instead.
 func Bind[T any](e Expr[T], dst *T) Binding { return bind.Bind[T](e, dst) }
 
+// JSON is Bind for a column that stores a document: it pairs the column with
+// dst and decodes its JSON text into dst on every row; SQL NULL sets dst to
+// its zero value. See bind.JSON, and SetJSON for the write.
+func JSON[T any](e Expr[T], dst *T) Binding { return bind.JSON[T](e, dst) }
+
 // Bindings concatenates binding groups, which is how one query scans into
 // structs owned by several packages that do not import each other.
 func Bindings(groups ...[]Binding) []Binding { return bind.Bindings(groups...) }

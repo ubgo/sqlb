@@ -91,6 +91,10 @@ func Col[T any](t Table, name string) Expr[T] { return expr.Col[T](t, name) }
 // Param binds a Go value as an expression of its own type.
 func Param[T any](v T) Expr[T] { return expr.Param[T](v) }
 
+// JSONParam binds v as its JSON text, for a column that stores a document; a
+// nil pointer binds SQL NULL. See expr.JSONParam.
+func JSONParam[T any](v T) Expr[T] { return expr.JSONParam[T](v) }
+
 // Lower wraps a string expression in lower(). Used on both sides of an
 func Lower(e Expr[string]) Expr[string] { return expr.Lower(e) }
 
@@ -430,6 +434,10 @@ var ErrNoLikeEscape = expr.ErrNoLikeEscape
 
 // ErrZeroExpr is recorded when a zero Expr is rendered. See expr.ErrZeroExpr.
 var ErrZeroExpr = expr.ErrZeroExpr
+
+// ErrJSONValue is recorded when a value given to JSONParam or SetJSON cannot
+// be encoded as JSON. See expr.ErrJSONValue.
+var ErrJSONValue = expr.ErrJSONValue
 
 // CheckedOperator writes an operator, or fails the render naming it.
 //

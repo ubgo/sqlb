@@ -38,6 +38,7 @@ var defaultCollationDDL = conformanceDDL("")
 
 func conformanceDDL(collate string) []string {
 	return []string{
+		"DROP TABLE IF EXISTS sqlb_conformance_doc",
 		"DROP TABLE IF EXISTS sqlb_conformance_post",
 		"DROP TABLE IF EXISTS sqlb_conformance_user",
 		`CREATE TABLE sqlb_conformance_user (
@@ -53,10 +54,16 @@ func conformanceDDL(collate string) []string {
 		title   VARCHAR(255)` + collate + ` NOT NULL,
 		views   BIGINT       NOT NULL
 	)`,
+		`CREATE TABLE sqlb_conformance_doc (
+		id       BIGINT PRIMARY KEY,
+		doc      JSON,
+		doc_json JSON
+	)`,
 	}
 }
 
 var teardownDDL = []string{
+	"DROP TABLE IF EXISTS sqlb_conformance_doc",
 	"DROP TABLE IF EXISTS sqlb_conformance_post",
 	"DROP TABLE IF EXISTS sqlb_conformance_user",
 }
