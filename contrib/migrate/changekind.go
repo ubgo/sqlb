@@ -174,14 +174,25 @@ var changeKindNames = map[ChangeKind]string{
 	ChangeAlterCollation:     "alter collation",
 }
 
-// String is the kind's name, "add column"; a value outside the set is
-// "unknown change kind".
+// String is the kind's name, "add column". The zero value is "authored": it is
+// the kind of every change the planner did not derive, a hand-written
+// migration, a run-once statement or a Go step, whose Object says which
+// (migration "<name>", statement "<name>", step "<name>"); printing a run's
+// Applied once said "unknown change kind" on each of those rows. A value
+// outside the set is "unknown change kind".
 func (k ChangeKind) String() string {
+	if k == 0 {
+		return zeroKindName
+	}
 	if n, ok := changeKindNames[k]; ok {
 		return n
 	}
 	return "unknown change kind"
 }
+
+// zeroKindName is the name of the zero ChangeKind, the kind of an authored
+// change; see String.
+const zeroKindName = "authored"
 
 // changeClass is what a kind of change needs before a run may make it.
 type changeClass uint8

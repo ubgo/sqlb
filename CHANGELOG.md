@@ -4,6 +4,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Changed
+
+- **contrib/migrate: the zero `ChangeKind` prints as `authored`** (it printed `unknown change kind`). It is the kind of every change the planner did not derive, a hand-written migration, a run-once statement or a Go step, so a program printing `Result.Applied` saw `Kind:unknown change kind` on each of those rows; the row's `Object` (`migration "<name>"`, `statement "<name>"`, `step "<name>"`) still says which. The value is unchanged, so a caller testing `Kind != 0` reads the same; a value outside the set still prints `unknown change kind`. No kind name is stored in a ledger.
+
 ## [contrib/vet/cmd/sqlb 0.1.9] - 2026-12-17
 
 ### Changed
