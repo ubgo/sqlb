@@ -116,6 +116,7 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 		p.refuse(tp, fmt.Sprintf("%s: the table can be created but not altered: SQLite changes it by rebuilding it from its declaration, which needs sqlite.CreateTable's builder, and this table is a %T", rebuildWhat(diffs), t.def), nil)
 		return
 	}
+	ct, whole.desc = p.carryRetired(ct, whole.desc, lt)
 	if lost := p.rebuildLoses(whole, lt, collations); len(lost) > 0 {
 		p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt from its declaration, which would drop what no definition declares: %s; declare it, or drop it first", rebuildWhat(diffs), strings.Join(lost, ", ")), nil)
 		return

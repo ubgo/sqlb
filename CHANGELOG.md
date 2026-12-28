@@ -4,6 +4,11 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Fixed
+
+- **contrib/migrate: a retired column kept in place no longer refuses every insert.** Use case: a release removes or splits a required field and retires its column (`RetireColumn`); until a run with `Config.AllowDrop` drops it, the column stayed NOT NULL with no default, and every insert of the new release, which no longer names it, failed. A run without `AllowDrop` now makes such a column nullable, keeping it and its values: one additive `ChangeDropNotNull` (`ALTER COLUMN ... DROP NOT NULL` on Postgres, `MODIFY COLUMN` restating the column from the catalogue on MySQL, the table's rebuild on SQLite, which now carries every retired column it keeps as nullable instead of refusing to drop it). A folded directory reads the column as nullable after that change, so versioned mode writes it once.
+- **contrib/migrate: adding a value to a choice is additive.** A replaced check whose recorded and declared predicates are both one column `IN` a list of literals, the declared list holding every recorded literal, is `EffectAdditive` on every engine (it was `EffectBreaking`, so an older release refused to start for a change it can live with). Its rows check still runs; any other predicate shape is still breaking.
+
 ## [contrib/vet/cmd/sqlb 0.1.9] - 2026-12-17
 
 ### Changed

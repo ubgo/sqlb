@@ -159,6 +159,11 @@ type ownedState struct {
 	tables, extends []schema.Table
 	kept            []keptObject
 	enums           []schema.Enum
+	// relaxing are the changes since the last state op that make a column
+	// nullable or rebuild a table (relaxKept): a column the next state op
+	// retires is made nullable by them too, since a plan writes its
+	// changes before its state row.
+	relaxing []Op
 }
 
 // defaultSchemas is the schema a folded catalogue says a table written
@@ -228,14 +233,42 @@ func (f *foldedSource) add(op Op) error {
 		next := ownedState{tables: dec.tables, extends: dec.extends, enums: dec.enums}
 		next.kept = keptAfter(prev, next, retiredPaths(op.State))
 		f.owned[op.Owner] = next
+		for _, r := range prev.relaxing {
+			f.relaxKept(r)
+		}
 	case op.Row == RowChange && dropChangeKinds[op.Kind]:
 		o := f.owned[op.Owner]
 		o.kept = slices.DeleteFunc(slices.Clone(o.kept), func(k keptObject) bool {
 			return k.path == op.Object || strings.HasPrefix(k.path, op.Object+" ")
 		})
 		f.owned[op.Owner] = o
+	case op.Row == RowChange && (op.Kind == ChangeDropNotNull || op.Rebuild != nil):
+		f.relaxKept(op)
+		o := f.owned[op.Owner]
+		o.relaxing = append(slices.Clone(o.relaxing), op)
+		f.owned[op.Owner] = o
 	}
 	return nil
+}
+
+// relaxKept records what a change leaves of the owner's kept retired
+// columns (plan_retired.go): a drop not null of one makes it nullable, and
+// a SQLite rebuild of its table carries every kept column it keeps as
+// nullable, so after either the folded column is nullable, as the
+// database's is, and the plan does not make the change again.
+func (f *foldedSource) relaxKept(op Op) {
+	o := f.owned[op.Owner]
+	var kept []keptObject
+	for _, k := range o.kept {
+		if !k.whole && len(k.table.Columns) == 1 && !k.table.Columns[0].Nullable &&
+			(k.path == op.Object || op.Rebuild != nil && op.Rebuild.Table == k.table.Name && !slices.Contains(op.Rebuild.Loses, k.table.Columns[0].Name)) {
+			k.table.Columns = []schema.Column{k.table.Columns[0]}
+			k.table.Columns[0].Nullable = true
+		}
+		kept = append(kept, k)
+	}
+	o.kept = kept
+	f.owned[op.Owner] = o
 }
 
 // dropChangeKinds are the change kinds that drop a retired object.
