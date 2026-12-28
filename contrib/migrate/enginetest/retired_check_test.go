@@ -59,7 +59,9 @@ func checkNames(t *testing.T, db *sql.DB, table string) string {
 // rebuild now carries the check with the column: without AllowDrop both
 // stay and the check still refuses a long value; with AllowDrop and another
 // difference that rebuilds the table, the column and its check are carried
-// through that rebuild and dropped together at the end of the run.
+// through that rebuild and dropped together at the end of the run. When the
+// check is retired too, the column's rebuild drops it: a rebuild for the
+// check alone was refused for dropping the column early.
 func TestRetiredColumn_SQLiteRebuildCarriesItsCheck(t *testing.T) {
 	e := autoEngines()[render.DialectSQLite]
 	ctx := t.Context()
@@ -142,6 +144,29 @@ func TestRetiredColumn_SQLiteRebuildCarriesItsCheck(t *testing.T) {
 			t.Errorf("the columns are %q, %v (applied %v)", got, err, appliedKinds(res))
 		}
 		if got := checkNames(t, db, "rd_widgets"); got != "rd_widgets_name_set" {
+			t.Errorf("the checks are %q", got)
+		}
+		emptyPlan(t, db, cfg, gen2)
+	})
+
+	t.Run("both retired", func(t *testing.T) {
+		db := freshAutoDB(t, e, "rb")
+		cfg := allowDrop(autoConfig(e, "rb"))
+		gen1 := migrate.Contribution{Owner: "acme/widgets", Generation: 1, Tables: []migrate.Table{legacyWidgets("rb", true)}}
+		if _, err := migrate.Auto(ctx, db, cfg, gen1); err != nil {
+			t.Fatal(err)
+		}
+		mustExec(t, db, "INSERT INTO rb_widgets (id, name, legacy) VALUES (1, 'bolt', 'old-1')")
+		gen2 := retire(migrate.Contribution{Owner: "acme/widgets", Generation: 2, Tables: []migrate.Table{legacyWidgets("rb", false)}},
+			migrate.RetireColumn(widgetsT("rb"), "legacy"), migrate.RetireConstraint(legacyLength("rb")))
+		res, err := migrate.Auto(ctx, db, cfg, gen2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := appliedKinds(res); !slices.Equal(got, []string{`drop column table "rb_widgets" column "legacy"`}) {
+			t.Errorf("applied %v", got)
+		}
+		if got := checkNames(t, db, "rb_widgets"); got != "" {
 			t.Errorf("the checks are %q", got)
 		}
 		emptyPlan(t, db, cfg, gen2)
