@@ -7,6 +7,9 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 ### Fixed
 
 - **contrib/migrate: a `RenameIndex` hint for an index whose key holds an expression is accepted.** Use case: a library renames a table that has a case-insensitive unique key, a unique index over `lower(name)`, and renames the index with it. The planner already renamed such an index, which it holds by name, but the hint check looked only at the indexes a table describes, so it refused the hint with `renames index ..., which table ... does not declare` and the owner's whole plan failed. The hint is now found under the index's own word, and lint's file check knows it too. `TestChangeRenameIndex_SQLite_ExpressionKey` renames a table and its `lower()` index together.
+### Changed
+
+- **contrib/migrate: the zero `ChangeKind` prints as `authored`** (it printed `unknown change kind`). It is the kind of every change the planner did not derive, a hand-written migration, a run-once statement or a Go step, so a program printing `Result.Applied` saw `Kind:unknown change kind` on each of those rows; the row's `Object` (`migration "<name>"`, `statement "<name>"`, `step "<name>"`) still says which. The value is unchanged, so a caller testing `Kind != 0` reads the same; a value outside the set still prints `unknown change kind`. No kind name is stored in a ledger.
 
 ## [contrib/vet/cmd/sqlb 0.1.9] - 2026-12-17
 
