@@ -60,8 +60,8 @@ func checkNames(t *testing.T, db *sql.DB, table string) string {
 // stay and the check still refuses a long value; with AllowDrop and another
 // difference that rebuilds the table, the column and its check are carried
 // through that rebuild and dropped together at the end of the run. When the
-// check is retired too, the column's rebuild drops it: a rebuild for the
-// check alone was refused for dropping the column early.
+// check is retired too, it is dropped first, by a rebuild that carries the
+// column: that rebuild was refused for dropping the column early.
 func TestRetiredColumn_SQLiteRebuildCarriesItsCheck(t *testing.T) {
 	e := autoEngines()[render.DialectSQLite]
 	ctx := t.Context()
@@ -163,7 +163,7 @@ func TestRetiredColumn_SQLiteRebuildCarriesItsCheck(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := appliedKinds(res); !slices.Equal(got, []string{`drop column table "rb_widgets" column "legacy"`}) {
+		if got := appliedKinds(res); !slices.Equal(got, []string{`drop constraint table "rb_widgets" constraint "rb_widgets_legacy_length"`, `drop column table "rb_widgets" column "legacy"`}) {
 			t.Errorf("applied %v", got)
 		}
 		if got := checkNames(t, db, "rb_widgets"); got != "" {
@@ -171,4 +171,79 @@ func TestRetiredColumn_SQLiteRebuildCarriesItsCheck(t *testing.T) {
 		}
 		emptyPlan(t, db, cfg, gen2)
 	})
+}
+
+// TestRetiredColumn_KeptBesideAnotherOwnersRebuild is a table two owners
+// share, whose core retires a required column in the release where the
+// plugin's change rebuilds the table on SQLite: whichever rebuild runs, the
+// column is kept with its values and is nullable at the end, so the release's
+// insert goes in, the plugin's check has its new words, and nothing is left
+// to do, in auto mode and from files, where a second Diff writes nothing.
+func TestRetiredColumn_KeptBesideAnotherOwnersRebuild(t *testing.T) {
+	e := autoEngines()[render.DialectSQLite]
+	ctx := t.Context()
+	cfg := autoConfig(e, "rs")
+	first := []migrate.Contribution{
+		{Owner: "acme/widgets", Generation: 1, Tables: []migrate.Table{legacyWidgets("rs", true)}},
+		tierExtension(e, "rs", 1, "free", "pro")}
+	next := []migrate.Contribution{
+		retire(migrate.Contribution{Owner: "acme/widgets", Generation: 2, Tables: []migrate.Table{legacyWidgets("rs", false)}},
+			migrate.RetireColumn(widgetsT("rs"), "legacy")),
+		tierExtension(e, "rs", 2, "free", "pro", "team")}
+	fill := func(db *sql.DB) {
+		t.Helper()
+		mustExec(t, db, "INSERT INTO rs_widgets (id, name, legacy) VALUES (1, 'bolt', 'old-1')")
+	}
+	upgraded := func(db *sql.DB) {
+		t.Helper()
+		if err := insertWithoutLegacy(t, e, db, "rs", 2); err != nil {
+			t.Errorf("the retiring release's insert: %v", err)
+		}
+		if got := legacyValues(t, e, db, "rs"); got != "old-1 -" {
+			t.Errorf("legacy is %q", got)
+		}
+		if !accepts(e, db, "rs", "tier", "team") || accepts(e, db, "rs", "tier", "none") {
+			t.Error("the plugin's check does not hold its new words")
+		}
+		if accepts(e, db, "rs", "legacy", "far-too-long") {
+			t.Error("the kept column lost its check")
+		}
+		if err := migrate.Check(ctx, db, cfg, next...); err != nil {
+			t.Errorf("Auto would still change the database: %v", err)
+		}
+	}
+
+	db := freshAutoDB(t, e, "rs")
+	if _, err := migrate.Auto(ctx, db, cfg, first...); err != nil {
+		t.Fatal(err)
+	}
+	fill(db)
+	if res, err := migrate.Auto(ctx, db, cfg, next...); err != nil {
+		t.Fatalf("applied\n%s%s%v", res.Applied.Text(), planFindings(res), err)
+	}
+	upgraded(db)
+
+	vdb := freshAutoDB(t, e, "rs")
+	dir := migrate.Directory{Engine: migrate.EngineSQLite}
+	at := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	for i, cs := range [][]migrate.Contribution{first, next, next} {
+		f, err := migrate.Diff(ctx, cfg, dir, migrate.DiffOptions{Name: "step", Now: at.Add(time.Duration(i) * time.Hour)}, cs...)
+		if err != nil {
+			t.Fatalf("Diff %d: %v", i+1, err)
+		}
+		if i == 2 {
+			if len(f.Ops) != 0 {
+				t.Errorf("a Diff with nothing changed wrote %+v", f.Ops)
+			}
+			break
+		}
+		dir.Files = append(dir.Files, f)
+		if _, err := migrate.Up(ctx, vdb, cfg, dir, migrate.UpOptions{}, cs...); err != nil {
+			t.Fatalf("Up %d: %v", i+1, err)
+		}
+		if i == 0 {
+			fill(vdb)
+		}
+	}
+	upgraded(vdb)
 }

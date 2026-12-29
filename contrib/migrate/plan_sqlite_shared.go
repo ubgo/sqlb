@@ -24,7 +24,7 @@ import (
 //
 // The rebuild is the table owner's CREATE TABLE, its keys, checks and
 // indexes, with every extension's columns after its own, in the run's order,
-// and the rebuilding owner's own indexes. Another owner's column is carried
+// and the rebuilding owner's own checks and indexes. Another owner's column is carried
 // as its owner declares it when the database has it as declared. One the
 // database lacks is left out, for its owner to add later in the run, and one
 // the database has otherwise is refused: carrying its declaration would make
@@ -33,6 +33,10 @@ import (
 // owner's change runs once the other's has, in a later start. Another owner's
 // indexes are not declared by the rebuild: the runner keeps every index the
 // declaration does not carry, saved from sqlite_master and created again.
+// Another owner's checks are part of the table and nobody else makes them
+// again, so the rebuild carries each as the live table has it, and so it does
+// a column under the name another owner is about to rename it from
+// (plan_sqlite_carry.go); a check that owner changed is still its own change.
 
 // sharedTable is a table several owners of a SQLite run declare, the table's
 // owner and the owners extending it, as one owner's rebuild of it needs it.
@@ -47,6 +51,14 @@ type sharedTable struct {
 	tableFound bool
 	// extensions is every extension of the table, in the run's order.
 	extensions []sharedPart
+	// carried is what a rebuild of the table under this owner carries
+	// though the declaration it writes lacks it (carryLive): every column
+	// and check an owner retired, and of the other owners, the columns they
+	// rename from, which they rename later in the run, and the checks their
+	// extensions declare.
+	carried carriedNames
+	// declaredChecks is the checks the other owners' extensions declare.
+	declaredChecks []string
 }
 
 // sharedPart is one owner's extension of a shared table.
@@ -92,11 +104,25 @@ func sharedTables(engine string, owners []owned, o owned, live catalog.Snapshot)
 				}
 			}
 			for _, x := range other.extends {
-				if catalog.Key(x.desc.Schema, x.desc.Name) == key {
-					st.extensions = append(st.extensions, sharedPart{owner: other.label, ext: x})
+				if catalog.Key(x.desc.Schema, x.desc.Name) != key {
+					continue
+				}
+				st.extensions = append(st.extensions, sharedPart{owner: other.label, ext: x})
+				if other.label == o.label {
+					continue
+				}
+				for _, c := range x.desc.Checks {
+					st.declaredChecks = append(st.declaredChecks, c.Name)
+				}
+			}
+			st.carried = st.carried.and(other.retiredNames(key))
+			for _, r := range other.c.Renames {
+				if other.label != o.label && r.kind == kindColumn && catalog.Key(r.table.Schema, r.table.Name) == key {
+					st.carried.columns = append(st.carried.columns, r.from)
 				}
 			}
 		}
+		st.carried.checks = append(st.carried.checks, st.declaredChecks...)
 		out[key] = st
 	}
 	if len(out) == 0 {
@@ -156,7 +182,8 @@ func sharedRebuild(st sharedTable, label string, d render.Dialect) (*ddl.CreateT
 		}
 		if own {
 			if def, ok := part.ext.def.(*ddl.CreateTableReady[sqliteddl.Dialect]); ok {
-				ct = ct.Index(def.CarriedIndexes()...)
+				ct = ct.Clause(def.TableClauses()...).Index(def.CarriedIndexes()...)
+				desc.Checks = slices.Concat(desc.Checks, part.ext.desc.Checks)
 			}
 		}
 	}

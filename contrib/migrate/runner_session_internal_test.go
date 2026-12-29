@@ -43,9 +43,12 @@ func (l *sessionLog) all() []string {
 	return slices.Clone(l.seen)
 }
 
-type sessionDriver struct{ log *sessionLog }
+// sessionConnector opens the recording connection with no driver name
+// registered, which a second run in one process (-count) could not take again.
+type sessionConnector struct{ log *sessionLog }
 
-func (d sessionDriver) Open(string) (driver.Conn, error) { return sessionConn(d), nil }
+func (c sessionConnector) Connect(context.Context) (driver.Conn, error) { return sessionConn(c), nil }
+func (c sessionConnector) Driver() driver.Driver                        { return nil }
 
 type sessionConn struct{ log *sessionLog }
 
@@ -77,12 +80,7 @@ func (t sessionTx) Rollback() error { t.log.add("ROLLBACK"); return nil }
 func sessionRun(t *testing.T, script ddl.Script, fail string) ([]string, error) {
 	t.Helper()
 	log := &sessionLog{fail: fail}
-	name := "sqlb-session-" + strings.ReplaceAll(t.Name(), "/", "-")
-	sql.Register(name, sessionDriver{log: log})
-	db, err := sql.Open(name, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := sql.OpenDB(sessionConnector{log: log})
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)

@@ -32,9 +32,11 @@ import (
 // difference's data check, and it runs after the owner's other changes when
 // it adds a foreign key or a check, as a Postgres constraint change does.
 //
-// A rebuild drops what the declaration does not hold, so it is refused when
-// the table has a column, a check, a foreign key or a UNIQUE constraint no
-// definition declares, naming it: declare it, or drop it first. A column's
+// A rebuild drops what the declaration does not hold. What an owner retired
+// and what another owner of the table declares it carries as the live table
+// has it (plan_sqlite_carry.go); for a column, a check, a foreign key or a
+// UNIQUE constraint nobody accounts for it is refused, naming it: declare
+// it, retire it, or drop it first. A column's
 // collation is the same: one the column has and its definition does not
 // state (COLLATE NOCASE added by hand or by an older release) would be
 // dropped, and every comparison on the column would silently change, so the
@@ -102,6 +104,7 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 	tp := tablePath(t.desc)
 	ct, ok := t.def.(*ddl.CreateTableReady[sqliteddl.Dialect])
 	whole := t
+	carry := p.o.retiredNames(catalog.Key(t.desc.Schema, t.desc.Name)).relaxing()
 	if st, shared := p.o.shared[catalog.Key(t.desc.Schema, t.desc.Name)]; shared {
 		sct, desc, slive, carried, why := sharedRebuild(st, p.o.label, p.cfg.Dialect)
 		if why != "" {
@@ -109,6 +112,7 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 			return
 		}
 		ct, ok, lt = sct, true, slive
+		carry = carry.and(st.carried)
 		diffs = append(diffs, carried...)
 		whole = ownedTable{def: ct, desc: desc}
 	}
@@ -116,7 +120,7 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 		p.refuse(tp, fmt.Sprintf("%s: the table can be created but not altered: SQLite changes it by rebuilding it from its declaration, which needs sqlite.CreateTable's builder, and this table is a %T", rebuildWhat(diffs), t.def), nil)
 		return
 	}
-	ct, whole.desc = p.carryRetired(ct, whole.desc, lt)
+	ct, whole.desc = carryLive(ct, whole.desc, lt, carry)
 	if lost := p.rebuildLoses(whole, lt, collations); len(lost) > 0 {
 		p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt from its declaration, which would drop what no definition declares: %s; declare it, or drop it first", rebuildWhat(diffs), strings.Join(lost, ", ")), nil)
 		return
@@ -251,12 +255,16 @@ type lostObject struct {
 	name, text string
 	// columns are the columns a foreign key or UNIQUE constraint is on.
 	columns []string
+	// expr is a check's text.
+	expr string
 }
 
 // uses reports whether the lost object is on the column named column, or,
-// for a check, whether its text names it.
-func (l lostObject) uses(column, expr string) bool {
-	return slices.Contains(l.columns, column) || l.kind == lostCheck && strings.Contains(expr, column)
+// for a check, whether its text names it (checkNames): a name that only
+// holds the column's within it is another column's, and its check is not lost
+// with this one.
+func (l lostObject) uses(column string) bool {
+	return slices.Contains(l.columns, column) || l.kind == lostCheck && checkNames(l.expr, column)
 }
 
 // undeclaredInRebuild is every column, check, foreign key and UNIQUE
@@ -277,9 +285,9 @@ func undeclaredInRebuild(desc schema.Table, lt catalog.Table, defaultSchema stri
 	for _, c := range lt.Checks {
 		switch {
 		case c.Name == "":
-			out = append(out, lostObject{kind: lostCheck, text: "an unnamed check (" + c.Expr + ")"})
+			out = append(out, lostObject{kind: lostCheck, text: "an unnamed check (" + c.Expr + ")", expr: c.Expr})
 		case !slices.ContainsFunc(desc.Checks, func(d schema.Check) bool { return d.Name == c.Name }):
-			out = append(out, lostObject{kind: lostCheck, name: c.Name, text: "check " + quote(c.Name)})
+			out = append(out, lostObject{kind: lostCheck, name: c.Name, text: "check " + quote(c.Name), expr: c.Expr})
 		}
 	}
 	for _, g := range lt.ForeignKeys {
@@ -427,7 +435,9 @@ func renameSQLiteIndex(def Table, from, to string) (ddl.Script, error) {
 // the table from its declaration, with the keys, foreign keys and checks on
 // the retired column; it is refused when the owner does not declare the
 // table with sqlite.CreateTable or the rebuild would drop anything else the
-// declaration lacks.
+// declaration lacks, except what the owners account for, the table's other
+// retired columns and checks above all, which it carries
+// (plan_sqlite_carry.go), each dropped by its own change.
 func (t dropTarget) sqliteChange(d render.Dialect, lt catalog.Table) (change, error) {
 	c := change{
 		owner: t.owner, kind: RowChange, changeKind: t.kind, path: t.path, table: t.table.Qualified(d),
@@ -456,10 +466,13 @@ func (t dropTarget) sqliteChange(d render.Dialect, lt catalog.Table) (change, er
 // On a table another owner extends, or that the target's owner extends, the
 // rebuild is made from every owner's declaration of it (sharedRebuild), so
 // it keeps the other owners' columns; it is refused when one of them differs
-// from its declaration, which a drop does not change.
+// from its declaration, which a drop does not change, and when a check
+// another owner declares names the column being dropped.
 func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) (change, error) {
 	ct, ok := t.on.def.(*ddl.CreateTableReady[sqliteddl.Dialect])
 	desc := t.on.desc
+	carry := t.pending
+	var declared []string
 	if t.shared != nil {
 		sct, sdesc, slive, carried, why := sharedRebuild(*t.shared, t.owner, d)
 		if why == "" && len(carried) > 0 {
@@ -469,19 +482,19 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 			return change{}, fmt.Errorf("SQLite drops it only by rebuilding the table: %s", why)
 		}
 		ct, ok, desc, lt = sct, true, sdesc, slive
+		carry, declared = carry.and(t.shared.carried), t.shared.declaredChecks
 	}
 	if !ok {
 		return change{}, fmt.Errorf("SQLite drops it only by rebuilding the table from its declaration, which needs the owner's sqlite.CreateTable builder of %s", t.table.Name)
 	}
-	checkText := map[string]string{}
-	for _, c := range lt.Checks {
-		checkText[c.Name] = c.Expr
-	}
+	// The table as the drop leaves it holds neither the target nor, for a
+	// column, the checks on it, so none of them is carried.
+	ct, desc = carryLive(ct, desc, afterDrop(t, lt), carry)
 	var lost []string
 	for _, l := range undeclaredInRebuild(desc, lt, sqliteMainSchema) {
 		switch {
 		case t.kind == ChangeDropColumn && l.kind == lostColumn && l.name == t.name:
-		case t.kind == ChangeDropColumn && l.kind != lostColumn && l.uses(t.name, checkText[l.name]):
+		case t.kind == ChangeDropColumn && l.kind != lostColumn && !(l.kind == lostCheck && slices.Contains(declared, l.name)) && l.uses(t.name):
 			// A key, foreign key or check on the retired column goes with
 			// it, as SQLite's own DROP COLUMN would have it go.
 		case t.kind == ChangeDropConstraint && l.kind == lostCheck && l.name == t.name:

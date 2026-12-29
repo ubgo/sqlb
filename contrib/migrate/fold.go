@@ -238,8 +238,11 @@ func (f *foldedSource) add(op Op) error {
 		}
 	case op.Row == RowChange && dropChangeKinds[op.Kind]:
 		o := f.owned[op.Owner]
+		at := slices.IndexFunc(o.kept, func(k keptObject) bool { return k.path == op.Object })
 		o.kept = slices.DeleteFunc(slices.Clone(o.kept), func(k keptObject) bool {
-			return k.path == op.Object || strings.HasPrefix(k.path, op.Object+" ")
+			// A dropped column takes the checks that name it.
+			withColumn := at >= 0 && len(k.table.Checks) == 1 && !k.whole && f.owned[op.Owner].kept[at].holdsColumnOf(k.table, k.table.Checks[0])
+			return k.path == op.Object || strings.HasPrefix(k.path, op.Object+" ") || withColumn
 		})
 		f.owned[op.Owner] = o
 	case op.Row == RowChange && (op.Kind == ChangeDropNotNull || op.Rebuild != nil):
@@ -253,14 +256,14 @@ func (f *foldedSource) add(op Op) error {
 
 // relaxKept records what a change leaves of the owner's kept retired
 // columns (plan_retired.go): a drop not null of one makes it nullable, and
-// a SQLite rebuild of its table carries every kept column it keeps as
-// nullable, so after either the folded column is nullable, as the
+// a SQLite rebuild of its table carries every kept column it keeps, made
+// nullable when it refuses an insert that leaves it out (carryLive), so after either the folded column is nullable, as the
 // database's is, and the plan does not make the change again.
 func (f *foldedSource) relaxKept(op Op) {
 	o := f.owned[op.Owner]
 	var kept []keptObject
 	for _, k := range o.kept {
-		if !k.whole && len(k.table.Columns) == 1 && !k.table.Columns[0].Nullable &&
+		if !k.whole && len(k.table.Columns) == 1 && foldedRefusesOmission(k.table.Columns[0]) &&
 			(k.path == op.Object || op.Rebuild != nil && op.Rebuild.Table == k.table.Name && !slices.Contains(op.Rebuild.Loses, k.table.Columns[0].Name)) {
 			k.table.Columns = []schema.Column{k.table.Columns[0]}
 			k.table.Columns[0].Nullable = true
@@ -269,6 +272,11 @@ func (f *foldedSource) relaxKept(op Op) {
 	}
 	o.kept = kept
 	f.owned[op.Owner] = o
+}
+
+// foldedRefusesOmission is needsRelaxing for a column folded from files.
+func foldedRefusesOmission(c schema.Column) bool {
+	return refusesOmission(c.Nullable, c.Default != "", c.Identity, c.Generated)
 }
 
 // dropChangeKinds are the change kinds that drop a retired object.
@@ -297,10 +305,13 @@ func retiredPaths(text string) []string {
 
 // keptAfter is what an owner keeps once its state moves from prev to next:
 // what prev kept, and each object next retires that prev declared, unless
-// next declares it again.
+// next declares it again. A check of prev that names a kept column and that
+// next neither declares nor retires is kept with it, as it is in the
+// database: a declaration without the column cannot hold it. Each is looked
+// for in the tables the owner extends too.
 func keptAfter(prev, next ownedState, retired []string) []keptObject {
 	declared := map[string]bool{}
-	for _, t := range next.tables {
+	for _, t := range slices.Concat(next.tables, next.extends) {
 		for _, p := range objectPaths(t) {
 			declared[p] = true
 		}
@@ -316,11 +327,24 @@ func keptAfter(prev, next ownedState, retired []string) []keptObject {
 		if have[p] || declared[p] {
 			continue
 		}
-		if k, ok := findObject(prev.tables, p); ok {
+		if k, ok := findObject(slices.Concat(prev.tables, prev.extends), p); ok {
 			out, have[p] = append(out, k), true
 		}
 	}
+	for _, t := range slices.Concat(prev.tables, prev.extends) {
+		for _, c := range t.Checks {
+			p := tablePath(t) + " constraint " + quote(c.Name)
+			if !have[p] && !declared[p] && slices.ContainsFunc(out, func(k keptObject) bool { return k.holdsColumnOf(t, c) }) {
+				out, have[p] = append(out, keptObject{path: p, table: schema.Table{Schema: t.Schema, Name: t.Name, Checks: []schema.Check{c}}}), true
+			}
+		}
+	}
 	return out
+}
+
+// holdsColumnOf reports whether k is a kept column of t that check c names.
+func (k keptObject) holdsColumnOf(t schema.Table, c schema.Check) bool {
+	return !k.whole && len(k.table.Columns) == 1 && k.table.Schema == t.Schema && k.table.Name == t.Name && checkNames(c.Expr, k.table.Columns[0].Name)
 }
 
 // objectPaths is the path of a table and of each object it declares.
@@ -429,10 +453,19 @@ func (f *foldedSource) readLegacy(context.Context, []LegacyLedger) ([]legacySour
 	return nil, nil
 }
 
-// canonicalise has no engine to ask: a predicate is compared by its text
-// and a default's rewrite is not measured (V10).
-func (f *foldedSource) canonicalise(context.Context, owned, catalog.Snapshot) (canonical, error) {
-	return canonical{}, nil
+// canonicalise has no engine to ask, and for a predicate needs none: the
+// folded text is what a definition rendered, as the declared one is, never
+// what an engine reprinted, so two that differ are two definitions. A
+// default's rewrite is not measured (V10).
+func (f *foldedSource) canonicalise(_ context.Context, o owned, live catalog.Snapshot) (canonical, error) {
+	out := canonical{predicates: map[predicatePair]predicateVerdict{}}
+	comparePredicates(out, func(t schema.Table, declared, folded string) (catalog.PredicateMatch, string) {
+		if m, _ := catalog.PredicatesByText(t, declared, folded); m == catalog.PredicateSame {
+			return m, ""
+		}
+		return catalog.PredicateDifferent, ""
+	}, o, live)
+	return out, nil
 }
 
 // read is the catalogue of the named tables, as catalog.Read returns it: a
@@ -537,6 +570,7 @@ func (f *foldedSource) catalogue() map[string]catalog.Table {
 			t.Columns = append(slices.Clone(t.Columns), e.Columns...)
 			t.Indexes = append(slices.Clone(t.Indexes), e.Indexes...)
 			t.EngineIndexes = append(slices.Clone(t.EngineIndexes), e.EngineIndexes...)
+			t.Checks = append(slices.Clone(t.Checks), e.Checks...)
 			merged[k] = t
 		}
 	}
@@ -544,7 +578,7 @@ func (f *foldedSource) catalogue() map[string]catalog.Table {
 	for _, k := range order {
 		out[k] = describedTable(f.engine, f.defaultSchema, merged[k])
 	}
-	addDependents(out)
+	addDependents(f.engine, out)
 	for k, t := range f.overrides {
 		if t.Name == "" {
 			delete(out, k)
@@ -671,7 +705,7 @@ func namedIndexes(engine string, t schema.Table) []schema.Index {
 // indexes, its key's index on Postgres, its checks by the columns their
 // predicates name, its own foreign keys, and every foreign key of another
 // table referencing it, ordered as catalog.Read orders them.
-func addDependents(tables map[string]catalog.Table) {
+func addDependents(engine string, tables map[string]catalog.Table) {
 	for k, t := range tables {
 		var deps []catalog.Dependent
 		for _, ix := range t.Indexes {
@@ -688,6 +722,11 @@ func addDependents(tables map[string]catalog.Table) {
 			}
 		}
 		for _, ch := range t.Checks {
+			if engine == render.DialectSQLite {
+				// SQLite's catalogue reads none, and a check goes with
+				// its column there (dropTarget.sqliteRebuild).
+				break
+			}
 			for _, c := range t.Columns {
 				if namesColumn(ch.Expr, c.Name) {
 					deps = append(deps, catalog.Dependent{Column: c.Name, Kind: catalog.DependentCheck, Table: k, Name: ch.Name})

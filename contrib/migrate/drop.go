@@ -78,6 +78,10 @@ type dropTarget struct {
 	// run declare or extend it, which a rebuild makes from every owner's
 	// declaration (plan_sqlite_shared.go); nil otherwise.
 	shared *sharedTable
+	// pending is every column and check the run's owners retired on the
+	// table: what a SQLite rebuild for one drop carries for the drops after
+	// it (plan_sqlite_carry.go).
+	pending carriedNames
 	// pruned is a table Prune drops: one its owner's recorded states name
 	// and no contribution declares, rather than one an owner retired.
 	pruned bool
@@ -125,6 +129,15 @@ func retiredTargets(owners []owned) []dropTarget {
 			out = append(out, t)
 		}
 	}
+	for i, t := range out {
+		for _, o := range owners {
+			names := o.retiredNames(t.key())
+			if o.label == t.owner {
+				names = names.relaxing()
+			}
+			out[i].pending = out[i].pending.and(names)
+		}
+	}
 	return out
 }
 
@@ -154,18 +167,26 @@ func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([
 			present = append(present, t)
 		}
 	}
-	if engine == render.DialectSQLite {
-		present = slices.DeleteFunc(present, func(t dropTarget) bool { return t.goesWithColumn(present, live.Tables[t.key()]) })
-	}
 	gone := dropped{tables: map[string]bool{}, objects: map[string]bool{}}
 	var changes []change
 	var findings []Finding
+	// On SQLite a rebuild writes the whole table, so each drop is planned
+	// from the table as the drops before it leave it.
+	left := map[string]catalog.Table{}
 	for _, t := range dropOrder(present, live) {
 		if f, ok := notMade(t.kind, engine, t.owner, t.path, t.why()); ok {
 			findings = append(findings, f)
 			continue
 		}
 		lt := live.Tables[t.key()]
+		if after, ok := left[t.key()]; ok {
+			lt = after
+			if t.shared != nil {
+				shared := *t.shared
+				shared.live = after
+				t.shared = &shared
+			}
+		}
 		var blocking []string
 		for _, dep := range t.dependents(lt, engine) {
 			if !gone.covers(dep) {
@@ -188,28 +209,11 @@ func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([
 		}
 		changes = append(changes, c)
 		gone.add(t, lt)
+		if engine == render.DialectSQLite {
+			left[t.key()] = afterDrop(t, lt)
+		}
 	}
 	return changes, findings
-}
-
-// goesWithColumn reports whether the target is a retired check of lt that
-// names a column another of the targets drops, on SQLite, where the check
-// is dropped by that column's rebuild (dropTarget.sqliteRebuild) and has no
-// change of its own: a rebuild for the check alone writes the declaration,
-// which lacks the retired column too, and was refused for dropping it. The
-// check is judged by whether its text names the column, as columnInUse
-// judges.
-func (t dropTarget) goesWithColumn(targets []dropTarget, lt catalog.Table) bool {
-	if t.kind != ChangeDropConstraint {
-		return false
-	}
-	i := slices.IndexFunc(lt.Checks, func(c schema.Check) bool { return c.Name == t.name })
-	if i < 0 {
-		return false
-	}
-	return slices.ContainsFunc(targets, func(o dropTarget) bool {
-		return o.kind == ChangeDropColumn && o.key() == t.key() && strings.Contains(lt.Checks[i].Expr, o.name)
-	})
 }
 
 // presentIn reports whether the live table lt, the target's table, has the
