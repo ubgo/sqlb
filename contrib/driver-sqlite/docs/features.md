@@ -94,7 +94,7 @@ One PRAGMA applied to every connection in the pool.
 ```go
 var DefaultPragmas = []Pragma{
 	{Name: "journal_mode", Value: "WAL"},
-	{Name: "busy_timeout", Value: "5000"},
+	{Name: "busy_timeout", Value: "30000"},
 	{Name: "foreign_keys", Value: "ON"},
 	{Name: "synchronous", Value: "NORMAL"},
 }
@@ -103,9 +103,27 @@ var DefaultPragmas = []Pragma{
 Each one turns off a default that is wrong for a library-owned schema.
 
 - **`journal_mode=WAL`** lets readers run while a writer commits. Without it a single write blocks every read in the process.
-- **`busy_timeout=5000`** makes a contended write wait up to five seconds instead of returning `SQLITE_BUSY` at once. Two refusals escape it, measured: a deferred transaction that reads first cannot upgrade to a write while another connection writes, so begin a writing transaction with `BEGIN IMMEDIATE`; and `journal_mode=WAL` on a file's first open fails as busy while another connection is in the file.
+- **`busy_timeout=30000`** makes a contended write wait up to thirty seconds instead of returning `SQLITE_BUSY` at once. Thirty rather than five because SQLite's busy handler polls rather than queues: a hundred writers each holding the lock 20ms passed five seconds and failed busy, measured. A deferred transaction that reads first cannot upgrade to a write once another connection committed, whatever the timeout, which is why `Open` begins a writing transaction `IMMEDIATE` (see [DefaultTxLock](#defaulttxlock)); and `journal_mode=WAL` on a file's first open fails as busy while another connection is in the file.
 - **`foreign_keys=ON`** enforces the constraints the schema declares. SQLite parses them and ignores them by default, so a delete that should fail quietly orphans rows. `TestForeignKeys_AreEnforced` proves this one by observing a rejected insert, not by reading the setting back.
 - **`synchronous=NORMAL`** is the documented companion of WAL: durable against a process crash, and only a power loss can lose the last commits.
+
+## DefaultTxLock
+
+```go
+type TxLock string
+
+const (
+	TxLockImmediate TxLock = "immediate"
+	TxLockDeferred  TxLock = "deferred"
+	TxLockExclusive TxLock = "exclusive"
+)
+
+const DefaultTxLock = TxLockImmediate
+
+func WithTxLock(l TxLock) Option
+```
+
+`driversqlite.TxLock` is how a transaction that may write begins (`driversqlite.TxLockImmediate`, `driversqlite.TxLockDeferred` or `driversqlite.TxLockExclusive`, the last the same as immediate under WAL): modernc.org/sqlite's `_txlock` DSN parameter, `immediate` unless `WithTxLock` says otherwise. `BEGIN IMMEDIATE` takes the write lock at `BEGIN`, where `busy_timeout` applies, so concurrent read-then-write transactions queue instead of failing `SQLITE_BUSY` when one's read snapshot went stale. A transaction begun `ReadOnly` still begins plainly and runs beside a writer (`TestTxLock_ReadOnlyStaysDeferred`). It is not a pragma, so `WithoutDefaultPragmas` leaves it alone, and a dsn that names `_txlock` keeps its own (`TestTxLock_DSNKeepsItsOwn`). `TestTxLock_ConcurrentWritersQueue` races a hundred buyers for ten seats on a file: ten sell, ninety find it sold out, none fails busy; `TestTxLock_DeferredFailsBusy` is the control, the same race under `TxLockDeferred`, where almost every buyer fails busy.
 
 ## DriverName
 

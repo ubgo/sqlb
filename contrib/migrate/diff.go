@@ -408,6 +408,7 @@ func (p *planner) compareColumns(t ownedTable, lt catalog.Table) {
 		cp := tp + " column " + quote(c.Name)
 		if slices.Contains(retired, c.Name) {
 			p.retiredLeft(cp)
+			p.relaxRetired(t, lt, c, cp)
 			continue
 		}
 		p.report(cp, "the database has this column and no definition declares it; left in place"+p.renameSuggestion(c, added))
@@ -1039,7 +1040,7 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 				p.adopting(cp, what)
 				continue
 			}
-			p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp, why: what, check: &c})
+			p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp, why: what, check: &c, widens: checkWidens(p.prev.checkOf(cp), c.Expr)})
 			continue
 		case catalog.PredicateNotCompared:
 			switch recorded := p.prev.checkOf(cp); {
@@ -1051,7 +1052,7 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 				// definition changed since the recorded state is the
 				// change, as for an expression default (decision A5).
 				p.planConstraint(constraintChange{kind: ChangeReplaceCheck, t: ot, name: c.Name, path: cp,
-					why: fmt.Sprintf("predicate: live %s, declared %s; the definition changed since the recorded state", lc.Expr, c.Expr), check: &c})
+					why: fmt.Sprintf("predicate: live %s, declared %s; the definition changed since the recorded state", lc.Expr, c.Expr), check: &c, widens: checkWidens(recorded, c.Expr)})
 				continue
 			}
 		case catalog.PredicateSame:

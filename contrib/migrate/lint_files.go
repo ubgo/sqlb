@@ -236,7 +236,7 @@ func objectNames(lt catalog.Table, word string) map[string]bool {
 		for _, c := range lt.Columns {
 			out[c.Name] = true
 		}
-	case "index":
+	case "index", "engine_index":
 		for _, ix := range lt.Indexes {
 			out[ix.Name] = true
 		}

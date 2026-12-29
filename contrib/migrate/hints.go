@@ -132,7 +132,14 @@ func resolveRename(byName map[string]*schema.Table, r Rename) (path, problem str
 	case kindColumn:
 		return objectPath(tp, "column", r.to, r.from, columnNames(t))
 	case kindIndex:
-		return objectPath(tp, "index", r.to, r.from, indexNames(t))
+		// An index the table cannot describe, one with an expression key,
+		// is planned under its own word, so its hint is found there.
+		names := append(indexNames(t), engineIndexNames(t)...)
+		path, problem := objectPath(tp, "index", r.to, r.from, names)
+		if problem == "" && slices.Contains(engineIndexNames(t), r.to) {
+			path = tp + " engine_index " + quote(r.to)
+		}
+		return path, problem
 	}
 	// A constraint is found by name among the kinds a constraint is
 	// described as: a foreign key, a check, or a unique index.
