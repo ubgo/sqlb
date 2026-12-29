@@ -4,6 +4,11 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Fixed
+
+- **`contrib/migrate`: a SQLite rebuild carries what the owners account for (SQLite).** Use case: one release retires a check, or a column with a check on it, and changes a default of the same table; or a plugin added a checked column to a library's table and the library changes its own. SQLite makes such a change by rebuilding the table from its declaration, and the rebuild was refused on every start for "what no definition declares": the retired check, the retired column, the plugin's check. Under `AllowDrop` two retired checks of one table each refused the other's drop. A rebuild now carries, as the live table has it, what an owner retired, the check another owner's extension declares, a check on a carried column, and an extension's column under the name its owner is about to rename it from; each retired object is still dropped only under `AllowDrop`, by its own change. An extension's changed check, which a rebuild used to leave out, is written by it. A check or partial index on a column the same release renames is planned with the new name in its text, as SQLite's `RENAME COLUMN` leaves it, where the plan used to replace it, or refuse the release.
+- **`contrib/migrate`: dropping a retired SQLite column takes only the checks that name it.** A check nobody declares was dropped with a retired column whose name its text held anywhere, `"size_unit"` for `size`, or inside a string, and so was an unnamed one beside another unnamed check on the column; it now refuses the drop, naming the check. A check another owner's extension declares that names the column refuses it too.
+
 ## [contrib/vet/cmd/sqlb 0.1.9] - 2026-12-17
 
 ### Changed
