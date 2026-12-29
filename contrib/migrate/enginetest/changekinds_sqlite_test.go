@@ -41,6 +41,9 @@ type liteShop struct {
 	// name indexName when it is set; none when nil.
 	index     []string
 	indexName string
+	// lowerIndex makes the index unique over lower() of each column, an
+	// expression key the table cannot describe.
+	lowerIndex bool
 	// orderFK declares the orders foreign key to widgets.
 	orderFK bool
 	// renames and retired are the owner's hints.
@@ -93,7 +96,16 @@ func (s liteShop) at(prefix string, gen int) migrate.Contribution {
 		for _, c := range s.index {
 			keys = append(keys, sqlb.Col[any](w, c))
 		}
-		widgets = widgets.Index(sqliteddl.CreateIndex(sqliteddl.Index{Name: ixName}, w).OnColumns(keys[0], keys[1:]...))
+		ix := sqliteddl.CreateIndex(sqliteddl.Index{Name: ixName}, w)
+		if s.lowerIndex {
+			var exprs []sqliteddl.IndexElement
+			for _, c := range s.index {
+				exprs = append(exprs, sqliteddl.IndexExpr(sqlb.Lower(sqlb.Col[string](w, c))))
+			}
+			widgets = widgets.Index(ix.Unique().On(exprs[0], exprs[1:]...))
+		} else {
+			widgets = widgets.Index(ix.OnColumns(keys[0], keys[1:]...))
+		}
 	}
 	oid, widget := sqlb.Col[int64](o, "id"), sqlb.Col[*int64](o, "widget_id")
 	orders := sqliteddl.CreateTable(o).Column(ddl.Column(oid), ddl.Column(widget)).Clause(sqliteddl.PrimaryKey(oid))
@@ -373,6 +385,21 @@ func TestChangeRenameIndex_SQLite(t *testing.T) {
 	liteApply(t, db, cfg, "si", "", shop.at("si", 2), migrate.ChangeRenameIndex)
 	if liteSQL(t, db, "si_widgets_by_name") != "" || liteSQL(t, db, "si_widgets_by_label") == "" {
 		t.Error("the index was not renamed")
+	}
+}
+
+// TestChangeRenameIndex_SQLite_ExpressionKey renames the table and its unique
+// index over lower(name), which the table cannot describe: the hint is
+// accepted and the index is built under the new name, the old one gone.
+func TestChangeRenameIndex_SQLite_ExpressionKey(t *testing.T) {
+	db, cfg := liteStart(t, "sx", liteShop{index: []string{"name"}, lowerIndex: true})
+	g := sqlb.Table{Name: "sx_gadgets"}
+	shop := liteShop{widgets: g.Name, index: []string{"name"}, indexName: "sx_gadgets_by_name", lowerIndex: true}
+	ix := sqliteddl.CreateIndex(sqliteddl.Index{Name: "sx_gadgets_by_name"}, g).Unique().On(sqliteddl.IndexExpr(sqlb.Lower(sqlb.Col[string](g, "name"))))
+	shop.renames = []migrate.Rename{migrate.RenameTable(g, "sx_widgets"), migrate.RenameIndex(ix, "sx_widgets_by_name")}
+	liteApply(t, db, cfg, "sx", g.Name, shop.at("sx", 2), migrate.ChangeRenameTable, migrate.ChangeRenameIndex)
+	if liteSQL(t, db, "sx_widgets_by_name") != "" || !strings.Contains(liteSQL(t, db, "sx_gadgets_by_name"), `lower("name")`) {
+		t.Errorf("the index was not renamed: %q", liteSQL(t, db, "sx_gadgets_by_name"))
 	}
 }
 
