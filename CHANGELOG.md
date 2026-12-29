@@ -4,6 +4,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Fixed
+
+- **`catalog.PredicatesOn`: a set of values on a `varchar` column is the same predicate on every read (Postgres).** Use case: a schema declares a column as `varchar(80)` with `ddl.OneOf`, or a partial index on `sqlb.In` over it, and starts with `contrib/migrate`'s `Auto`. Postgres prints `col IN ('a', 'b')` on a `varchar` as `(col)::text = ANY ((ARRAY['a'::character varying, ...])::text[])`, and prints that text, read back from the catalogue, with the cast moved onto each value, so the declared predicate and the live one never matched: every start dropped and added the check, with a read of every row, and built the index again. Two printings that differ are now compared once more with the declared one's own printing read a second time. A set that did change is still a difference. `text` columns were not affected, and neither were SQLite and MySQL.
+
 ## [contrib/vet/cmd/sqlb 0.1.9] - 2026-12-17
 
 ### Changed
