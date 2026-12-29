@@ -154,6 +154,9 @@ func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([
 			present = append(present, t)
 		}
 	}
+	if engine == render.DialectSQLite {
+		present = slices.DeleteFunc(present, func(t dropTarget) bool { return t.goesWithColumn(present, live.Tables[t.key()]) })
+	}
 	gone := dropped{tables: map[string]bool{}, objects: map[string]bool{}}
 	var changes []change
 	var findings []Finding
@@ -187,6 +190,26 @@ func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([
 		gone.add(t, lt)
 	}
 	return changes, findings
+}
+
+// goesWithColumn reports whether the target is a retired check of lt that
+// names a column another of the targets drops, on SQLite, where the check
+// is dropped by that column's rebuild (dropTarget.sqliteRebuild) and has no
+// change of its own: a rebuild for the check alone writes the declaration,
+// which lacks the retired column too, and was refused for dropping it. The
+// check is judged by whether its text names the column, as columnInUse
+// judges.
+func (t dropTarget) goesWithColumn(targets []dropTarget, lt catalog.Table) bool {
+	if t.kind != ChangeDropConstraint {
+		return false
+	}
+	i := slices.IndexFunc(lt.Checks, func(c schema.Check) bool { return c.Name == t.name })
+	if i < 0 {
+		return false
+	}
+	return slices.ContainsFunc(targets, func(o dropTarget) bool {
+		return o.kind == ChangeDropColumn && o.key() == t.key() && strings.Contains(lt.Checks[i].Expr, o.name)
+	})
 }
 
 // presentIn reports whether the live table lt, the target's table, has the

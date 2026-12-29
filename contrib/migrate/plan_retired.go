@@ -8,6 +8,7 @@ import (
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/expr"
 	"github.com/ubgo/sqlb/mysql"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
@@ -133,9 +134,18 @@ func sqliteCollation(name string) sqliteddl.Collation {
 // refuses to drop it, as it does any undeclared column. A carried column is
 // always nullable, which is what makes it safe to keep (the top of this
 // file) and what a folded directory reads after any rebuild of the table.
+// A named check of lt the declaration lacks that names a carried column is
+// carried with it, as the catalogue reads its text: the rebuild would
+// otherwise drop it, and refused to, so a retired column with a check, a
+// length rule say, could not be kept or dropped. Under Config.AllowDrop the
+// column's own drop takes the check with it, as SQLite's DROP COLUMN would.
+// The check is judged by whether its text names the column, as columnInUse
+// judges, which may carry a check that does not use it, never drop one that
+// does.
 func (p *planner) carryRetired(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, lt catalog.Table) (*ddl.CreateTableReady[sqliteddl.Dialect], schema.Table) {
 	retired := p.h.retired[tablePath(desc)+" column"]
 	table := ct.Table()
+	var carried []string
 	for _, lc := range lt.Columns {
 		if !slices.Contains(retired, lc.Name) || slices.ContainsFunc(desc.Columns, func(c schema.Column) bool { return c.Name == lc.Name }) || sqliteCarryRefusal(lc, lt) != "" {
 			continue
@@ -147,6 +157,16 @@ func (p *planner) carryRetired(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc
 			sc.Collation = lc.Collation
 		}
 		desc.Columns = append(slices.Clone(desc.Columns), sc)
+		carried = append(carried, lc.Name)
+	}
+	for _, lc := range lt.Checks {
+		if lc.Name == "" || slices.ContainsFunc(desc.Checks, func(c schema.Check) bool { return c.Name == lc.Name }) ||
+			!slices.ContainsFunc(carried, func(name string) bool { return strings.Contains(lc.Expr, name) }) {
+			continue
+		}
+		text := lc.Expr
+		ct = ct.Constraint(ddl.Check(ddl.TableConstraint{Table: table, Name: lc.Name}, expr.PredicateOf(func(*render.Args) string { return text })))
+		desc.Checks = append(slices.Clone(desc.Checks), schema.Check{Name: lc.Name, Expr: lc.Expr})
 	}
 	return ct, desc
 }
