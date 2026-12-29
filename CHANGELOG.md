@@ -4,12 +4,15 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.40] - 2026-12-29
+
 ### Changed
 
 - **contrib/migrate: the zero `ChangeKind` prints as `authored`** (it printed `unknown change kind`). It is the kind of every change the planner did not derive, a hand-written migration, a run-once statement or a Go step, so a program printing `Result.Applied` saw `Kind:unknown change kind` on each of those rows; the row's `Object` (`migration "<name>"`, `statement "<name>"`, `step "<name>"`) still says which. The value is unchanged, so a caller testing `Kind != 0` reads the same; a value outside the set still prints `unknown change kind`. No kind name is stored in a ledger.
 - **contrib/migrate: a retired column kept in place no longer refuses every insert.** Use case: a release removes or splits a required field and retires its column (`RetireColumn`); until a run with `Config.AllowDrop` drops it, the column stayed NOT NULL with no default, and every insert of the new release, which no longer names it, failed. A run without `AllowDrop` now makes such a column nullable, keeping it and its values: one additive `ChangeDropNotNull` (`ALTER COLUMN ... DROP NOT NULL` on Postgres, `MODIFY COLUMN` restating the column from the catalogue on MySQL, the table's rebuild on SQLite, which now carries the retired column as nullable instead of refusing to drop it). A folded directory reads the column as nullable after that change, so versioned mode writes it once.
 - **contrib/migrate: a SQLite rebuild carries a retired column's check with it.** Use case: a field with a length rule is split, its column retired; every rebuild of the table (making the column nullable, or any other difference SQLite rebuilds for) refused to drop the column's check, which no definition declares any more, so the split was refused with and without `Config.AllowDrop`. A named check the declaration lacks that names a carried retired column is now carried through the rebuild as the catalogue reads it, and goes with the column when `AllowDrop` drops it. When the check is retired too (`RetireConstraint`), it is dropped first, by its own change, whose rebuild carries the column; it was refused for dropping the retired column early. `TestRetiredColumn_SQLiteRebuildCarriesItsCheck` runs every case, in auto and versioned mode.
 - **contrib/migrate: adding a value to a choice is additive.** A replaced check whose recorded and declared predicates are both one column `IN` a list of literals, the declared list holding every recorded literal, is `EffectAdditive` on every engine (it was `EffectBreaking`, so an older release refused to start for a change it can live with). Its rows check still runs; any other predicate shape is still breaking.
+- **`contrib/migrate` requires the root v0.1.21**, whose `catalog.PredicatesOn` reads a set of values on a `varchar` column as one predicate on every read.
 
 ### Fixed
 
