@@ -11,7 +11,9 @@
 // writer immediately instead of waiting, and serialises readers behind the
 // writer. None of that is a sensible default for a process whose libraries
 // own tables, and all three are invisible until production. Open turns them
-// around and says so in one place.
+// around and says so in one place, and it begins a writing transaction
+// IMMEDIATE (TxLock), so concurrent writers queue under the busy timeout
+// instead of failing.
 //
 // The module's real work is its test: it runs the shared conformance suite in
 // github.com/ubgo/sqlb/sqlbtest against a real database, which is the only
@@ -54,9 +56,12 @@ type Pragma struct {
 //
 //   - journal_mode=WAL lets readers run while a writer commits. Without it a
 //     single write blocks every read in the process.
-//   - busy_timeout=5000 makes a contended write wait up to five seconds
+//   - busy_timeout=30000 makes a contended write wait up to thirty seconds
 //     instead of returning SQLITE_BUSY at once, which is the error everyone
-//     hits first and understands last.
+//     hits first and understands last. Thirty, not five: SQLite's busy
+//     handler polls rather than queues, so a waiter can miss its turn, and a
+//     hundred writers each holding the lock 20ms passed five seconds and
+//     failed busy (TestTxLock_ConcurrentWritersQueue's shape, measured).
 //   - foreign_keys=ON enforces the constraints the schema declares. SQLite
 //     parses them and ignores them by default, so a delete that should fail
 //     quietly orphans rows.
@@ -64,15 +69,47 @@ type Pragma struct {
 //     a process crash, and only a power loss can lose the last commits.
 var DefaultPragmas = []Pragma{
 	{Name: "journal_mode", Value: "WAL"},
-	{Name: "busy_timeout", Value: "5000"},
+	{Name: "busy_timeout", Value: "30000"},
 	{Name: "foreign_keys", Value: "ON"},
 	{Name: "synchronous", Value: "NORMAL"},
 }
+
+// TxLock is how a transaction that may write begins: the value of
+// modernc.org/sqlite's _txlock DSN parameter. It is not a pragma, so
+// WithoutDefaultPragmas leaves it alone; WithTxLock sets it.
+type TxLock string
+
+const (
+	// TxLockImmediate begins BEGIN IMMEDIATE, taking the write lock at
+	// BEGIN, where busy_timeout applies. It is Open's default. A deferred
+	// transaction whose first statement reads holds a read snapshot, and
+	// SQLite refuses its upgrade to a write with SQLITE_BUSY at once,
+	// without consulting the timeout, when another connection committed
+	// since; a read-then-write, counting seats and then selling one, is
+	// exactly that shape. Measured in TestTxLock_ConcurrentWritersQueue.
+	TxLockImmediate TxLock = "immediate"
+	// TxLockDeferred is SQLite's own default, BEGIN: no lock until the
+	// first statement needs one.
+	TxLockDeferred TxLock = "deferred"
+	// TxLockExclusive is BEGIN EXCLUSIVE; under WAL it is the same as
+	// IMMEDIATE.
+	TxLockExclusive TxLock = "exclusive"
+)
+
+// DefaultTxLock is the TxLock Open applies unless WithTxLock is passed.
+const DefaultTxLock = TxLockImmediate
+
+// txLockParam is the query parameter modernc.org/sqlite reads the begin
+// mode from. It applies to a transaction begun without
+// sql.TxOptions.ReadOnly; a read-only one always begins deferred, so it
+// does not take the write lock and readers keep running beside a writer.
+const txLockParam = "_txlock"
 
 type config struct {
 	pragmas     []Pragma
 	useDefaults bool
 	maxOpen     int
+	txLock      TxLock
 }
 
 // Option configures Open. It is the one escape hatch: anything the defaults
@@ -94,6 +131,13 @@ func WithoutDefaultPragmas() Option {
 	return func(c *config) { c.useDefaults = false }
 }
 
+// WithTxLock sets how a writing transaction begins, overriding
+// DefaultTxLock: WithTxLock(TxLockDeferred) restores SQLite's own BEGIN.
+// A dsn that already carries _txlock keeps its own.
+func WithTxLock(l TxLock) Option {
+	return func(c *config) { c.txLock = l }
+}
+
 // WithMaxOpenConns caps the pool. SQLite takes one writer at a time, so a
 // large pool buys nothing for writes and costs contention; it is worth
 // raising only for a read-heavy load under WAL.
@@ -101,7 +145,8 @@ func WithMaxOpenConns(n int) Option {
 	return func(c *config) { c.maxOpen = n }
 }
 
-// Open opens a SQLite database with the pragmas applied to every connection.
+// Open opens a SQLite database with the pragmas applied to every connection,
+// beginning every transaction that is not read-only with DefaultTxLock.
 //
 // dsn is a modernc.org/sqlite DSN: a file path, or a file: URI. Open appends
 // its pragmas as query parameters, so a dsn that already carries _pragma
@@ -111,7 +156,7 @@ func WithMaxOpenConns(n int) Option {
 // open is a permissions or path problem the first statement reports with more
 // context than a ping would.
 func Open(dsn string, opts ...Option) (*sql.DB, error) {
-	cfg := config{useDefaults: true, maxOpen: -1}
+	cfg := config{useDefaults: true, maxOpen: -1, txLock: DefaultTxLock}
 	for _, o := range opts {
 		o(&cfg)
 	}
@@ -139,7 +184,8 @@ func Memory(opts ...Option) (*sql.DB, error) {
 	return Open(":memory:", all...)
 }
 
-// buildDSN appends one _pragma parameter per pragma.
+// buildDSN appends one _pragma parameter per pragma, then the begin mode
+// unless dsn names one.
 //
 // A name is emitted once, with the last value given for it, in the position
 // where it first appeared. Emitting a name twice makes the result depend on
@@ -149,9 +195,6 @@ func buildDSN(dsn string, cfg config) string {
 	pragmas := cfg.pragmas
 	if cfg.useDefaults {
 		pragmas = append(append([]Pragma{}, DefaultPragmas...), cfg.pragmas...)
-	}
-	if len(pragmas) == 0 {
-		return dsn
 	}
 	order := make([]string, 0, len(pragmas))
 	value := make(map[string]string, len(pragmas))
@@ -176,6 +219,12 @@ func buildDSN(dsn string, cfg config) string {
 		b.WriteString("(")
 		b.WriteString(value[name])
 		b.WriteString(")")
+	}
+	if cfg.txLock != "" && !strings.Contains(dsn, txLockParam+"=") {
+		b.WriteString(sep)
+		b.WriteString(txLockParam)
+		b.WriteString("=")
+		b.WriteString(string(cfg.txLock))
 	}
 	return b.String()
 }

@@ -300,9 +300,7 @@ func (p *planner) planMySQLConstraint(c constraintChange) {
 	}
 	p.constraintChanges = append(p.constraintChanges, change{
 		owner: p.o.c.Owner, kind: RowChange, changeKind: c.kind, path: c.path, table: ct.Table().Qualified(p.cfg.Dialect),
-		// A constraint refuses the writes of a release that does not know
-		// it, so it is breaking (Effect's own definition).
-		effect: EffectBreaking, generation: int64(p.o.c.Generation), detail: c.kind.String() + ": " + c.why,
+		effect: c.effect(), generation: int64(p.o.c.Generation), detail: c.kind.String() + ": " + c.why,
 		script: script, check: p.rowsCheck(c),
 	})
 }

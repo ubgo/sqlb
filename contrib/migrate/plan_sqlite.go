@@ -104,7 +104,7 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 	tp := tablePath(t.desc)
 	ct, ok := t.def.(*ddl.CreateTableReady[sqliteddl.Dialect])
 	whole := t
-	carry := p.o.retiredNames(catalog.Key(t.desc.Schema, t.desc.Name))
+	carry := p.o.retiredNames(catalog.Key(t.desc.Schema, t.desc.Name)).relaxing()
 	if st, shared := p.o.shared[catalog.Key(t.desc.Schema, t.desc.Name)]; shared {
 		sct, desc, slive, carried, why := sharedRebuild(st, p.o.label, p.cfg.Dialect)
 		if why != "" {

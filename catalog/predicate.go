@@ -27,7 +27,13 @@ import (
 // temporary view over the table for each predicate inside a savepoint of the
 // caller's transaction, compares the two definitions pg_get_viewdef prints,
 // which is the engine's own canonical text for both, and rolls back to the
-// savepoint; equal is the same predicate and different is a difference.
+// savepoint; equal is the same predicate. One printing is not always the
+// engine's last word: col IN ('a', 'b') on a varchar prints as (col)::text =
+// ANY ((ARRAY['a'::character varying, ...])::text[]), and that text, which is
+// what the database reports for the live predicate, prints with the cast moved
+// onto each value. The live text has then been read twice and the declared one
+// once, so two that differ are compared again with the declared one's printing
+// read a second time; still different is a difference.
 // SQLite keeps the CREATE INDEX text as written and has no canonical form, so
 // there unequal normal forms are a difference. Two spellings of one condition
 // that the normal form does not join, a = 1 against 1 = a, are a difference
@@ -102,7 +108,7 @@ func textStrict(_ schema.Table, declared, live string) (PredicateMatch, string) 
 	return PredicateDifferent, ""
 }
 
-// The names pgCanonical uses. The views exist only inside a savepoint that is
+// The names pgSamePredicate uses. The views exist only inside a savepoint that is
 // always rolled back to, so a name never outlives one comparison.
 const (
 	pgPredicateView      = "sqlb_catalog_predicate_"
@@ -115,26 +121,28 @@ func pgPredicates(ctx context.Context, tx exec.DBTX) PredicateComparer {
 		if normalPredicate(declared) == normalPredicate(live) {
 			return PredicateSame, ""
 		}
-		defs, err := pgCanonical(ctx, tx, t, declared, live)
-		if err != nil {
+		same, err := pgSamePredicate(ctx, tx, t, declared, live)
+		switch {
+		case err != nil:
 			return PredicateNotCompared, err.Error()
-		}
-		if defs[0] == defs[1] {
+		case same:
 			return PredicateSame, ""
 		}
 		return PredicateDifferent, ""
 	}
 }
 
-// pgCanonical returns pg_get_viewdef of SELECT 1 FROM t WHERE p for each
-// predicate, inside a savepoint of tx's transaction that it always rolls back
-// to and releases. The predicate texts are the caller's own description and
-// the database's catalogue, the same trust as the DDL. An error restoring the
+// pgSamePredicate reports whether Postgres prints the declared and the live
+// predicate the same: pg_get_viewdef of SELECT 1 FROM t WHERE p for each, and
+// when they differ, of a view made from the declared one's own definition,
+// inside a savepoint of tx's transaction that it always rolls back to and
+// releases. The predicate texts are the caller's own description and the
+// database's catalogue, the same trust as the DDL. An error restoring the
 // savepoint is returned with the comparison's, since the transaction may then
 // be unusable.
-func pgCanonical(ctx context.Context, tx exec.DBTX, t schema.Table, preds ...string) (_ []string, err error) {
+func pgSamePredicate(ctx context.Context, tx exec.DBTX, t schema.Table, declared, live string) (_ bool, err error) {
 	if _, err := tx.ExecContext(ctx, "SAVEPOINT "+pgPredicateSavepoint); err != nil {
-		return nil, err
+		return false, err
 	}
 	defer func() {
 		_, undo := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+pgPredicateSavepoint)
@@ -143,21 +151,31 @@ func pgCanonical(ctx context.Context, tx exec.DBTX, t schema.Table, preds ...str
 		}
 		err = errors.Join(err, undo)
 	}()
+	views := 0
+	printed := func(query string) (def string, err error) {
+		view := fmt.Sprintf("%s%d", pgPredicateView, views)
+		views++
+		if _, err := tx.ExecContext(ctx, "CREATE TEMP VIEW "+view+" AS "+query); err != nil {
+			return "", err
+		}
+		err = queryOne(ctx, tx, "SELECT pg_get_viewdef('"+view+"'::regclass)", nil, &def)
+		return def, err
+	}
 	from := pgQuote(t.Name)
 	if t.Schema != "" {
 		from = pgQuote(t.Schema) + "." + from
 	}
-	out := make([]string, len(preds))
-	for i, p := range preds {
-		view := fmt.Sprintf("%s%d", pgPredicateView, i)
-		if _, err := tx.ExecContext(ctx, "CREATE TEMP VIEW "+view+" AS SELECT 1 AS one FROM "+from+" WHERE ("+p+")"); err != nil {
-			return nil, err
-		}
-		if err := queryOne(ctx, tx, "SELECT pg_get_viewdef('"+view+"'::regclass)", nil, &out[i]); err != nil {
-			return nil, err
-		}
+	selecting := func(p string) string { return "SELECT 1 AS one FROM " + from + " WHERE (" + p + ")" }
+	d, err := printed(selecting(declared))
+	if err != nil {
+		return false, err
 	}
-	return out, nil
+	l, err := printed(selecting(live))
+	if err != nil || d == l {
+		return err == nil, err
+	}
+	d, err = printed(d)
+	return err == nil && d == l, err
 }
 
 // pgQuote quotes a Postgres identifier.

@@ -38,7 +38,7 @@ func TestRenameInCheck(t *testing.T) {
 		`"size_unit" > 1`:                `"size_unit" > 1`,
 		``:                               ``,
 	} {
-		if got := renameInCheck(text, "size", `wi"de`); got != want {
+		if got := renameInCheck(text, "size", quoteSQLite(`wi"de`)); got != want {
 			t.Errorf("%s became %s, want %s", text, got, want)
 		}
 	}

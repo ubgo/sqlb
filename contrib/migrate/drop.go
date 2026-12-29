@@ -131,7 +131,11 @@ func retiredTargets(owners []owned) []dropTarget {
 	}
 	for i, t := range out {
 		for _, o := range owners {
-			out[i].pending = out[i].pending.and(o.retiredNames(t.key()))
+			names := o.retiredNames(t.key())
+			if o.label == t.owner {
+				names = names.relaxing()
+			}
+			out[i].pending = out[i].pending.and(names)
 		}
 	}
 	return out

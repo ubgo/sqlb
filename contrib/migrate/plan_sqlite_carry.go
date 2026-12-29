@@ -25,7 +25,9 @@ import (
 // Carrying never drops, so a run without Config.AllowDrop keeps every retired
 // object through the rebuild, a check still refusing the rows it refused; the
 // drop phase, planned after it, drops them one at a time, each rebuild
-// carrying the ones still to come. And it never changes what it carries: a
+// carrying the ones still to come. And it changes one thing in what it
+// carries: the owner's own retired column that would refuse an insert leaving
+// it out becomes nullable (plan_retired.go). A
 // check another owner declares with a new predicate is carried with the old
 // one, for that owner's own change to replace.
 //
@@ -39,11 +41,23 @@ import (
 // carries when the declaration it writes lacks them.
 type carriedNames struct {
 	columns, checks []string
+	// relaxed are the carried columns made nullable when they refuse an
+	// insert that leaves them out (needsRelaxing).
+	relaxed []string
+}
+
+// relaxing is n with every column it carries relaxed: what the owner whose
+// change rebuilds the table retired. Another owner's columns are carried as
+// they are, for that owner's own change to relax, so a folded directory
+// reads each owner's columns from its own changes (fold.go's relaxKept).
+func (n carriedNames) relaxing() carriedNames {
+	n.relaxed = n.columns
+	return n
 }
 
 // and is n with more's names after its own.
 func (n carriedNames) and(more carriedNames) carriedNames {
-	return carriedNames{columns: slices.Concat(n.columns, more.columns), checks: slices.Concat(n.checks, more.checks)}
+	return carriedNames{columns: slices.Concat(n.columns, more.columns), checks: slices.Concat(n.checks, more.checks), relaxed: slices.Concat(n.relaxed, more.relaxed)}
 }
 
 // retiredNames are the columns and constraints owner o retired on the table
@@ -66,7 +80,8 @@ func (o owned) retiredNames(key string) carriedNames {
 
 // carryLive adds to the rebuild of a SQLite table, declared by ct and
 // described by desc, every column and check of the live table lt that names
-// lists and the declaration lacks, as lt has it. A check that names a carried
+// lists and the declaration lacks, as lt has it, but for a relaxed column
+// that refuses an insert leaving it out, which becomes nullable. A check that names a carried
 // column is carried with it, listed or not: it stands or goes with its
 // column. One that cannot be restated is left out, for the caller to refuse
 // as lost.
@@ -78,9 +93,11 @@ func carryLive(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, l
 		if !slices.Contains(names.columns, lc.Name) || slices.ContainsFunc(desc.Columns, func(c schema.Column) bool { return c.Name == lc.Name }) {
 			continue
 		}
-		collation, stated := sqliteCollation(lc.Collation), catalog.HasStatedCollation(lc, lt)
-		if lc.Type == "" || slices.Contains(lt.PrimaryKey, lc.Name) || stated && collation == 0 {
+		if sqliteCarryRefusal(lc, lt) != "" {
 			continue
+		}
+		if slices.Contains(names.relaxed, lc.Name) && needsRelaxing(lc) {
+			lc.Nullable = true
 		}
 		sc := schema.Column{Name: lc.Name, Raw: lc.Type, Nullable: lc.Nullable}
 		spec := ddl.Column(sqlb.Col[any](table, lc.Name)).As(ddl.RawType[any](lc.Type))
@@ -94,9 +111,9 @@ func carryLive(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, l
 			spec = spec.DefaultExpr(verbatim[any](sc.Default))
 		}
 		ct = ct.Column(spec)
-		if stated {
+		if catalog.HasStatedCollation(lc, lt) {
 			sc.Collation = lc.Collation
-			ct = ct.Clause(sqliteddl.ColumnCollate(sqlb.Col[string](table, lc.Name), collation))
+			ct = ct.Clause(sqliteddl.ColumnCollate(sqlb.Col[string](table, lc.Name), sqliteCollation(lc.Collation)))
 		}
 		desc.Columns = append(desc.Columns, sc)
 		carried = append(carried, lc.Name)
@@ -114,6 +131,22 @@ func carryLive(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, l
 		desc.Checks = append(desc.Checks, lc)
 	}
 	return ct, desc
+}
+
+// sqliteCarryRefusal is why a SQLite rebuild cannot carry the column lc of lt
+// as the catalogue reads it, empty when it can.
+func sqliteCarryRefusal(lc catalog.Column, lt catalog.Table) string {
+	switch {
+	case lc.Type == "":
+		return "it has no declared type"
+	case slices.Contains(lt.PrimaryKey, lc.Name):
+		return "it is part of the primary key"
+	case catalog.HasStatedCollation(lc, lt) && sqliteCollation(lc.Collation) == 0:
+		return "its collation " + lc.Collation + " is not one of BINARY, NOCASE and RTRIM"
+	case lc.Generated != (schema.Generated{}):
+		return "it is generated"
+	}
+	return ""
 }
 
 // verbatim is an expression written exactly as SQLite's catalogue gave it.
@@ -172,14 +205,14 @@ func quotedNamesIn(text string, columns []schema.Column) bool {
 }
 
 // renameInCheck is the text of a check with every place that names the column
-// from naming to, quoted, instead.
+// from holding to, a quoted name, instead.
 func renameInCheck(text, from, to string) string {
 	var b strings.Builder
 	done := 0
 	for _, n := range sqliteNames(text) {
 		if strings.EqualFold(n.text, from) {
 			b.WriteString(text[done:n.start])
-			b.WriteString(quoteSQLite(to))
+			b.WriteString(to)
 			done = n.end
 		}
 	}

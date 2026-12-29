@@ -35,9 +35,10 @@ import (
 // first and alone, each a change with its ledger row, and then plans the
 // owner again from the catalogue they made: the engine reprints a check or a
 // predicate that names a renamed column with its new name only once it is
-// renamed, which the snapshot planRenames returns cannot know. SQLite keeps
-// both as they were written and RENAME COLUMN writes the new name in place of
-// the old one, which the snapshot does too (renameColumnInTexts).
+// renamed, which the snapshot planRenames returns cannot know. That snapshot
+// writes the new name in place of the old one in both (renameColumnInTexts),
+// which is what SQLite does to the text it keeps, and what a folded directory,
+// planned without a database, needs on every engine.
 //
 // Each rename is breaking: a release from before it still uses the old name,
 // so it refuses to start on the database by default (NewerRefuseBreaking).
@@ -182,9 +183,7 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 				return pg.AlterTable(tr).Action(rename).Build()
 			})
 			renameColumnIn(&lt, from, c)
-			if p.engine == render.DialectSQLite {
-				renameColumnInTexts(&lt, from, c)
-			}
+			renameColumnInTexts(&lt, from, p.cfg.Dialect.QuoteIdent(c))
 		}
 	}
 	hasIndex := func(n string) bool {
@@ -432,8 +431,8 @@ func renameColumnIn(lt *catalog.Table, from, to string) {
 	}
 }
 
-// renameColumnInTexts renames column from to to in every check and partial
-// index's predicate of lt, a clone, as SQLite's RENAME COLUMN rewrites the
+// renameColumnInTexts writes the quoted name to in place of column from in
+// every check and partial index's predicate of lt, a clone, as SQLite's RENAME COLUMN rewrites the
 // text it keeps of each. Without it a check whose text still named the old
 // column would be planned as a changed one, and could not be carried through
 // a rebuild that no longer has the column (plan_sqlite_carry.go).

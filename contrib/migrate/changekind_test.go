@@ -58,8 +58,16 @@ func TestChangeKinds_MapToThemselves(t *testing.T) {
 	if len(changeClasses) != len(kinds) || len(changeEngines) != len(kinds) {
 		t.Errorf("changeClasses has %d kinds and changeEngines %d; the set has %d", len(changeClasses), len(changeEngines), len(kinds))
 	}
-	if got := ChangeKind(0).String(); got != "unknown change kind" {
+	if got := ChangeKind(0).String(); got != "authored" {
 		t.Errorf("the zero kind is %q", got)
+	}
+	if got := ChangeKind(255).String(); got != "unknown change kind" {
+		t.Errorf("a kind outside the set is %q", got)
+	}
+	for k, n := range changeKindNames {
+		if n == zeroKindName {
+			t.Errorf("%d is named %q, the zero kind's name", k, n)
+		}
 	}
 }
 
