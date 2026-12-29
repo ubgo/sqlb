@@ -85,6 +85,20 @@ type constraintChange struct {
 	// are read against.
 	fk    *schema.ForeignKey
 	check *schema.Check
+	// widens is a replaced check whose declared predicate accepts every
+	// value the recorded one does (checkWidens): it refuses nothing a
+	// release from before it writes, so the change is additive.
+	widens bool
+}
+
+// effect is the effect of c's change when its constraint is enforced: a
+// constraint refuses the writes of a release that does not know it, so it is
+// breaking (Effect's own definition), unless it is a check that only widens.
+func (c constraintChange) effect() Effect {
+	if c.widens {
+		return EffectAdditive
+	}
+	return EffectBreaking
 }
 
 // planConstraint plans one constraint change, or refuses it: with the reason
@@ -102,7 +116,7 @@ func (p *planner) planConstraint(c constraintChange) {
 	}
 	switch p.engine {
 	case render.DialectSQLite:
-		p.needRebuild(c.kind, c.path, c.why, EffectBreaking, p.rowsCheck(c))
+		p.needRebuild(c.kind, c.path, c.why, c.effect(), p.rowsCheck(c))
 		return
 	case render.DialectMySQL:
 		p.planMySQLConstraint(c)
@@ -129,7 +143,7 @@ func (p *planner) planConstraint(c constraintChange) {
 		clauses = append(clauses, pg.AddConstraintNotValid(pc.clause))
 		// An enforced constraint refuses the writes of a release that does
 		// not know it, so it is breaking (Effect's own definition).
-		ch.effect, ch.check = EffectBreaking, p.rowsCheck(c)
+		ch.effect, ch.check = c.effect(), p.rowsCheck(c)
 		ch.detail = c.kind.String() + ", NOT VALID, validated by the next change: " + c.why
 	} else {
 		clauses = append(clauses, pg.AddConstraint(pc.clause))
