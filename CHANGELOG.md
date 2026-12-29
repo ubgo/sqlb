@@ -4,6 +4,10 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+### Fixed
+
+- **contrib/migrate: a `RenameIndex` hint for an index whose key holds an expression is accepted.** Use case: a library renames a table that has a case-insensitive unique key, a unique index over `lower(name)`, and renames the index with it. The planner already renamed such an index, which it holds by name, but the hint check looked only at the indexes a table describes, so it refused the hint with `renames index ..., which table ... does not declare` and the owner's whole plan failed. The hint is now found under the index's own word, and lint's file check knows it too. `TestChangeRenameIndex_SQLite_ExpressionKey` renames a table and its `lower()` index together.
+
 ## [contrib/vet/cmd/sqlb 0.1.9] - 2026-12-17
 
 ### Changed
