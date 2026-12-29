@@ -4,6 +4,8 @@ All notable changes to `github.com/ubgo/sqlb/contrib/driver-sqlite` are document
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-29
+
 ### Changed
 
 - `Open` begins every transaction that is not read-only `BEGIN IMMEDIATE` (`DefaultTxLock`, the driver's `_txlock` parameter), so concurrent read-then-write transactions queue under the busy timeout instead of failing `SQLITE_BUSY`; `WithTxLock(TxLockDeferred)` restores SQLite's own `BEGIN`. A hundred goroutines buying ten seats on a file now sell ten, refuse ninety and fail none busy; deferred, 96 to 98 failed busy.
@@ -12,6 +14,10 @@ All notable changes to `github.com/ubgo/sqlb/contrib/driver-sqlite` are document
 ### Added
 
 - `TxLock`, `TxLockImmediate`, `TxLockDeferred`, `TxLockExclusive`, `DefaultTxLock` and `WithTxLock`.
+
+## [0.1.0] - 2026-10-11
+
+### Added
 
 - `Open` and `Memory`, which open a SQLite database with the pragmas a library-owned schema needs: WAL, a busy timeout, foreign key enforcement and `synchronous=NORMAL`.
 - `WithPragma`, `WithoutDefaultPragmas` and `WithMaxOpenConns`.
