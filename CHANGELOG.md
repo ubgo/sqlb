@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/vet/cmd/sqlb 0.1.10] - 2026-12-29
+
+### Changed
+
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.21** (it required v0.1.20), so `go install` builds the command from the versions this repository releases and `task cli:pins` holds. The root's change is `catalog.PredicatesOn`, which reads a set of values on a `varchar` column as one predicate.
+
 ## [contrib/migrate 0.1.40] - 2026-12-29
 
 ### Changed
