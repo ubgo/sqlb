@@ -56,13 +56,21 @@ db, err := driversqlite.Memory()
 | Pragma | Value | What it fixes |
 |---|---|---|
 | `journal_mode` | `WAL` | readers run while a writer commits |
-| `busy_timeout` | `5000` | a contended write waits up to five seconds instead of failing at once |
+| `busy_timeout` | `30000` | a contended write waits up to thirty seconds instead of failing at once |
 | `foreign_keys` | `ON` | the constraints the schema declares are enforced |
 | `synchronous` | `NORMAL` | the documented companion of WAL: durable against a process crash |
 
 They are applied through the DSN, not through an `Exec`. SQLite scopes most pragmas to a connection, so setting one with a bare `Exec` configures whichever pooled connection happened to serve it and leaves the others alone. In the DSN they hold for every connection the pool opens, including the ones it opens later. `TestPragmas_AppliedToEveryConnection` is what proves it.
 
-`busy_timeout` does not cover every contended write, and two refusals escape it at once, both measured with two handles on one file. A deferred transaction whose first statement reads holds a read lock, and SQLite refuses its upgrade to a write while another connection writes, without consulting the timeout; begin a transaction that will write with `BEGIN IMMEDIATE` on a pinned `*sql.Conn` instead. And on a file not yet in WAL mode, the `journal_mode=WAL` this module applies to each new connection fails as busy while another connection is in the file, so opening a connection can fail; a file converted once stays in WAL and stops hitting it. `contrib/migrate`'s ledger handles both itself, which is why two deploys on one file wait for each other there.
+`busy_timeout` alone does not cover every contended write. A deferred transaction whose first statement reads holds a read snapshot, and SQLite refuses its upgrade to a write at once, without consulting the timeout, when another connection committed since. So `Open` also begins every transaction that is not read-only `BEGIN IMMEDIATE` (`DefaultTxLock`, modernc.org/sqlite's `_txlock` DSN parameter), which takes the write lock at `BEGIN`, where the timeout applies, and concurrent writers queue. A transaction begun with `sql.TxOptions{ReadOnly: true}` still begins plainly and runs beside a writer. Measured in `TestTxLock_ConcurrentWritersQueue`: a hundred goroutines, each counting the seats sold and then selling one in one transaction, on a file with the defaults sell exactly ten, ninety find it sold out and none fails busy; under `BEGIN DEFERRED` the same race fails busy for 96 to 98 of them.
+
+The timeout is thirty seconds rather than five because SQLite's busy handler polls rather than queues, so a waiter can miss its turn: the same hundred writers each holding the lock 20ms took over five seconds and failed busy at 5000, and finished in about three at 30000.
+
+```go
+db, err := driversqlite.Open("app.db", driversqlite.WithTxLock(driversqlite.TxLockDeferred)) // SQLite's own BEGIN
+```
+
+The mode is a `driversqlite.TxLock`: `driversqlite.TxLockImmediate`, `driversqlite.TxLockDeferred`, or `driversqlite.TxLockExclusive`, which under WAL is the same as immediate. It is not a pragma, so `WithoutDefaultPragmas` leaves it as it is; `WithTxLock` sets it, and a dsn that already names `_txlock` keeps its own. One refusal still escapes: on a file not yet in WAL mode, the `journal_mode=WAL` this module applies to each new connection fails as busy while another connection is in the file, so opening a connection can fail; a file converted once stays in WAL and stops hitting it. `contrib/migrate`'s ledger handles both itself, which is why two deploys on one file wait for each other there.
 
 Override one, keep the rest:
 
