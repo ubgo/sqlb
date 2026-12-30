@@ -147,9 +147,13 @@ func TestMadeNames_AreWhatTheEngineNamesItself(t *testing.T) {
 // at all on MySQL.
 func TestFoldedSource_RelationsAreTheFoldedTables(t *testing.T) {
 	widgets := schema.Table{Name: "widgets", Columns: []schema.Column{{Name: "id", Type: schema.TypeBigInt}}, PrimaryKey: []string{"id"}, Indexes: []schema.Index{{Name: "widgets_by_id", Columns: []string{"id"}}}}
-	st := State{Owners: []FoldedOwner{{Owner: "acme/widgets", Generation: 1, Tables: []schema.Table{widgets}}}}
+	st := State{tables: map[string]foldedTable{}}
+	for _, s := range defaultSchemas {
+		f := &foldedSource{defaultSchema: s, tables: st.tables}
+		f.settle("acme/widgets", ownedState{tables: []schema.Table{widgets}}, stateHints{}, doubtUndeclared)
+	}
 	ctx := context.Background()
-	f := newFoldedSource(Config{Dialect: pg.Dialect{}}, st)
+	f := newFoldedSource(Config{Dialect: pg.Dialect{}}, st, nil)
 	got, err := f.relations(ctx, []string{"widgets", "public.widgets_by_id", "widgets_pkey", "gadgets"})
 	if err != nil {
 		t.Fatal(err)
@@ -167,11 +171,11 @@ func TestFoldedSource_RelationsAreTheFoldedTables(t *testing.T) {
 			t.Errorf("%s: %+v, want %+v", k, got[k], w)
 		}
 	}
-	lite := newFoldedSource(Config{Dialect: sqliteddl.Dialect{}}, st)
+	lite := newFoldedSource(Config{Dialect: sqliteddl.Dialect{}}, st, nil)
 	if got, _ := lite.relations(ctx, []string{"WIDGETS_BY_ID"}); got["WIDGETS_BY_ID"].Table != "widgets" {
 		t.Errorf("sqlite, another case: %v", got)
 	}
-	my := newFoldedSource(Config{Dialect: mysql.Dialect{}}, st)
+	my := newFoldedSource(Config{Dialect: mysql.Dialect{}}, st, nil)
 	if got, err := my.relations(ctx, []string{"widgets_by_id"}); got != nil || err != nil {
 		t.Errorf("mysql: %v %v", got, err)
 	}

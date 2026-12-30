@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ubgo/sqlb/catalog"
@@ -17,7 +18,9 @@ import (
 // after), under the migration lock. Each operation's transaction also writes
 // the file's row (RowFile), counting the operations done, so a run stopped
 // in the middle of a file resumes after the last one it counts. What runs is
-// the SQL the file stores, never a fresh render.
+// the SQL the file stores, never a fresh render. An operation the ledger
+// records already, because Auto finished what a failed file left, is counted
+// and not run again (alreadyDone).
 
 // UpOptions is what Up may do beyond applying pending files in order.
 type UpOptions struct {
@@ -58,6 +61,12 @@ type fileProgress struct {
 	// says, so a run stopped in the middle of recording it goes on
 	// recording rather than running the rest.
 	recorded bool
+	// noted is true for an operation the ledger already records, which runs
+	// nothing and writes no row but the file's (alreadyDone), at since, where
+	// the last file row is: what Auto wrote after it is still newer than it for
+	// the operations that follow.
+	noted bool
+	since int64
 }
 
 // recordedSuffix ends the detail of a file row recorded without running.
@@ -279,6 +288,83 @@ func (s *session) pendingFiles(ctx context.Context, q execQuerier, dir Directory
 	return nil, fmt.Errorf("%w: it has %s; if they are what the files up to some version make, record those files without running them (UpOptions.Baseline, migrate up --baseline <version>)", ErrNotClean, strings.Join(held, ", "))
 }
 
+// alreadyDone reports whether rows, the ledger's, record operation i of f
+// already, so Up counts it and runs nothing: Auto run after a file stopped in
+// the middle does what is left of the file and writes the rows it would have
+// written, and the operation run again would fail, on a second row of one
+// name or on a column that is there.
+//
+//   - A hand-written migration, a statement, a step and an extension have one
+//     row each, under a name of their own: with the operation's checksum it is
+//     done, whenever it was; with another it is ErrChecksumMismatch, unless the
+//     operation replaces the row.
+//   - A state is done when the owner's newest state row is it, and was written
+//     since Up last wrote a file's row.
+//   - A change is done when such a state is the next the file has for its
+//     owner, since a run writes an owner's state after every change that leads
+//     to it; or when a row since then records the same change of the same
+//     object, by the same statements or, for a drop, whatever they were.
+//
+// since is the sequence of the last file row (lastFileRow), where Up stopped:
+// what is newer, Auto wrote. With none, 0, Up never ran, and only the first
+// rule holds.
+func alreadyDone(f File, i int, rows []AppliedMigration, since int64) (bool, error) {
+	op := f.Ops[i]
+	switch op.Row {
+	case RowMigration, RowStatement, RowStep, RowExtension:
+		want := rowOf(op, 0)
+		for _, r := range rows {
+			switch {
+			case r.Owner != want.Owner || r.Name != want.Name:
+			case op.Row == RowExtension:
+				// Its checksum is the version the database had.
+				return !op.Replaces, nil
+			case r.Checksum == want.Checksum:
+				return true, nil
+			case !op.Replaces:
+				return false, fmt.Errorf("%w: %s/%s is recorded with another checksum than the file's", ErrChecksumMismatch, r.Owner, r.Name)
+			}
+		}
+		return false, nil
+	}
+	if since == 0 {
+		return false, nil
+	}
+	for _, later := range f.Ops[i:] {
+		if later.Row != RowState || later.Owner != op.Owner {
+			continue
+		}
+		var newest AppliedMigration
+		for _, r := range rows {
+			if r.Owner == op.Owner && r.Kind == RowState && r.Seq > max(since, newest.Seq) {
+				newest = r
+			}
+		}
+		if newest.Seq > 0 && newest.Checksum == checksumD1(later.State) {
+			return true, nil
+		}
+		break
+	}
+	if op.Row != RowChange {
+		return false, nil
+	}
+	return slices.ContainsFunc(rows, func(r AppliedMigration) bool {
+		return r.Owner == op.Owner && r.Kind == RowChange && r.Seq > since && strings.HasPrefix(r.Detail, op.Object+": "+op.Kind.String()) &&
+			(dropChangeKinds[op.Kind] || r.Checksum == Checksum(op.SQL))
+	}), nil
+}
+
+// lastFileRow is the highest sequence of a file row of rows, 0 for none.
+func lastFileRow(rows []AppliedMigration) int64 {
+	var seq int64
+	for _, r := range rows {
+		if r.Kind == RowFile {
+			seq = max(seq, r.Seq)
+		}
+	}
+	return seq
+}
+
 // up is Up under the lock: the ledger brought to its shape, then each
 // pending operation, the ledger read again before each one.
 func (s *session) up(ctx context.Context, dir Directory, opt UpOptions, res *UpResult) error {
@@ -304,10 +390,15 @@ func (s *session) up(ctx context.Context, dir Directory, opt UpOptions, res *UpR
 		if err != nil {
 			return fmt.Errorf("migrate: %s operation %d: %w", f.base(), p.from+1, err)
 		}
-		if p.record {
+		since := lastFileRow(rows)
+		noted, err := alreadyDone(f, p.from, rows, since)
+		if err != nil {
+			return fmt.Errorf("migrate: %s operation %d: %w", f.base(), p.from+1, err)
+		}
+		if p.record || noted {
 			c.script, c.check, c.step, c.rebuild = nil, nil, nil, nil
 		}
-		c.file = &fileProgress{version: f.Version, base: f.base(), hash: f.Hash(), done: p.from + 1, total: len(f.Ops), recorded: p.record}
+		c.file = &fileProgress{version: f.Version, base: f.base(), hash: f.Hash(), done: p.from + 1, total: len(f.Ops), recorded: p.record, noted: noted, since: since}
 		out, err := s.runner.apply(ctx, c, fingerprintOf(rows))
 		if err != nil {
 			return fmt.Errorf("migrate: %s operation %d: %w", f.base(), p.from+1, err)
@@ -323,7 +414,7 @@ func (s *session) up(ctx context.Context, dir Directory, opt UpOptions, res *UpR
 				res.Applied = append(res.Applied, f.base())
 			}
 		}
-		if c.kind != RowState && !p.record {
+		if c.kind != RowState && !p.record && !noted {
 			applied := c.export()
 			res.Changes = append(res.Changes, applied)
 			s.report.applied(ctx, applied)

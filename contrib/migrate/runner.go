@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -397,7 +398,9 @@ func (r runner) setLockTimeout(ctx context.Context, q execQuerier, local bool) e
 // (DoneBy), over the text it did not run, and a step's step/<name>/<version>, its
 // checksum the version. An extension's row is extension/<name>, its checksum
 // the version the database has once the change ran, read in the change's
-// transaction, under the owner "app" and with no generation.
+// transaction, under the owner "app" and with no generation. A file's
+// operation the ledger records already writes the file's row alone
+// (alreadyDone).
 func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) error {
 	d := r.ledger.dialect
 	name, sum, detail := changeRowName(seq), Checksum(c.script), c.rowDetail()
@@ -421,6 +424,9 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 		name, sum = extensionRowName(c.name), v
 	}
 	if c.file != nil {
+		if c.file.noted {
+			return r.recordFile(ctx, q, *c.file, cmp.Or(c.file.since, seq))
+		}
 		if err := r.recordFile(ctx, q, *c.file, seq+1); err != nil {
 			return err
 		}

@@ -138,6 +138,8 @@ h1:0b1c...
 
 Every operation writes the row `Auto` writes for the same change: `change/<seq>`, `state/<seq>`, the migration's own name, `statement/<name>`, `step/<name>/<version>`, `extension/<name>`. Each file also has one row of kind `file` under the owner `app`, named `file/<version>`, its checksum the file's hash, its detail `file "<version>_<name>": <k> of <n> operations`. It is written in the transaction of the file's first operation and updated in each later one's, so a run stopped in the middle of a file (a data check refusing, a lock timeout, a crash) resumes after the last operation it counts. A file row is neither a migration row nor a breaking change row, so a release from before versioned mode never judges it.
 
+**A file `Auto` finished.** When an operation fails and a start by `Auto`, not a second `up`, does what is left of the release, the ledger holds the rows of the file's last operations before the file's row counts them. The next `up` counts such an operation and runs nothing: a hand-written migration, a statement or a step whose row is there with the same checksum (with another it is `ErrChecksumMismatch`), a state newer than the file's row, and every change that led to that state. An operation `Auto` did not record runs as written.
+
 `Up` refuses:
 
 - **`ErrChecksumMismatch`**: a recorded file whose hash differs from the compiled one. A file is never edited once applied.
@@ -209,6 +211,8 @@ The engine tests climb six generations (a column added, an index and a check add
 A check of no kind refuses its change with `ErrUnknownDataCheck` rather than letting it run unchecked.
 
 **`migrate.State`** is what `Fold` reads: `Files`, the number folded, and `Owners`, each a `migrate.FoldedOwner` with its `Owner`, `Generation`, the `Tables` it declares, the tables it `Extends` (only its columns and indexes) and its state's `Encoding`.
+
+The fold holds each table once with every object of it, whoever declares it. A column, index or constraint another owner takes over, renames, retires or drops is that one object, so the owner of a table may retire a column an extension no longer in the run had added, and give one of its own to an extension, by files as by `Auto`. An object its owner stopped declaring without retiring it counts as there when a contribution of the run says anything about it.
 
 **Errors**: `ErrOutOfOrder`, `ErrNotClean` and `ErrChecksumMismatch` from `Up`; `ErrColumnDrifted` from a change whose column was changed outside the files; `ErrBadDirectory` for a directory that is not as `Diff` writes one (a version or name of the wrong shape, files out of order or of another engine, a file with no operations, a state operation that does not read back, a sum that does not match); `ErrRendersDifferently` from `CheckFiles`; `ErrPending` from `CheckFiles` and from `Up`'s final check.
 
