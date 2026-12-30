@@ -203,8 +203,12 @@ type LedgerConfig struct {
 	// on SQLite is refused before anything is read.
 	Schema string
 	// Lock is the ledger's lock, as NewLock builds it; a zero Name is the
-	// table's name (on MySQL with no Schema, qualified by the connection's
-	// database as MySQLNamedLock.PerDatabase says), and a zero Kind is
+	// table's name, qualified by Schema or, with none, by where the
+	// connection puts the table: on Postgres the connection's schema
+	// (current_schema()), so tenants with a schema each never wait for each
+	// other, with the bare name taken beside it, shared, to exclude the
+	// releases up to v0.1.40, which take it alone; on MySQL the connection's
+	// database, as MySQLNamedLock.PerDatabase says. A zero Kind is
 	// LockTransaction. A Name given is taken as it is.
 	Lock LockConfig
 }
@@ -437,10 +441,11 @@ func open(ctx context.Context, db *sql.DB, cfg Config, cs []Contribution) (*sess
 	if err != nil {
 		return nil, err
 	}
-	conn, err := s.ledger.pinConn(ctx, db)
+	l, conn, err := s.ledger.runConn(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("migrate: a connection for the run: %w", err)
 	}
+	s.ledger = l
 	s.conn, s.runner = conn, newRunner(s.ledger, conn, cfg)
 	return s, nil
 }
@@ -538,6 +543,7 @@ func (cfg Config) ledger() (Ledger, error) {
 		return Ledger{}, err
 	}
 	l.table.Schema = schemaName
+	l.lockInSchema = cfg.lockFollowsSchema(lock)
 	if cfg.Clock != nil {
 		l = l.WithClock(cfg.Clock)
 	}

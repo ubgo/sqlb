@@ -71,6 +71,8 @@ type runner struct {
 	direct *sql.DB
 	// lockTimeout is Config.LockTimeout, or DefaultLockTimeout.
 	lockTimeout time.Duration
+	// lockWait is LedgerConfig.Lock's Wait, for the extensions' lock.
+	lockWait time.Duration
 	// appliedBy is the program writing the rows, for their applied_by
 	// column; empty writes NULL.
 	appliedBy string
@@ -82,7 +84,7 @@ func newRunner(l Ledger, conn *sql.Conn, cfg Config) runner {
 	if timeout <= 0 {
 		timeout = DefaultLockTimeout
 	}
-	return runner{ledger: l, conn: conn, direct: cfg.Direct, lockTimeout: timeout, appliedBy: programName()}
+	return runner{ledger: l, conn: conn, direct: cfg.Direct, lockTimeout: timeout, lockWait: cfg.Ledger.Lock.Wait, appliedBy: programName()}
 }
 
 // programName is the running program's module path and version, what a row's
@@ -138,7 +140,7 @@ func (r runner) apply(ctx context.Context, c change, planned fingerprint) (outco
 func (r runner) applyInTx(ctx context.Context, c change, planned fingerprint) (outcome, error) {
 	var tx txn
 	var err error
-	if tl, ok := r.ledger.lock.(TxLocker); ok {
+	if tl := r.txLocker(c); tl != nil {
 		tx, err = r.ledger.lockedTx(ctx, r.conn, tl)
 	} else {
 		tx, err = r.ledger.beginner()(ctx, r.conn)
@@ -171,6 +173,13 @@ func (r runner) inTx(ctx context.Context, tx txn, c change, planned fingerprint)
 	}
 	if now != planned {
 		return replan, nil
+	}
+	if c.moved != nil {
+		if moved, err := c.moved(ctx, tx); err != nil {
+			return 0, err
+		} else if moved {
+			return replan, nil
+		}
 	}
 	if r.isPostgres() {
 		if err := r.setLockTimeout(ctx, tx, true); err != nil {

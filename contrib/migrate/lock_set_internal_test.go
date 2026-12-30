@@ -151,3 +151,50 @@ func TestLockSet_OrderAndRelease(t *testing.T) {
 		t.Errorf("a held second lock: %v, want %v", log, want)
 	}
 }
+
+// TestConfigLedger_LockFollowsTheSchema pins when the default Postgres lock
+// is named by the connection's schema: with no Schema, no Name and no Locker,
+// unless a legacy ledger is locked by the bare table name, which is then
+// taken exclusively as it always was; and what the lock becomes, the legacy
+// locks after it unchanged.
+func TestConfigLedger_LockFollowsTheSchema(t *testing.T) {
+	bare := LockConfig{Name: DefaultLedgerTable}
+	for name, c := range map[string]struct {
+		cfg  Config
+		want bool
+	}{
+		"default":           {Config{Dialect: pg.Dialect{}}, true},
+		"session":           {Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Lock: LockConfig{Kind: LockSession}}}, true},
+		"another table":     {Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Table: "acme_ledger"}, Legacy: []LegacyLedger{{Lock: bare}}}, true},
+		"a legacy lock":     {Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Lock: LockConfig{Name: "shop_migrate"}}, {}}}, true},
+		"the legacy's own":  {Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Lock: bare}}}, false},
+		"a schema":          {Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Schema: "acme"}}, false},
+		"a name":            {Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Lock: bare}}, false},
+		"a lock of its own": {Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Lock: LockConfig{Locker: PostgresXactLock{Key: 1}}}}, false},
+		"no lock":           {Config{Dialect: pg.Dialect{}, Ledger: LedgerConfig{Lock: LockConfig{Kind: LockNone}}}, false},
+		"MySQL":             {Config{Dialect: mysql.Dialect{}}, false},
+		"SQLite":            {Config{Dialect: sqliteddl.Dialect{}}, false},
+	} {
+		l, err := c.cfg.ledger()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if l.lockInSchema != c.want {
+			t.Errorf("%s: named by the schema %t, want %t", name, l.lockInSchema, c.want)
+		}
+	}
+	keys := pgSchemaKeys{own: 7, table: 1, wait: time.Second}
+	xact, session, legacy := PostgresXactLock{Key: 1, Wait: time.Second}, PostgresAdvisoryLock{Key: 1, Wait: time.Second}, PostgresXactLock{Key: 2}
+	if got := inSchema(xact, 7); got != (pgSchemaXactLock{keys}) {
+		t.Errorf("the transaction lock: %#v", got)
+	}
+	if got := inSchema(session, 7); got != (pgSchemaLock{keys}) {
+		t.Errorf("the session lock: %#v", got)
+	}
+	if got, ok := inSchema(txLockSet{lockSet{xact, legacy}}, 7).(txLockSet); !ok || !slices.Equal(got.lockSet, lockSet{pgSchemaXactLock{keys}, legacy}) || got.TxWait() != time.Second {
+		t.Errorf("with a legacy lock: %#v", got)
+	}
+	if got, ok := inSchema(lockSet{xact, session}, 7).(lockSet); !ok || !slices.Equal(got, lockSet{pgSchemaXactLock{keys}, session}) {
+		t.Errorf("with a legacy session lock: %#v", got)
+	}
+}

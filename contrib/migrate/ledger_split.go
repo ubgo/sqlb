@@ -91,7 +91,7 @@ func SplitLedger(ctx context.Context, db *sql.DB, cfg Config, from ...string) ([
 		}
 		return exportSplit(ss), nil
 	}
-	conn, err := l.pinConn(ctx, db)
+	l, conn, err := l.runConn(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("migrate: a connection for the split: %w", err)
 	}
@@ -308,7 +308,7 @@ func DropLedgerSource(ctx context.Context, db *sql.DB, cfg Config, table string)
 	if cfg.DryRun {
 		return l.judgeDrop(ctx, db, entries, table)
 	}
-	conn, err := l.pinConn(ctx, db)
+	l, conn, err := l.runConn(ctx, db)
 	if err != nil {
 		return SourceLedger{}, fmt.Errorf("migrate: a connection to drop %s: %w", table, err)
 	}

@@ -1,9 +1,11 @@
 package migrate
 
 import (
+	"context"
 	"errors"
 	"time"
 
+	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
 )
 
@@ -82,6 +84,12 @@ type change struct {
 	// that every view still prepares: what a versioned file records in
 	// place of the function.
 	checkViews bool
+	// moved, when set, reports, under the change's locks, that the database
+	// already is what the change would make it though the ledger stands where
+	// the plan read it: an extension, which the database has one of and a run
+	// on another ledger may have created or dropped since. The runner then
+	// changes nothing and the owner is planned again.
+	moved func(ctx context.Context, q sqlb.DBTX) (bool, error)
 	// replaces is true for an OnChange statement that ran before and runs
 	// again, and for an extension created before and dropped since: its row
 	// exists, and is updated rather than inserted, since the row is named by

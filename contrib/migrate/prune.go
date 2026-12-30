@@ -556,6 +556,7 @@ func (s *session) extensionDrops(rows []AppliedMigration, live map[string]catalo
 		out = append(out, change{
 			owner: appOwner, kind: RowChange, changeKind: ChangeDropExtension, path: extensionPath(name),
 			effect: EffectBreaking, detail: ChangeDropExtension.String() + ", pruned; version " + live[name].Version, script: script,
+			moved: extensionIs(name, false),
 		})
 	}
 	return out, nil
