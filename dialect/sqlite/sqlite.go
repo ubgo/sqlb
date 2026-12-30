@@ -33,3 +33,7 @@ func (Dialect) SupportsReturning() bool { return true }
 //
 // SQLite has no default escape character, so the clause is not optional: a pattern escaped with backslashes matches nothing without it.
 func (Dialect) SupportsLikeEscape() bool { return true }
+
+// NoLimit is -1: SQLite has OFFSET only after a LIMIT, and reads a negative
+// one as no limit. See render.OffsetAfterLimit.
+func (Dialect) NoLimit() string { return "-1" }

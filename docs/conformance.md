@@ -18,7 +18,7 @@ Rendering SQL and executing it are two different claims. The builder's own tests
 | `update` | the update builder writes, and only where the predicate says |
 | `delete` | the delete builder removes, and only where the predicate says |
 | `join_group` | a join with an aggregate and GROUP BY scans both sides |
-| `limit_offset` | LIMIT and OFFSET are bound parameters and page correctly |
+| `limit_offset` | LIMIT and OFFSET are bound parameters and page correctly, and an OFFSET alone skips rows |
 | `search_escapes` | `Contains`, `StartsWith` and `EndsWith` match a value's `%`, `_`, `!` and backslash as themselves |
 | `set_ops` | `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` return the rows each promises |
 | `cte` | `WITH` and `WITH RECURSIVE` run, the recursive one counting to a bound |
