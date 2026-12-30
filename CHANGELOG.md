@@ -4,9 +4,15 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.41] - 2026-12-30
+
 ### Added
 
 - **`contrib/migrate`: `ChangeAlterGenerated`, a generated column's changed expression.** Use case: a release computes a search column from two fields where it had one. The change was passed over in silence on every engine, so reads went on returning the old value. It is `ALTER COLUMN ... SET EXPRESSION` on Postgres 17 and later (an older server refuses it), `MODIFY COLUMN` on MySQL and the table's rebuild on SQLite, which also makes a stored column virtual and back. Postgres and MySQL still refuse that, and a column is never turned from ordinary to generated or back, which SQLite passed in silence and now refuses too. `TestChangeAlterGenerated_*`, `TestGenerated_StorageChanges`, `TestGenerated_BecomesOrdinary`.
+
+### Changed
+
+- **`contrib/migrate` requires the root v0.1.22**, whose `catalog` lists generated columns and `UNIQUE` constraints and whose indexes say what they let one row hold (`ddl.UniqueKey`).
 
 ### Fixed
 
