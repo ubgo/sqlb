@@ -92,8 +92,8 @@ func (p *planner) needRebuild(k ChangeKind, path, what string, effect Effect, ch
 // changesAt and constraintsAt are folded into one rebuild change with it, as
 // the top of this file says; with none, the plain changes stay as planned.
 func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, constraintsAt int) {
-	diffs, collations := p.rebuild, p.rebuildCollations
-	p.rebuild, p.rebuildCollations = nil, nil
+	diffs, collations, replaced := p.rebuild, p.rebuildCollations, p.replacedKeys
+	p.rebuild, p.rebuildCollations, p.replacedKeys = nil, nil, nil
 	if len(diffs) == 0 {
 		return
 	}
@@ -121,7 +121,7 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 		return
 	}
 	ct, whole.desc = carryLive(ct, whole.desc, lt, carry)
-	if lost := p.rebuildLoses(whole, lt, collations); len(lost) > 0 {
+	if lost := p.rebuildLoses(whole, lt, collations, replaced); len(lost) > 0 {
 		p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt from its declaration, which would drop what no definition declares: %s; declare it, or drop it first", rebuildWhat(diffs), strings.Join(lost, ", ")), nil)
 		return
 	}
@@ -130,7 +130,7 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 		p.refuse(tp, fmt.Sprintf("%s: the rebuild does not build: %v", rebuildWhat(diffs), err), nil)
 		return
 	}
-	p.addRebuild(t, ct, whole.desc, diffs, script, nil, collations)
+	p.addRebuild(t, ct, whole.desc, lt, diffs, script, replaced, collations)
 }
 
 // rebuildCollationChecks is a CheckCollation for every column a rebuild of
@@ -160,9 +160,9 @@ func rebuildCollationChecks(desc schema.Table, changing map[string]collationChan
 
 // addRebuild appends the rebuild change of t making diffs, with script its
 // statements, restated the table it writes (every owner's declaration of a
-// shared one) and loses the columns it drops on purpose: one difference names
-// its own object, several the table.
-func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Dialect], restated schema.Table, diffs []rebuildDifference, script ddl.Script, loses []string, collations map[string]collationChange) {
+// shared one), lt the live one and replaced the keys and indexes it leaves out: one difference
+// names its own object, several the table.
+func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Dialect], restated schema.Table, lt catalog.Table, diffs []rebuildDifference, script ddl.Script, replaced []string, collations map[string]collationChange) {
 	path := tablePath(t.desc)
 	if len(diffs) == 1 {
 		path = diffs[0].path
@@ -175,10 +175,7 @@ func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Di
 		owner: p.o.c.Owner, kind: RowChange, changeKind: foldedKind(kinds...), path: path, table: ct.Table().Qualified(p.cfg.Dialect),
 		effect: EffectAdditive, generation: int64(p.o.c.Generation), script: script, rewrites: true,
 		detail:  "rebuilds the table from its declaration: " + rebuildWhat(diffs),
-		rebuild: &rebuildSpec{table: ct.Table().Name, loses: loses},
-	}
-	for _, ix := range ct.CarriedIndexes() {
-		ch.rebuild.declaredIndexes = append(ch.rebuild.declaredIndexes, ix.IndexName())
+		rebuild: &rebuildSpec{table: ct.Table().Name, declaredIndexes: append(rebuiltIndexes(ct, restated, lt), replaced...)},
 	}
 	constraint := false
 	for _, d := range diffs {
@@ -199,6 +196,22 @@ func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Di
 	p.changes = append(p.changes, ch)
 }
 
+// rebuiltIndexes is every index name a rebuild into ct, described by desc,
+// makes the object of: the indexes ct carries, and an index of the live table
+// lt with the name of a UNIQUE constraint, which is the same key.
+func rebuiltIndexes(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, lt catalog.Table) []string {
+	var out []string
+	for _, ix := range ct.CarriedIndexes() {
+		out = append(out, ix.IndexName())
+	}
+	for _, ix := range desc.Indexes {
+		if ix.Name != "" && !slices.Contains(out, ix.Name) && liveIndexNamed(lt, ix.Name) {
+			out = append(out, ix.Name)
+		}
+	}
+	return out
+}
+
 // rebuildWhat is the differences a rebuild makes, for its detail and a
 // refusal: each kind with its object's path and what differs.
 func rebuildWhat(diffs []rebuildDifference) string {
@@ -212,8 +225,8 @@ func rebuildWhat(diffs []rebuildDifference) string {
 // rebuildLoses is what a rebuild of t from its declaration would drop from
 // the live table lt that no definition declares, for a message, sorted (a
 // check a rename hint gives the declared one's old name is renamed, not
-// lost).
-func (p *planner) rebuildLoses(t ownedTable, lt catalog.Table, changing map[string]collationChange) []string {
+// lost, nor is a UNIQUE constraint the rebuild replaces, in replaced).
+func (p *planner) rebuildLoses(t ownedTable, lt catalog.Table, changing map[string]collationChange, replaced []string) []string {
 	renamed := map[string]bool{}
 	for _, c := range t.desc.Checks {
 		for _, old := range p.h.renamedFrom[tablePath(t.desc)+" check "+quote(c.Name)] {
@@ -225,6 +238,7 @@ func (p *planner) rebuildLoses(t ownedTable, lt catalog.Table, changing map[stri
 		_, changed := changing[l.name]
 		switch {
 		case l.kind == lostCheck && renamed[l.name]:
+		case l.kind == lostUnique && l.only(replaced...):
 		case l.kind == lostCollation && changed:
 			// The definition removed the collation it declared, which
 			// is the change the rebuild makes.
@@ -253,6 +267,9 @@ const (
 type lostObject struct {
 	kind       lostKind
 	name, text string
+	// names are the UNIQUE constraints on one key that go with it, empty for
+	// one that has no name.
+	names []string
 	// columns are the columns a foreign key or UNIQUE constraint is on.
 	columns []string
 	// expr is a check's text.
@@ -265,6 +282,12 @@ type lostObject struct {
 // with this one.
 func (l lostObject) uses(column string) bool {
 	return slices.Contains(l.columns, column) || l.kind == lostCheck && checkNames(l.expr, column)
+}
+
+// only reports whether every constraint lost with a unique key is one of
+// names, and there is one.
+func (l lostObject) only(names ...string) bool {
+	return len(l.names) > 0 && !slices.ContainsFunc(l.names, func(n string) bool { return n == "" || !slices.Contains(names, n) })
 }
 
 // undeclaredInRebuild is every column, check, foreign key and UNIQUE
@@ -294,17 +317,31 @@ func undeclaredInRebuild(desc schema.Table, lt catalog.Table, defaultSchema stri
 		if !slices.ContainsFunc(desc.ForeignKeys, func(fk schema.ForeignKey) bool {
 			return slices.Equal(fk.Columns, g.Columns) && catalog.SameReference(fk.RefTable, g.RefTable, defaultSchema)
 		}) {
-			out = append(out, lostObject{kind: lostForeignKey, text: fmt.Sprintf("a foreign key %s to %s", cols(g.Columns), g.RefTable), columns: g.Columns})
+			out = append(out, lostObject{kind: lostForeignKey, name: g.Name, text: fmt.Sprintf("a foreign key %s to %s", cols(g.Columns), g.RefTable), columns: g.Columns})
 		}
 	}
 	for _, li := range lt.Indexes {
 		if isSQLiteAutoIndex(li.Name) && !slices.ContainsFunc(desc.Indexes, func(ix schema.Index) bool {
-			return ix.Unique && slices.Equal(ix.Columns, li.Columns)
+			return sameKey(ix, li, lt)
 		}) {
-			out = append(out, lostObject{kind: lostUnique, text: "a UNIQUE constraint on " + cols(li.Columns), columns: li.Columns})
+			l := lostObject{kind: lostUnique, text: "a UNIQUE constraint on " + cols(li.Columns), columns: li.Columns}
+			for _, u := range uniquesOn(lt, li.Name) {
+				l.names = append(l.names, u.Name)
+			}
+			out = append(out, l)
 		}
 	}
 	return out
+}
+
+// sameKey reports whether the declared ix refuses every double the live
+// unique index li of lt does.
+func sameKey(ix, li schema.Index, lt catalog.Table) bool {
+	if !ix.Unique || ix.Where != "" || !slices.Equal(ix.Columns, li.Columns) {
+		return false
+	}
+	d, _ := catalog.KeyCollationDifference(ix.Columns, ix.Collations, li.Collations, lt)
+	return d == nil
 }
 
 // sqliteRebuildScript is the rebuild of the live table lt into its
@@ -375,7 +412,10 @@ func (p *planner) planSQLiteIndex(c indexChange) {
 			carried = ix
 		}
 	}
-	if carried == nil {
+	if carried == nil || c.held != nil {
+		if c.kind == ChangeReplaceIndex {
+			p.replacedKeys = append(p.replacedKeys, c.name)
+		}
 		p.needRebuild(c.kind, c.path, c.why, effect, check)
 		return
 	}
@@ -431,7 +471,7 @@ func renameSQLiteIndex(def Table, from, to string) (ddl.Script, error) {
 // table's foreign key references it, which SQLite would answer by deleting
 // its rows or cascading into the other table's. A column a key, an index,
 // a foreign key or a check uses, which SQLite's DROP COLUMN refuses, and a
-// retired check, which only a CREATE TABLE holds, are dropped by rebuilding
+// retired constraint, which only a CREATE TABLE holds, are dropped by rebuilding
 // the table from its declaration, with the keys, foreign keys and checks on
 // the retired column; it is refused when the owner does not declare the
 // table with sqlite.CreateTable or the rebuild would drop anything else the
@@ -449,7 +489,8 @@ func (t dropTarget) sqliteChange(d render.Dialect, lt catalog.Table) (change, er
 		c.script, err = sqliteddl.DropTable(t.table).Build()
 		c.check = notReferenced(t.table.Name)
 		c.step, c.checkViews = viewsPrepare, true
-	case t.kind == ChangeDropIndex:
+	case (t.kind == ChangeDropIndex || t.kind == ChangeDropConstraint) && liveIndexNamed(lt, t.name):
+		// A unique index retired as a constraint is an index all the same.
 		c.script, err = sqliteddl.DropIndex(sqliteddl.Index{Schema: t.table.Schema, Name: t.name}).Build()
 	case t.kind == ChangeDropColumn && !columnInUse(lt, t.name):
 		c.script, err = sqliteddl.AlterTable(t.table).Action(ddl.DropColumn(sqlb.Col[any](t.table, t.name))).Build()
@@ -497,7 +538,8 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 		case t.kind == ChangeDropColumn && l.kind != lostColumn && !(l.kind == lostCheck && slices.Contains(declared, l.name)) && l.uses(t.name):
 			// A key, foreign key or check on the retired column goes with
 			// it, as SQLite's own DROP COLUMN would have it go.
-		case t.kind == ChangeDropConstraint && l.kind == lostCheck && l.name == t.name:
+		case t.kind == ChangeDropConstraint && (l.kind == lostCheck || l.kind == lostForeignKey) && l.name == t.name:
+		case (t.kind == ChangeDropConstraint || t.kind == ChangeDropIndex) && l.kind == lostUnique && l.only(t.name):
 		default:
 			lost = append(lost, l.text)
 		}
@@ -517,9 +559,7 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 	if t.kind == ChangeDropColumn {
 		c.rebuild.loses = []string{t.name}
 	}
-	for _, ix := range ct.CarriedIndexes() {
-		c.rebuild.declaredIndexes = append(c.rebuild.declaredIndexes, ix.IndexName())
-	}
+	c.rebuild.declaredIndexes = rebuiltIndexes(ct, desc, lt)
 	return c, nil
 }
 

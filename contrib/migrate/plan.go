@@ -44,6 +44,9 @@ func (p *planner) createTable(t ownedTable) {
 		owner: p.o.c.Owner, kind: RowChange, changeKind: ChangeCreateTable, path: tp,
 		effect: EffectAdditive, generation: int64(p.o.c.Generation), detail: detail, script: script,
 	})
+	for _, ix := range p.saidTwice(t) {
+		p.planIndex(indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, desc: &ix, path: indexPath(tp, ix), why: "Postgres makes one of the constraints on the same key in a CREATE TABLE"})
+	}
 }
 
 // addColumn plans the addition of a declared column a table does not have. A

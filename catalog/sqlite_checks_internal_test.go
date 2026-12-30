@@ -32,6 +32,49 @@ func TestSQLiteChecks_ReadsTheElementListOnly(t *testing.T) {
 	}
 }
 
+// TestSQLiteUniques_ReadsTheElementListOnly reads the UNIQUE constraints of
+// CREATE TABLE texts written the ways SQLite keeps them: a table's and a
+// column's, named and not, with a conflict action, a collation in a key part,
+// without the comma SQLite does not ask for between two constraints, and the
+// word UNIQUE where it is a name, a string or a comment.
+func TestSQLiteUniques_ReadsTheElementListOnly(t *testing.T) {
+	cases := []struct {
+		name, create string
+		want         []UniqueConstraint
+	}{
+		{"none", `CREATE TABLE "w" ("id" INTEGER NOT NULL, PRIMARY KEY ("id"))`, nil},
+		{"table's", `CREATE TABLE "w" ("a" TEXT, "b" TEXT, CONSTRAINT "w_ab" UNIQUE ("a", "b"), UNIQUE ("b" COLLATE NOCASE DESC) ON CONFLICT ignore)`,
+			[]UniqueConstraint{{Name: "w_ab", Columns: []string{"a", "b"}}, {Columns: []string{"b"}, Conflict: "IGNORE"}}},
+		{"column's", "CREATE TABLE w ([a b] TEXT CONSTRAINT a_u UNIQUE ON CONFLICT REPLACE NOT NULL, c INT DEFAULT 1 unique)",
+			[]UniqueConstraint{{Name: "a_u", Columns: []string{"a b"}, Conflict: "REPLACE"}, {Columns: []string{"c"}}}},
+		{"no comma between", `CREATE TABLE w (a, b, CONSTRAINT x UNIQUE (a) CONSTRAINT "y""z" UNIQUE (b))`,
+			[]UniqueConstraint{{Name: "x", Columns: []string{"a"}}, {Name: `y"z`, Columns: []string{"b"}}}},
+		{"not one", "CREATE TABLE w (\"UNIQUE\" TEXT DEFAULT 'UNIQUE (a)' CHECK (a <> 'UNIQUE') -- UNIQUE (a)\n)", nil},
+		{"no element list", ``, nil},
+	}
+	for _, c := range cases {
+		if got := sqliteUniques(c.create); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: got %#v, want %#v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestSQLiteForeignKeyNames_ReadsTheElementListOnly reads the names of the
+// foreign keys of a CREATE TABLE, a table's and a column's, named and not, in
+// the order written, and none from a name, a string or a comment.
+func TestSQLiteForeignKeyNames_ReadsTheElementListOnly(t *testing.T) {
+	for create, want := range map[string][]string{
+		`CREATE TABLE "o" ("a" INT, "b" INT, CONSTRAINT "o_a" FOREIGN KEY ("a") REFERENCES "w" ("id") ON DELETE CASCADE, FOREIGN KEY (b) REFERENCES w)`: {"o_a", ""},
+		"CREATE TABLE o ([a b] INT CONSTRAINT [x y] REFERENCES w (id) NOT NULL, c INT CONSTRAINT c_ok CHECK (c > 0) references w)":                      {"x y", ""},
+		"CREATE TABLE o (\"REFERENCES\" TEXT DEFAULT 'REFERENCES w' -- REFERENCES w\n)":                                                                 nil,
+		``: nil,
+	} {
+		if got := sqliteForeignKeyNames(create); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: got %q, want %q", create, got, want)
+		}
+	}
+}
+
 // TestSQLiteCollations_ReadsEachColumnsOwn reads the collations of CREATE
 // TABLE texts written the ways SQLite keeps them: a COLLATE on a column with
 // a quoted or a bare name, after other constraints and a named CONSTRAINT,

@@ -135,6 +135,10 @@ type planner struct {
 	// rebuild is every difference of the SQLite table being compared that
 	// only a rebuild makes (plan_sqlite.go).
 	rebuild []rebuildDifference
+	// replacedKeys are the unique keys and indexes of the SQLite table being
+	// compared, by name, that a difference of rebuild replaces or renames, so
+	// the rebuild leaves them out.
+	replacedKeys []string
 	// tableBeingCompared is the declared table compareTable is comparing.
 	tableBeingCompared schema.Table
 	// modify is every difference of the MySQL column being compared that
@@ -624,71 +628,98 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		matched[tmp] = true
 		return tmp
 	}
-	// The index an engine named for a unique key, matched by its columns:
-	// SQLite names no unique constraint and reports the index behind a named
-	// one as sqlite_autoindex_<table>_<n>; MySQL names an unnamed key after
-	// its first column, numbered _2, _3 when that is taken.
+	// MySQL names an unnamed key after its first column, numbered _2, _3
+	// when that is taken, so such a one is matched by its columns.
 	autoIndexFor := func(ix schema.Index) (string, bool) {
-		var engineNamed func(string) bool
-		switch {
-		case !ix.Unique:
-			return "", false
-		case p.engine == render.DialectSQLite:
-			engineNamed = isSQLiteAutoIndex
-		case p.engine == render.DialectMySQL && ix.Name == "":
-			engineNamed = func(name string) bool { return isMySQLKeyName(name, ix.Columns[0]) }
-		default:
+		if !ix.Unique || p.engine != render.DialectMySQL || ix.Name != "" {
 			return "", false
 		}
 		for _, li := range lt.Indexes {
-			if engineNamed(li.Name) && !matched[li.Name] && li.Unique && slices.Equal(li.Columns, ix.Columns) {
+			if isMySQLKeyName(li.Name, ix.Columns[0]) && !matched[li.Name] && li.Unique && slices.Equal(li.Columns, ix.Columns) {
 				return li.Name, true
 			}
 		}
 		return "", false
 	}
+	claimed := map[string]bool{}
+	if p.engine == render.DialectSQLite {
+		claimed = claimedKeys(t.desc, lt)
+	}
 	var missing []indexChange
 	for _, ix := range sortedIndexes(t.desc.Indexes) {
 		ip := indexPath(tp, ix)
-		name := ix.Name
-		if !exists(name) {
-			if auto, ok := autoIndexFor(ix); ok {
-				name = auto
-			} else {
-				missing = append(missing, indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: "the database does not have it", leftover: leftover(ix.Name)})
+		name, held := ix.Name, uniqueNamed(lt, ix.Name)
+		li, plain := liveByName[name]
+		found := exists(name)
+		renaming := false
+		if p.engine == render.DialectSQLite && !engineNames[name] {
+			k := p.findSQLiteKey(t, lt, ix, ip, matched, claimed)
+			if k.refused {
 				continue
 			}
+			li, plain, found, held = k.index, k.found, k.found, k.constraint
+			if k.found {
+				name = k.index.Name
+			}
+			if renaming = k.renamedFrom != ""; renaming {
+				matched[k.renamedFrom] = true
+				p.renameSQLiteKey(k, ip)
+			}
+		} else if auto, ok := autoIndexFor(ix); !found && ok {
+			name, found = auto, true
+			li, plain = liveByName[name]
 		}
-		matched[name] = true
+		if !found {
+			missing = append(missing, indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: "the database does not have it", leftover: leftover(ix.Name)})
+			continue
+		}
+		matched[ix.Name], matched[name] = true, true
 		if invalid[name] {
 			p.planIndex(indexChange{kind: ChangeRebuildIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: "the database holds it invalid, left by a failed concurrent build", leftover: leftover(ix.Name)})
 			continue
 		}
 		what, differs := "the database's index has an expression key", true
-		li, plain := liveByName[name]
 		if plain {
 			what, differs = p.indexDifference(t.desc, lt, ix, li, ip)
 		}
 		switch {
 		case !differs:
-		case !p.prev.declares(ip):
+		case !p.declaresIndex(tp, ix.Name, ip):
 			p.adopting(ip, what)
 		case plain && keyCollationDrift(ix, li, lt, p.prev.keyCollationsOf(ip)):
 			p.refuse(ip, fmt.Sprintf("%s; the owner's recorded state declared the same key collations, so the index was changed outside the definitions: declare the collations it has to keep it, or change it back by hand", what), nil)
 		default:
-			p.planIndex(indexChange{kind: ChangeReplaceIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: what, leftover: leftover(ix.Name)})
+			p.planIndex(indexChange{kind: ChangeReplaceIndex, t: t, name: ix.Name, desc: &ix, path: ip, why: what, leftover: leftover(ix.Name), held: held})
 		}
 	}
 	for _, ix := range sortedEngineIndexes(t.desc.EngineIndexes) {
 		ip := tp + " engine_index " + quote(ix.Name)
-		if !exists(ix.Name) {
+		held := uniqueNamed(lt, ix.Name)
+		if !exists(ix.Name) && held == nil {
 			p.planIndex(indexChange{kind: ChangeAddIndex, t: t, name: ix.Name, path: ip, why: "the database does not have it", leftover: leftover(ix.Name)})
 			continue
 		}
 		matched[ix.Name] = true
 		if invalid[ix.Name] {
 			p.planIndex(indexChange{kind: ChangeRebuildIndex, t: t, name: ix.Name, path: ip, why: "the database holds it invalid, left by a failed concurrent build", leftover: leftover(ix.Name)})
+			continue
 		}
+		if engineNames[ix.Name] {
+			// Which expression its key holds is not described, so not
+			// compared.
+			continue
+		}
+		li := liveByName[ix.Name]
+		if held != nil {
+			li = keyOf(lt, *held)
+			matched[li.Name] = true
+		}
+		what := "the database's index is on " + cols(li.Columns) + ", with no expression among its keys"
+		if !p.declaresIndex(tp, ix.Name, ip) {
+			p.adopting(ip, what)
+			continue
+		}
+		p.planIndex(indexChange{kind: ChangeReplaceIndex, t: t, name: ix.Name, path: ip, why: what, leftover: leftover(ix.Name), held: held})
 	}
 	undeclared := p.undeclaredIndexes(lt, matched)
 	for _, c := range missing {
@@ -706,10 +737,24 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 	// A UNIQUE constraint is listed as its index, so one retired with
 	// RetireConstraint is found here too.
 	retired := slices.Concat(p.h.retired[tp+" index"], p.h.retired[tp+" constraint"])
+	left := map[string]bool{}
+	if p.engine == render.DialectSQLite {
+		// Its index has a name of SQLite's own, and may be another
+		// constraint's too.
+		for _, name := range sortedNames(retired) {
+			if u := uniqueNamed(lt, name); u != nil {
+				left[u.Index] = true
+				p.retiredLeft(tp + " index " + quote(name))
+			}
+		}
+	}
 	for _, name := range undeclaredNames(lt, undeclared, matched) {
 		ip := tp + " index " + quote(name)
 		if slices.Contains(retired, name) {
 			p.retiredLeft(ip)
+			continue
+		}
+		if left[name] {
 			continue
 		}
 		p.report(ip, "the database has this index and no definition declares it; left in place")
@@ -895,9 +940,10 @@ func whereText(w string) string {
 	return "WHERE " + w
 }
 
-// compareForeignKeys matches the declared foreign keys by name, or on SQLite,
-// which reports no names, by columns and referenced table. A missing one is
-// added and one the database holds NOT VALID validated (plan_constraint.go);
+// compareForeignKeys matches the declared foreign keys by name, and on SQLite
+// one the database has under no such name by a rename hint, or by columns and
+// referenced table, since a table an older release or another tool made may
+// give it another name or none. A missing one is added and one the database holds NOT VALID validated (plan_constraint.go);
 // one whose shape differs is refused, since a foreign key is not changed in
 // place.
 func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
@@ -908,19 +954,29 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 		notValid[n] = true
 	}
 	used := map[int]bool{}
-	find := func(fk schema.ForeignKey, name string) int {
-		return slices.IndexFunc(lt.ForeignKeys, func(g schema.ForeignKey) bool {
-			if p.engine == render.DialectSQLite {
-				return slices.Equal(g.Columns, fk.Columns) && catalog.SameReference(fk.RefTable, g.RefTable, p.live.DefaultSchema)
+	byName := func(name string) int {
+		return slices.IndexFunc(lt.ForeignKeys, func(g schema.ForeignKey) bool { return name != "" && g.Name == name })
+	}
+	find := func(fk schema.ForeignKey) int {
+		i := byName(fk.Name)
+		if i >= 0 || p.engine != render.DialectSQLite {
+			return i
+		}
+		for _, old := range p.h.renamedFrom[tp+" foreign_key "+quote(fk.Name)] {
+			if i := byName(old); i >= 0 {
+				return i
 			}
-			return g.Name == name
+		}
+		return slices.IndexFunc(lt.ForeignKeys, func(g schema.ForeignKey) bool {
+			return !slices.ContainsFunc(t.ForeignKeys, func(o schema.ForeignKey) bool { return o.Name == g.Name }) &&
+				slices.Equal(g.Columns, fk.Columns) && catalog.SameReference(fk.RefTable, g.RefTable, p.live.DefaultSchema)
 		})
 	}
 	fks := slices.Clone(t.ForeignKeys)
 	slices.SortFunc(fks, func(a, b schema.ForeignKey) int { return strings.Compare(a.Name, b.Name) })
 	for _, fk := range fks {
 		fp := tp + " foreign_key " + quote(fk.Name)
-		i := find(fk, fk.Name)
+		i := find(fk)
 		if i < 0 {
 			p.planConstraint(constraintChange{kind: ChangeAddForeignKey, t: ot, name: fk.Name, path: fp, why: "the database does not have it", fk: &fk})
 			continue
@@ -933,6 +989,10 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 			} else {
 				p.adopting(fp, what)
 			}
+			continue
+		}
+		if p.engine == render.DialectSQLite && g.Name != fk.Name && slices.Contains(p.h.renamedFrom[fp], g.Name) {
+			p.needRebuild(ChangeRenameConstraint, fp, fmt.Sprintf("from %q; breaking: a release from before it still uses %q", g.Name, g.Name), EffectBreaking, nil)
 			continue
 		}
 		if notValid[g.Name] {

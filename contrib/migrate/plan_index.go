@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
@@ -70,6 +71,9 @@ type indexChange struct {
 	// leftover is the temporary name of an interrupted replace the
 	// catalogue holds, empty for none.
 	leftover string
+	// held is the UNIQUE constraint the live object is, nil when it is an
+	// index (plan_keys.go).
+	held *catalog.UniqueConstraint
 }
 
 // planIndex plans one index change, or refuses it: with the reason
@@ -83,6 +87,9 @@ func (p *planner) planIndex(c indexChange) {
 	}
 	if c.kind == ChangeAddIndex && p.madeNamed(c) && p.nameTaken(c.path, fmt.Sprintf("%s (%s)", c.kind, c.why), c.t.desc.Schema, c.name,
 		"CREATE INDEX would fail, or with IF NOT EXISTS be skipped and leave this table without the index") {
+		return
+	}
+	if p.refuseHeldConstraint(c) {
 		return
 	}
 	switch {

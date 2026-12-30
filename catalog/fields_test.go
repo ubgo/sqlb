@@ -55,6 +55,8 @@ const (
 	ltCollations  = "TestCatalog_SQLiteReadsColumnCollations"
 	pgKeyColls    = "TestCatalog_PostgresReadsDomainAndKeyCollations"
 	ltKeyColls    = "TestCatalog_SQLiteReadsKeyCollations"
+	pgUniques     = "TestCatalog_PostgresReadsUniqueConstraints"
+	ltUniques     = "TestCatalog_SQLiteReadsUniqueConstraints"
 )
 
 // The reasons an engine has no case for a field.
@@ -71,6 +73,8 @@ var (
 	noKeyColl      = none("MySQL's index key part takes no COLLATE (1064 on 8.4.13); a functional key part (c COLLATE x) can, and that index is an expression index, named in EngineIndexes")
 	noPKColl       = none("Postgres's PRIMARY KEY takes no COLLATE (a syntax error), and ADD PRIMARY KEY USING INDEX refuses an index whose key has one (\"does not have default sorting behavior\", measured on 17), so its key compares as its columns do")
 	noTypeColl     = none("only a Postgres type brings a collation of its own (typcollation, a domain's COLLATE)")
+	noUniqueKind   = none("MySQL's UNIQUE constraint is its unique index and nothing says which was written")
+	noConflict     = none("only SQLite's key takes an ON CONFLICT action")
 	onlyMySQLExtra = none("only MySQL restates a whole column (MODIFY COLUMN), the statement an attribute no schema.Column field holds would be lost by")
 )
 
@@ -98,6 +102,11 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Table.InvalidIndexes":       {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},
 	"InvalidIndex.Name":          {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},
 	"InvalidIndex.Ready":         {"postgres": by(pgValidity), "mysql": noValidity, "sqlite": noValidity},
+	"Table.UniqueConstraints":    {"postgres": by(pgUniques), "mysql": noUniqueKind, "sqlite": by(ltUniques)},
+	"UniqueConstraint.Name":      {"postgres": by(pgUniques), "mysql": noUniqueKind, "sqlite": by(ltUniques)},
+	"UniqueConstraint.Index":     {"postgres": by(pgUniques), "mysql": noUniqueKind, "sqlite": by(ltUniques)},
+	"UniqueConstraint.Columns":   {"postgres": by(pgUniques), "mysql": noUniqueKind, "sqlite": by(ltUniques)},
+	"UniqueConstraint.Conflict":  {"postgres": noConflict, "mysql": noConflict, "sqlite": by(ltUniques)},
 	"Table.ForeignKeys":          {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Table.Checks":               {"postgres": by(pgChecksCase), "mysql": by(myFacts), "sqlite": sqlitePhase2},
 	"Table.NotValid":             {"postgres": by(pgChecksCase), "mysql": noValidity, "sqlite": noValidity},

@@ -41,6 +41,9 @@ type State struct {
 	// tables is what the files leave in the database, by table
 	// (fold_tables.go).
 	tables map[string]foldedTable
+	// uniques is every unique key the files made as a UNIQUE constraint
+	// (fold_uniques.go).
+	uniques map[string]bool
 }
 
 // FoldedOwner is one owner as the files leave it.
@@ -69,7 +72,7 @@ type FoldedOwner struct {
 func Fold(dir Directory) (State, error) {
 	f := &foldedSource{
 		engine: string(dir.Engine), defaultSchema: defaultSchemas[string(dir.Engine)],
-		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: map[string]foldedTable{},
+		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: map[string]foldedTable{}, uniques: map[string]bool{},
 	}
 	for _, file := range dir.Files {
 		for i, op := range file.Ops {
@@ -78,7 +81,7 @@ func Fold(dir Directory) (State, error) {
 			}
 		}
 	}
-	st := State{Files: len(dir.Files), rows: f.rows, history: f.history, tables: f.tables}
+	st := State{Files: len(dir.Files), rows: f.rows, history: f.history, tables: f.tables, uniques: f.uniques}
 	for _, owner := range sortedKeys(f.states) {
 		s, o := f.states[owner], f.owned[owner]
 		st.Owners = append(st.Owners, FoldedOwner{Owner: owner, Generation: int(s.generation), Tables: o.tables, Extends: o.extends, Encoding: s.text, enums: o.enums, hints: o.hints})
@@ -148,6 +151,9 @@ type foldedSource struct {
 	// tables is every table the files leave, by key, whoever owns it or an
 	// object of it (fold_tables.go).
 	tables map[string]foldedTable
+	// uniques is every unique key the files made as a UNIQUE constraint, by
+	// schema and name (fold_uniques.go).
+	uniques map[string]bool
 	// claims is what the run's contributions say of each path, which decides
 	// whether an object nobody declares any more counts as there.
 	claims foldedClaims
@@ -194,7 +200,7 @@ func newFoldedSource(cfg Config, st State, owners []owned) *foldedSource {
 	engine := render.DialectName(cfg.Dialect)
 	f := &foldedSource{
 		engine: engine, defaultSchema: defaultSchemas[engine], rows: slices.Clone(st.rows),
-		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: maps.Clone(st.tables),
+		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: maps.Clone(st.tables), uniques: maps.Clone(st.uniques),
 		claims: foldedClaimsOf(owners), extensions: map[string]catalog.Extension{},
 	}
 	for owner, h := range st.history {
@@ -233,6 +239,7 @@ func (f *foldedSource) recordExtensions(cfg Config) {
 func (f *foldedSource) add(op Op) error {
 	f.seq++
 	f.rows = recordRow(f.rows, rowOf(op, f.seq))
+	f.noteUniques(op.SQL)
 	o := f.owned[op.Owner]
 	switch {
 	case op.Row == RowState:
@@ -368,10 +375,7 @@ func (f *foldedSource) read(_ context.Context, names []string) (catalog.Snapshot
 // relations is who holds each of names in the folded catalogue, keyed as
 // catalog.Relations keys them: a table under its name, and an index, its
 // key's on Postgres included, under its own. Nil on MySQL, whose index
-// names are per table. A folded SQLite table cannot tell a UNIQUE
-// constraint's index from one its CREATE TABLE carries, so it holds the
-// constraint's name too, where the engine names that index itself: a
-// directory refuses that name where a live database would not.
+// names are per table.
 func (f *foldedSource) relations(_ context.Context, names []string) (map[string]catalog.Relation, error) {
 	if len(names) == 0 || !sharesNamespace(f.engine) {
 		return nil, nil
@@ -519,6 +523,10 @@ func addDependents(engine string, tables map[string]catalog.Table) {
 	for k, t := range tables {
 		var deps []catalog.Dependent
 		for _, ix := range t.Indexes {
+			if engine == render.DialectSQLite && isSQLiteAutoIndex(ix.Name) {
+				// A constraint's, which goes with its column there.
+				continue
+			}
 			for _, c := range ix.Columns {
 				deps = append(deps, catalog.Dependent{Column: c, Kind: catalog.DependentIndex, Table: k, Name: ix.Name})
 			}

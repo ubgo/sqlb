@@ -195,6 +195,11 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 		names []string
 	}{{"index", indexNames(&t.desc)}, {"engine_index", engineIndexNames(&t.desc)}} {
 		for _, ix := range sortedNames(kind.names) {
+			if p.engine == render.DialectSQLite && declaresConstraint(t, ix) {
+				// Only the table's rebuild names a constraint, so the diff
+				// plans its rename (plan_keys.go).
+				continue
+			}
 			ip := tp + " " + kind.word + " " + quote(ix)
 			if from, ok := p.oldName(ip, "index", ix, hasIndex); ok {
 				failing := "ALTER INDEX ... RENAME TO it would fail"
@@ -239,9 +244,9 @@ type namedPath struct{ name, path string }
 
 // constraintPaths is the declared foreign keys and checks of t whose names
 // the engine's catalogue reads, sorted by path: a catalogue that reads no
-// checks reads no check names. SQLite reports no foreign-key names, and
-// renames a check only by rebuilding the table, which the diff plans
-// (compareChecks), so it has none here.
+// checks reads no check names. SQLite renames a constraint only by rebuilding
+// the table, which the diff plans (compareChecks, compareForeignKeys), so it
+// has none here.
 func (p *planner) constraintPaths(t ownedTable) []namedPath {
 	tp := tablePath(t.desc)
 	var out []namedPath
@@ -394,6 +399,10 @@ func cloneTable(lt catalog.Table) catalog.Table {
 	}
 	lt.EngineIndexes = slices.Clone(lt.EngineIndexes)
 	lt.InvalidIndexes = slices.Clone(lt.InvalidIndexes)
+	lt.UniqueConstraints = slices.Clone(lt.UniqueConstraints)
+	for i := range lt.UniqueConstraints {
+		lt.UniqueConstraints[i].Columns = slices.Clone(lt.UniqueConstraints[i].Columns)
+	}
 	lt.ForeignKeys = slices.Clone(lt.ForeignKeys)
 	for i := range lt.ForeignKeys {
 		lt.ForeignKeys[i].Columns = slices.Clone(lt.ForeignKeys[i].Columns)
@@ -426,6 +435,9 @@ func renameColumnIn(lt *catalog.Table, from, to string) {
 	for i := range lt.Indexes {
 		renamed(lt.Indexes[i].Columns, from, to)
 	}
+	for i := range lt.UniqueConstraints {
+		renamed(lt.UniqueConstraints[i].Columns, from, to)
+	}
 	for i := range lt.ForeignKeys {
 		renamed(lt.ForeignKeys[i].Columns, from, to)
 	}
@@ -446,11 +458,16 @@ func renameColumnInTexts(lt *catalog.Table, from, to string) {
 }
 
 // renameIndexIn renames index from to to in lt, a clone, in whichever list
-// holds it.
+// holds it, with the Postgres UNIQUE constraint it is of, whose name it has.
 func renameIndexIn(lt *catalog.Table, from, to string) {
 	for i := range lt.Indexes {
 		if lt.Indexes[i].Name == from {
 			lt.Indexes[i].Name = to
+		}
+	}
+	for i, u := range lt.UniqueConstraints {
+		if u.Index == from {
+			lt.UniqueConstraints[i].Name, lt.UniqueConstraints[i].Index = to, to
 		}
 	}
 	for i := range lt.EngineIndexes {

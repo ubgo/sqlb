@@ -174,7 +174,25 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 		return err
 	}
 	t.Checks = sqliteChecks(create.String)
-	return readSQLiteForeignKeys(ctx, q, t)
+	t.UniqueConstraints = sqliteUniques(create.String)
+	for i, u := range t.UniqueConstraints {
+		for _, ix := range t.Indexes {
+			if strings.HasPrefix(ix.Name, sqliteAutoIndexPrefix) && slices.EqualFunc(ix.Columns, u.Columns, func(a, b string) bool { return sqliteFold(a) == sqliteFold(b) }) {
+				t.UniqueConstraints[i].Index, t.UniqueConstraints[i].Columns = ix.Name, slices.Clone(ix.Columns)
+				break
+			}
+		}
+	}
+	if err := readSQLiteForeignKeys(ctx, q, t); err != nil {
+		return err
+	}
+	if names := sqliteForeignKeyNames(create.String); len(names) == len(t.ForeignKeys) {
+		// The pragma lists the keys from the last written to the first.
+		for i := range t.ForeignKeys {
+			t.ForeignKeys[i].Name = names[len(names)-1-i]
+		}
+	}
+	return nil
 }
 
 // sqliteChecks is every CHECK constraint of a CREATE TABLE as SQLite stores
@@ -198,6 +216,77 @@ func sqliteChecks(create string) []schema.Check {
 		}
 		p := toks[i+1]
 		out = append(out, schema.Check{Name: name, Expr: strings.TrimSpace(p[1 : len(p)-1])})
+	}
+	return out
+}
+
+// sqliteAutoIndexPrefix starts the name of an index SQLite made for a key of
+// a CREATE TABLE.
+const sqliteAutoIndexPrefix = "sqlite_autoindex_"
+
+// sqliteUniques is every UNIQUE constraint of a CREATE TABLE as SQLite stores
+// its text, a table's and a column's alike, in the order written: the name a
+// CONSTRAINT before it gives, its columns, for a column's the column alone,
+// and its ON CONFLICT action. A key part's COLLATE and direction are its
+// index's to say. As with the checks, only bare words of the statement's own
+// list are read, never a name, a string or a group.
+func sqliteUniques(create string) []UniqueConstraint {
+	toks := sqliteBody(create)
+	var out []UniqueConstraint
+	column := ""
+	for i, tk := range toks {
+		if i == 0 || toks[i-1] == "," {
+			column = ""
+			if !sqliteTableConstraint(tk) {
+				column = sqliteUnquote(tk)
+				continue
+			}
+		}
+		if !strings.EqualFold(tk, "UNIQUE") {
+			continue
+		}
+		u := UniqueConstraint{Columns: []string{column}}
+		if i >= 2 && strings.EqualFold(toks[i-2], "CONSTRAINT") {
+			u.Name = sqliteUnquote(toks[i-1])
+		}
+		after := toks[i+1:]
+		if len(after) > 0 && strings.HasPrefix(after[0], "(") {
+			u.Columns = nil
+			parts := sqliteTokens(after[0][1 : len(after[0])-1])
+			for j, p := range parts {
+				if j == 0 || parts[j-1] == "," {
+					u.Columns = append(u.Columns, sqliteUnquote(p))
+				}
+			}
+			after = after[1:]
+		}
+		if len(after) >= 3 && strings.EqualFold(after[0], "ON") && strings.EqualFold(after[1], "CONFLICT") {
+			u.Conflict = strings.ToUpper(after[2])
+		}
+		out = append(out, u)
+	}
+	return out
+}
+
+// sqliteForeignKeyNames is the name of every foreign key of a CREATE TABLE as
+// SQLite stores its text, a table's and a column's alike, in the order
+// written, empty for one given none: the pragma reports no names.
+func sqliteForeignKeyNames(create string) []string {
+	toks := sqliteBody(create)
+	var out []string
+	for i, tk := range toks {
+		if !strings.EqualFold(tk, "REFERENCES") {
+			continue
+		}
+		head := i
+		if i >= 3 && strings.EqualFold(toks[i-3], "FOREIGN") && strings.EqualFold(toks[i-2], "KEY") {
+			head = i - 3
+		}
+		name := ""
+		if head >= 2 && strings.EqualFold(toks[head-2], "CONSTRAINT") {
+			name = sqliteUnquote(toks[head-1])
+		}
+		out = append(out, name)
 	}
 	return out
 }

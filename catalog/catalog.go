@@ -49,10 +49,10 @@
 // which exist only in the CREATE TABLE text in sqlite_master and would have
 // to be parsed. SQLite's checks and column collations are read from that
 // text: every CHECK of the element list, named by its CONSTRAINT or unnamed,
-// with its predicate as written, and the COLLATE of every column definition,
-// BINARY for a column that states none (no pragma reports a column's
-// collation). SQLite names its expression
-// indexes and keeps no comments, row estimates or anything Postgres-only. A
+// with its predicate as written, every UNIQUE constraint with its name, and
+// the COLLATE of every column definition, BINARY for a column that states none
+// (no pragma reports a column's collation), and every foreign key's name.
+// SQLite names its expression indexes and keeps no comments, row estimates or anything Postgres-only. A
 // SQLite generated column is not listed at all: pragma_table_info leaves it
 // out.
 //
@@ -149,7 +149,13 @@ type Extension struct {
 // declaration name it bare; compare a declared key collation with
 // [KeyCollationDifference], never as a string.
 //
-// ForeignKeys carry RefTable as "schema.table" always. Checks are the
+// UniqueConstraints says which unique indexes are a UNIQUE constraint's, on
+// Postgres and SQLite ([UniqueConstraint]): the index is in Indexes as any
+// other, and only this tells that it is dropped, renamed and replaced as a
+// constraint. MySQL knows no difference between the two, and it is nil there.
+//
+// ForeignKeys carry RefTable as "schema.table" always; a SQLite key's Name is
+// read from the CREATE TABLE text, empty for one given none. Checks are the
 // table's CHECK constraints with the predicate as the engine prints it.
 // NotValid names every check and foreign key waiting for its validation, one
 // added NOT VALID whose VALIDATE has not run, so a migration validates it
@@ -174,10 +180,31 @@ type Table struct {
 	Indexes              []schema.Index
 	EngineIndexes        []schema.EngineIndexRef
 	InvalidIndexes       []InvalidIndex
+	UniqueConstraints    []UniqueConstraint
 	ForeignKeys          []schema.ForeignKey
 	Checks               []schema.Check
 	NotValid             []string
 	Dependents           []Dependent
+}
+
+// UniqueConstraint is one UNIQUE constraint of a table: a key that is part of
+// the table's definition, where a CREATE UNIQUE INDEX is an object beside it.
+// Postgres refuses DROP INDEX on one, and SQLite changes one only by making
+// the table anew.
+//
+// Name is the constraint's, empty for one SQLite was given no name for. Index
+// is the name of its index in Table.Indexes: the constraint's own on Postgres,
+// sqlite_autoindex_<table>_<n> on SQLite, which makes one index for all the
+// constraints on the same columns, so two may name one index, and none for a
+// constraint on the primary key's columns, for which it is empty. Columns are
+// the key's columns in order. Conflict is SQLite's ON CONFLICT action as
+// written, upper-cased, empty for none: SQLite reports neither the name nor
+// the action anywhere but in the CREATE TABLE text, which they are read from.
+type UniqueConstraint struct {
+	Name     string
+	Index    string
+	Columns  []string
+	Conflict string
 }
 
 // InvalidIndex is an index Postgres does not use for queries, pg_index's

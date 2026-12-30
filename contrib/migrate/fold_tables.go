@@ -641,6 +641,9 @@ func (f *foldedSource) catalogue() map[string]catalog.Table {
 			return ft.owner == "" || f.claims.there(objectPaths(o.one), o.was, o.doubt)
 		}))
 	}
+	for key, lt := range out {
+		out[key] = f.withConstraints(lt)
+	}
 	addDependents(f.engine, out)
 	return out
 }

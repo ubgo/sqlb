@@ -200,5 +200,6 @@ func (f *foldedSource) declare(o owned) {
 		next.extends = append(next.extends, t.desc)
 	}
 	f.settle(o.c.Owner, next, stateHints{}, doubtMigrated)
+	f.declareUniques(o)
 	f.owned[o.c.Owner] = next
 }

@@ -298,7 +298,9 @@ const (
 	// finds it, and every other key empty. After it comes whether a unique
 	// index is NULLS NOT DISTINCT, read through to_jsonb because the column
 	// is Postgres 15's and a missing one must read false on an older server,
-	// not fail the whole read.
+	// not fail the whole read. The very last is whether it is a UNIQUE
+	// constraint's, by contype 'u': conindid alone also names the index a
+	// foreign key references.
 	pgIndexQuery = `SELECT n.nspname, c.relname, i.indisprimary, i.indisunique,
 			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
 				FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
@@ -318,7 +320,8 @@ const (
 				LEFT JOIN pg_collation ko ON ko.oid = k.coll
 				LEFT JOIN pg_namespace kn ON kn.oid = ko.collnamespace
 				WHERE k.ord <= i.indnkeyatts),
-			COALESCE((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false)
+			COALESCE((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false),
+			EXISTS (SELECT 1 FROM pg_constraint u WHERE u.conindid = i.indexrelid AND u.contype = 'u')
 		FROM pg_index i
 		JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_class x ON x.oid = i.indexrelid
@@ -448,9 +451,9 @@ func readPostgresObjects(ctx context.Context, q Querier, d render.Dialect, ts []
 func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []any, b *snapshotBuilder) error {
 	return eachRow(ctx, q, fmt.Sprintf(pgIndexQuery, filter), args, func(rows *sql.Rows) error {
 		var sch, table, name string
-		var primary, unique, expr, valid, ready, nullsNotDistinct bool
+		var primary, unique, expr, valid, ready, nullsNotDistinct, constraint bool
 		var cols, opts, pred, colls sql.NullString
-		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred, &expr, &valid, &ready, &colls, &nullsNotDistinct); err != nil {
+		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred, &expr, &valid, &ready, &colls, &nullsNotDistinct, &constraint); err != nil {
 			return err
 		}
 		t := b.table(sch, table)
@@ -467,6 +470,9 @@ func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []a
 			t.PrimaryKeyName = name
 			t.PrimaryKeyCollations = collations
 			return nil
+		}
+		if constraint {
+			t.UniqueConstraints = append(t.UniqueConstraints, UniqueConstraint{Name: name, Index: name, Columns: splitCols(cols)})
 		}
 		orders, err := pgOrders(opts)
 		if err != nil {
