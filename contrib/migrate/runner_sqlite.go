@@ -19,7 +19,10 @@ import (
 //     change ends, whether it applied, failed or was planned again, so the
 //     connection never goes on without enforcement.
 //  2. BEGIN IMMEDIATE, the ledger read (a moved ledger plans the owner
-//     again), the change's data checks.
+//     again), the change's data checks. A check of the rows may name a
+//     column the rebuild adds, so the old table is given those columns
+//     first, filled with their defaults (addForChecks); step 3's save and
+//     drop of the triggers then goes before it, so none fires.
 //  3. What the rebuild would lose is saved from sqlite_master: every view
 //     and trigger, which are dropped (a view naming the table makes the
 //     final RENAME fail, a trigger goes with the table), and every index of
@@ -108,34 +111,40 @@ func (r runner) rebuildInTx(ctx context.Context, tx txn, c change, body ddl.Scri
 	if now != planned {
 		return replan, nil
 	}
-	done, err := c.runChecks(ctx, r.ledger.dialect, tx)
+	columns, err := tableColumns(ctx, tx, c.rebuild.table)
 	if err != nil {
 		return 0, err
-	}
-	if done {
-		// Every column the rebuild changes the collation of has it
-		// already: the rebuild would write the table it is.
-		return applied, r.record(ctx, tx, c, now.seq+1)
 	}
 	saved, err := savedObjects(ctx, tx, c.rebuild)
 	if err != nil {
 		return 0, err
 	}
-	columns, err := tableColumns(ctx, tx, c.rebuild.table)
+	adds := slices.DeleteFunc(slices.Clone(c.rebuild.adds), func(a RebuildColumn) bool { return slices.Contains(columns, a.Name) })
+	if len(adds) > 0 {
+		if err := dropSaved(ctx, tx, saved); err != nil {
+			return 0, err
+		}
+		if err := addForChecks(ctx, tx, c.rebuild.table, adds); err != nil {
+			return 0, err
+		}
+	}
+	done, err := c.runChecks(ctx, r.ledger.dialect, tx)
 	if err != nil {
 		return 0, err
+	}
+	if len(adds) == 0 {
+		if done {
+			// Every column the rebuild changes the collation of has it
+			// already: the rebuild would write the table it is.
+			return applied, r.record(ctx, tx, c, now.seq+1)
+		}
+		if err := dropSaved(ctx, tx, saved); err != nil {
+			return 0, err
+		}
 	}
 	violations, err := foreignKeyViolations(ctx, tx)
 	if err != nil {
 		return 0, err
-	}
-	for _, o := range saved {
-		if o.kind == "index" {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, "DROP "+strings.ToUpper(o.kind)+" "+quoteSQLite(o.name)); err != nil {
-			return 0, fmt.Errorf("migrate: dropping %s %q for the rebuild: %w", o.kind, o.name, err)
-		}
 	}
 	for _, st := range body {
 		if err := run(ctx, tx, st); err != nil {
@@ -167,6 +176,40 @@ func (r runner) rebuildInTx(ctx context.Context, tx txn, c change, body ddl.Scri
 		}
 	}
 	return applied, r.record(ctx, tx, c, now.seq+1)
+}
+
+// addForChecks gives table, which the rebuild is about to drop, the columns
+// adds the rebuild adds, each filled as the declaration fills it, so the
+// data checks read the rows with the values they will have. SQLite reads a
+// quoted name that is no column as a string, so without the column a check
+// over it compares its name and refuses every row. The default is set by an
+// UPDATE, since ADD COLUMN takes only a constant one on a table with rows;
+// the rebuild copies none of these values and fills the new table itself.
+func addForChecks(ctx context.Context, q execQuerier, table string, adds []RebuildColumn) error {
+	for _, a := range adds {
+		statements := []string{"ALTER TABLE " + quoteSQLite(table) + " ADD COLUMN " + quoteSQLite(a.Name) + " " + a.Definition}
+		if a.Default != "" {
+			statements = append(statements, "UPDATE "+quoteSQLite(table)+" SET "+quoteSQLite(a.Name)+" = ("+a.Default+")")
+		}
+		if err := execAll(ctx, q, statements...); err != nil {
+			return fmt.Errorf("migrate: adding column %q to %s for the data checks: %w", a.Name, table, err)
+		}
+	}
+	return nil
+}
+
+// dropSaved drops the views and triggers among saved, which the rebuild
+// creates again at its end.
+func dropSaved(ctx context.Context, q execQuerier, saved []schemaObject) error {
+	for _, o := range saved {
+		if o.kind == "index" {
+			continue
+		}
+		if _, err := q.ExecContext(ctx, "DROP "+strings.ToUpper(o.kind)+" "+quoteSQLite(o.name)); err != nil {
+			return fmt.Errorf("migrate: dropping %s %q for the rebuild: %w", o.kind, o.name, err)
+		}
+	}
+	return nil
 }
 
 // schemaObject is one object saved from sqlite_master to create again after

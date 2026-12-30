@@ -79,6 +79,41 @@ type rebuildSpec struct {
 	// loses are the columns the rebuild drops on purpose, a retired column
 	// under Config.AllowDrop; losing any other is a failure.
 	loses []string
+	// adds are the declared columns the live table lacks, set when a data
+	// check of the change reads the rows (sqliteAddedColumns).
+	adds []RebuildColumn
+}
+
+// sqliteAddedColumns is every column of desc the live table lt does not
+// list, which a rebuild adds, the ones that are not generated first: a data
+// check may name one, a check over it, a key, a foreign key, and the runner
+// gives the old table those columns, filled as the declaration fills them,
+// before the checks read its rows (addForChecks). SQLite's catalogue lists
+// no generated column, so one the table does have is here too and the runner
+// passes it over.
+func sqliteAddedColumns(desc schema.Table, lt catalog.Table) []RebuildColumn {
+	var plain, generated []RebuildColumn
+	for _, c := range desc.Columns {
+		if slices.ContainsFunc(lt.Columns, func(l catalog.Column) bool { return l.Name == c.Name }) {
+			continue
+		}
+		add := RebuildColumn{Name: c.Name, Definition: declaredType(render.DialectSQLite, c)}
+		if c.Collation != "" {
+			add.Definition += " COLLATE " + quoteSQLite(c.Collation)
+		}
+		if c.Generated.Expr != "" {
+			// VIRTUAL whatever the declaration says: ADD COLUMN takes no
+			// STORED column, and both read the same.
+			add.Definition += " GENERATED ALWAYS AS (" + c.Generated.Expr + ") VIRTUAL"
+			generated = append(generated, add)
+			continue
+		}
+		if catalog.HasDefault(c.Default) {
+			add.Default = c.Default
+		}
+		plain = append(plain, add)
+	}
+	return append(plain, generated...)
 }
 
 // needRebuild records a difference of the table being compared that only a
@@ -160,8 +195,8 @@ func rebuildCollationChecks(desc schema.Table, changing map[string]collationChan
 
 // addRebuild appends the rebuild change of t making diffs, with script its
 // statements, restated the table it writes (every owner's declaration of a
-// shared one), lt the live one and replaced the keys and indexes it leaves out: one difference
-// names its own object, several the table.
+// shared one), lt the live one and replaced the keys and indexes it leaves
+// out: one difference names its own object, several the table.
 func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Dialect], restated schema.Table, lt catalog.Table, diffs []rebuildDifference, script ddl.Script, replaced []string, collations map[string]collationChange) {
 	path := tablePath(t.desc)
 	if len(diffs) == 1 {
@@ -189,6 +224,9 @@ func (p *planner) addRebuild(t ownedTable, ct *ddl.CreateTableReady[sqliteddl.Di
 		}
 	}
 	ch.check = append(ch.check, rebuildCollationChecks(restated, collations)...)
+	if ch.check.has(CheckViolations, CheckOrphans, CheckDuplicates, CheckCollationDuplicates, CheckCollationOrphans) {
+		ch.rebuild.adds = sqliteAddedColumns(restated, lt)
+	}
 	if constraint {
 		p.constraintChanges = append(p.constraintChanges, ch)
 		return

@@ -124,6 +124,9 @@ func normalOp(op Op) Op {
 		if len(rc.Loses) == 0 {
 			rc.Loses = nil
 		}
+		if len(rc.Adds) == 0 {
+			rc.Adds = nil
+		}
 		op.Rebuild = &rc
 	}
 	return op

@@ -105,8 +105,9 @@ func everyFieldFile() File {
 				RefTable: "public.v", RefColumns: []string{"id"}, Key: []string{"id"}, Spelling: "integer", Affinity: "INTEGER", Collation: "C", From: "POSIX",
 				Collations: []string{"und-ci"}, NullsNotDistinct: true,
 			}},
-			Rebuild: &Rebuild{Table: "w", DeclaredIndexes: []string{"w_by_a"}, Loses: []string{"old"}},
-			State:   "sqlb-def 1\nengine \"postgres\"\n",
+			Rebuild: &Rebuild{Table: "w", DeclaredIndexes: []string{"w_by_a"}, Loses: []string{"old"},
+				Adds: []RebuildColumn{{Name: "stage", Definition: "text", Default: "'draft'"}}},
+			State: "sqlb-def 1\nengine \"postgres\"\n",
 		}},
 	}
 }
@@ -179,14 +180,15 @@ func TestFileHash_CoversEveryField(t *testing.T) {
 
 // TestFileHash_UnchangedWithoutACollation pins the hash of the every-field
 // file with no DataCheck.Collation, DataCheck.From, DataCheck.Collations or
-// DataCheck.NullsNotDistinct to the one it had before any of them existed,
-// so every file written by an earlier release
-// still matches the hash its ledger row was recorded under (V6: a changed
-// hash is ErrChecksumMismatch on every database that applied it).
+// DataCheck.NullsNotDistinct and no Rebuild.Adds to the one it had before any
+// of them existed, so every file written by an earlier release still matches
+// the hash its ledger row was recorded under (V6: a changed hash is
+// ErrChecksumMismatch on every database that applied it).
 func TestFileHash_UnchangedWithoutACollation(t *testing.T) {
 	f := everyFieldFile()
 	f.Ops[0].Checks[0].Collation, f.Ops[0].Checks[0].From, f.Ops[0].Checks[0].Collations = "", "", nil
 	f.Ops[0].Checks[0].NullsNotDistinct = false
+	f.Ops[0].Rebuild.Adds = nil
 	const before = "h1:2bd53bff924fdc6f80fbc4f435e04225f53af95b88a5044bfcb98addb41ab625"
 	if got := f.Hash(); got != before {
 		t.Fatalf("a file with no collation hashes %s, want %s as before DataCheck.Collation", got, before)
@@ -368,7 +370,7 @@ func TestOp_CarriesEveryChangeField(t *testing.T) {
 		case name == "check":
 			c.check = checks{{Kind: CheckNulls, Table: "t", Column: "c"}}
 		case name == "rebuild":
-			c.rebuild = &rebuildSpec{table: "t", declaredIndexes: []string{"i"}, loses: []string{"l"}}
+			c.rebuild = &rebuildSpec{table: "t", declaredIndexes: []string{"i"}, loses: []string{"l"}, adds: []RebuildColumn{{Name: "a", Definition: "text", Default: "1"}}}
 		case f.Kind() == reflect.String:
 			f.SetString(name)
 		case f.Kind() == reflect.Bool:
