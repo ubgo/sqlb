@@ -442,6 +442,8 @@ func (p *planner) planSQLiteIndex(c indexChange) {
 		// A unique index refuses the writes of a release that does not
 		// know it, so it is breaking (Effect's own definition).
 		effect, check = EffectBreaking, duplicatesCheck(table, *c.desc)
+	} else if c.desc == nil {
+		check = uniqueExprCheck(ct, table, c.name)
 	}
 	var carried ddl.CarriedIndex[sqliteddl.Dialect]
 	for _, ix := range ct.CarriedIndexes() {

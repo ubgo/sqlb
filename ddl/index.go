@@ -42,6 +42,23 @@ type CarriedIndex[D render.Dialect] interface {
 	Describe() (schema.Index, error)
 }
 
+// UniqueKey is what a unique index lets one row hold: each key as SQL text
+// that reads it from a row of the table, a column or an expression, under the
+// collation the key states, without its order; the predicate of a partial
+// index; and whether a NULL counts as a value. pg, sqlite and mysql's
+// CreateIndexReady give theirs by UniqueKey, for a tool that looks for the
+// rows a unique index would be refused over before it builds the index: an
+// expression key has no place in the schema.Index Describe returns.
+type UniqueKey struct {
+	// Exprs is the keys, in order.
+	Exprs []string
+	// Where is a partial index's predicate, empty for none.
+	Where string
+	// NullsNotDistinct is true for a Postgres index declared NULLS NOT
+	// DISTINCT.
+	NullsNotDistinct bool
+}
+
 // Index adds indexes on the table, built after the CREATE TABLE in the order
 // given and described with it. See CreateTableReady.Index.
 func (c *CreateTable[D]) Index(ixs ...CarriedIndex[D]) *CreateTable[D] {

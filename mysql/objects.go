@@ -431,6 +431,57 @@ func (x *CreateIndexReady) Describe() (schema.Index, error) {
 	return ix, nil
 }
 
+// UniqueKey is the key this unique index refuses two rows of. It is
+// ddl.ErrNotDescribable for an index that is not unique or has a key
+// part over an array (CAST(... AS ... ARRAY)), of which one row has many keys,
+// and Build's error for a statement Build refuses.
+func (x *CreateIndexReady) UniqueKey() (ddl.UniqueKey, error) {
+	if _, err := x.Build(); err != nil {
+		return ddl.UniqueKey{}, err
+	}
+	c := x.core
+	if c.kind != kwCreateUnique {
+		return ddl.UniqueKey{}, ddl.ErrNotDescribable
+	}
+	a := sqlb.NewInlineArgs(Dialect{})
+	key := ddl.UniqueKey{Exprs: make([]string, len(c.keys))}
+	for i, k := range c.keys {
+		r, ok := k.(keyReader)
+		if !ok || !r.readKey(a, &key.Exprs[i]) {
+			return ddl.UniqueKey{}, ddl.ErrNotDescribable
+		}
+	}
+	return key, a.Err()
+}
+
+// keyReader is an index key that can write how a row's value for it is read,
+// and say whether two rows have one key exactly when they read the same.
+type keyReader interface {
+	readKey(a *sqlb.Args, sql *string) bool
+}
+
+// writtenKey is key k as CREATE INDEX writes it.
+func writtenKey(a *sqlb.Args, k IndexElement) string {
+	var b strings.Builder
+	k.WriteIndexElement(&b, a)
+	return b.String()
+}
+
+func (k columnKey) readKey(a *sqlb.Args, sql *string) bool {
+	*sql = writtenKey(a, k)
+	return true
+}
+
+func (k IndexKeyElem[T]) readKey(a *sqlb.Args, sql *string) bool {
+	prefix := k.prefix
+	k.desc, k.prefix = false, 0
+	*sql = writtenKey(a, k)
+	if prefix > 0 {
+		*sql = "LEFT(" + *sql + ", " + strconv.Itoa(prefix) + ")"
+	}
+	return !strings.HasSuffix(strings.TrimRight(strings.ToUpper(*sql), ") "), " ARRAY")
+}
+
 // withSkipIf renders a guard query into a one-statement script's SkipIf.
 func withSkipIf(s ddl.Script, err error, guard func(a *sqlb.Args) string) (ddl.Script, error) {
 	if err != nil {

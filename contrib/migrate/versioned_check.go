@@ -71,10 +71,31 @@ func CheckFiles(ctx context.Context, cfg Config, dir Directory, sum []byte, cs .
 	if err != nil {
 		return fmt.Errorf("%w: %s: planning it again: %w", ErrRendersDifferently, newest.base(), err)
 	}
+	for i := range min(len(again), len(newest.Ops)) {
+		again[i] = asWrittenBefore(newest.Ops[i], again[i])
+	}
 	if i, ok := firstDifference(newest.Ops, again); ok {
 		return fmt.Errorf("%w: %s operation %d:\nstored:\n%s\nnow:\n%s", ErrRendersDifferently, newest.base(), i+1, opText(newest.Ops, i), opText(again, i))
 	}
 	return nil
+}
+
+// asWrittenBefore is now, an operation planned again, without what this
+// version checks beside the ones before it when stored, the file's own, has
+// none of it: the duplicate check of a unique index over an expression, and
+// the columns a rebuild adds before its checks. The statements are the same,
+// and a file every database ran is not written again for them (V7).
+func asWrittenBefore(stored, now Op) Op {
+	byExpr := func(c DataCheck) bool { return len(c.Exprs) > 0 }
+	if !slices.ContainsFunc(stored.Checks, byExpr) {
+		now.Checks = slices.DeleteFunc(slices.Clone(now.Checks), byExpr)
+	}
+	if now.Rebuild != nil && stored.Rebuild != nil && len(stored.Rebuild.Adds) == 0 {
+		r := *now.Rebuild
+		r.Adds = nil
+		now.Rebuild = &r
+	}
+	return now
 }
 
 // firstDifference is the index of the first operation where stored and now
@@ -113,6 +134,9 @@ func normalOp(op Op) Op {
 		}
 		if len(c.Collations) == 0 {
 			c.Collations = nil
+		}
+		if len(c.Exprs) == 0 {
+			c.Exprs = nil
 		}
 		op.Checks[i] = c
 	}

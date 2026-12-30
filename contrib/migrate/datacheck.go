@@ -5,12 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/mysql"
+	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
+	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
 // A data check is what a change reads before its statements run, in the
@@ -36,7 +41,8 @@ const (
 	// under its own collation when it states one (Postgres
 	// pg.IndexKey(...).Collate, SQLite's index key or UNIQUE part COLLATE),
 	// else under its column's, and a NULL in it is a value only when
-	// NullsNotDistinct, as the index counts it. ErrDuplicateKeys.
+	// NullsNotDistinct, as the index counts it. Exprs is the key instead of
+	// Columns for an index with an expression in it. ErrDuplicateKeys.
 	CheckDuplicates CheckKind = iota + 1
 	// CheckOrphans refuses a foreign key while a row references nothing:
 	// Name is the key, Columns its columns, RefTable ("schema.table" or
@@ -183,6 +189,11 @@ type DataCheck struct {
 	// key that states none and compares as its column does, nil when no key
 	// states one.
 	Collations []string
+	// Exprs are a CheckDuplicates' keys as SQL text, for a unique index with
+	// an expression key, which Columns has no place for: one per key, a
+	// column's or an expression's, under the collation the key states. Set,
+	// Columns and Collations are not read.
+	Exprs []string
 	// NullsNotDistinct makes CheckDuplicates and CheckCollationDuplicates
 	// count a NULL in the key as a value, as a Postgres unique index
 	// declared NULLS NOT DISTINCT does (schema.Index.NullsNotDistinct): two
@@ -299,6 +310,41 @@ func duplicatesCheck(table string, ix schema.Index) checks {
 		NullsNotDistinct: ix.NullsNotDistinct}}
 }
 
+// uniqueExprCheck is duplicatesCheck for the unique index named name of def's
+// table that a description has no place for, one with an expression key, read
+// from the CREATE INDEX def carries: nil for an index that is not unique, and
+// for one whose keys no query can compare as the index does, which the engine
+// then refuses in its own words.
+func uniqueExprCheck(def Table, table, name string) checks {
+	var key ddl.UniqueKey
+	var err error
+	switch ct := def.(type) {
+	case *ddl.CreateTableReady[pg.Dialect]:
+		key, err = carriedKey(ct.CarriedIndexes(), name)
+	case *ddl.CreateTableReady[sqliteddl.Dialect]:
+		key, err = carriedKey(ct.CarriedIndexes(), name)
+	case *ddl.CreateTableReady[mysql.Dialect]:
+		key, err = carriedKey(ct.CarriedIndexes(), name)
+	}
+	if err != nil || len(key.Exprs) == 0 {
+		return nil
+	}
+	return checks{{Kind: CheckDuplicates, Table: table, Name: name, Exprs: key.Exprs, Where: key.Where, NullsNotDistinct: key.NullsNotDistinct}}
+}
+
+// carriedKey is the unique key of the index of ixs named name, its zero value
+// when none has the name or it does not say its key.
+func carriedKey[D render.Dialect](ixs []ddl.CarriedIndex[D], name string) (ddl.UniqueKey, error) {
+	for _, ix := range ixs {
+		if k, ok := ix.(interface {
+			UniqueKey() (ddl.UniqueKey, error)
+		}); ok && ix.IndexName() == name {
+			return k.UniqueKey()
+		}
+	}
+	return ddl.UniqueKey{}, nil
+}
+
 // statedCollations is collations, one per key, cloned, or nil when no key
 // states one, so a check of an index with no key collation is the value it
 // was before keys could state one, and a versioned file holding it keeps its
@@ -312,6 +358,9 @@ func statedCollations(collations []string) []string {
 
 // runDuplicates runs a CheckDuplicates.
 func runDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+	if len(c.Exprs) > 0 {
+		return runExprDuplicates(ctx, d, q, c)
+	}
 	// what names the index, or an unnamed key by its columns, which is all
 	// it has until the engine names it.
 	what := fmt.Sprintf("index %q", c.Name)
@@ -344,6 +393,40 @@ func runDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataChe
 	}
 	return fmt.Errorf("%w: %s on %s: %s rows hold (%s) values the index compares as one key, among them (%s) and (%s); remove or change the duplicates, then run again",
 		ErrDuplicateKeys, what, c.Table, count, keysText(c.Columns, c.Collations), quoteEach(low), quoteEach(high))
+}
+
+// runExprDuplicates runs a CheckDuplicates whose keys are Exprs. The keys are
+// read in a subquery and grouped by their names there, since an engine reads
+// a constant in GROUP BY, the key of an index that lets a table hold one row,
+// as a position or not at all.
+func runExprDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+	keys, read, sel := make([]string, len(c.Exprs)), make([]string, len(c.Exprs)), make([]string, len(c.Exprs))
+	var conds []string
+	for i, e := range c.Exprs {
+		keys[i] = d.QuoteIdent("sqlb_key" + strconv.Itoa(i+1))
+		read[i] = e + " AS " + keys[i]
+		sel[i] = "min(" + resultText(d, keys[i]) + ")"
+		if !c.NullsNotDistinct {
+			conds = append(conds, keys[i]+" IS NOT NULL")
+		}
+	}
+	inner := "SELECT " + strings.Join(read, ", ") + " FROM " + c.Table
+	if c.Where != "" {
+		inner += " WHERE (" + c.Where + ")"
+	}
+	query := "SELECT " + strings.Join(sel, ", ") + ", " + textOf(d, "count(*)") + " FROM (" + inner + ") AS " + d.QuoteIdent("sqlb_keys")
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	values, found, err := firstRow(ctx, q, query+" GROUP BY "+strings.Join(keys, ", ")+" HAVING count(*) > 1 LIMIT 1", len(keys)+1)
+	switch {
+	case err != nil:
+		return fmt.Errorf("checking %s for duplicate keys of index %q: %w", c.Table, c.Name, err)
+	case !found:
+		return nil
+	}
+	return fmt.Errorf("%w: index %q on %s: %s rows hold (%s) = (%s); remove or change the duplicates, then run again",
+		ErrDuplicateKeys, c.Name, c.Table, values[len(keys)], strings.Join(c.Exprs, ", "), quoteEach(values[:len(keys)]))
 }
 
 // keysText is an index's keys for a message, each with the collation it

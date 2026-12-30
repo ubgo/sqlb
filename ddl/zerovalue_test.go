@@ -42,6 +42,7 @@ func TestZeroValues_AreRefused(t *testing.T) {
 		Exempt: map[string]string{
 			"ColumnFacts":  "a report ColumnDef returns; nothing takes one back",
 			"ColumnExtras": "what a statement passes to WriteColumn; a caller never builds one",
+			"UniqueKey":    "what CreateIndexReady.UniqueKey returns; nothing takes one back",
 			"Statement":    "a rendered statement, text plus flags; a zero one is an empty statement a runner would send, and every builder here produces its own",
 		},
 	})

@@ -64,7 +64,8 @@ type indexChange struct {
 	// name is the declared index's name.
 	name string
 	// desc is its description, nil for an engine index, which is matched
-	// by name and has no description to check rows against.
+	// by name; its rows are checked by its statement's own keys
+	// (uniqueExprCheck).
 	desc *schema.Index
 	// path is the index's path; why says what the catalogue showed.
 	path, why string
@@ -122,6 +123,8 @@ func (p *planner) planIndex(c indexChange) {
 		// know it, so it is breaking (Effect's own definition).
 		ch.effect = EffectBreaking
 		ch.check = duplicatesCheck(ix.table.Qualified(p.cfg.Dialect), *c.desc)
+	} else if c.desc == nil {
+		ch.check = uniqueExprCheck(c.t.def, ix.table.Qualified(p.cfg.Dialect), c.name)
 	}
 	p.changes = append(p.changes, ch)
 }

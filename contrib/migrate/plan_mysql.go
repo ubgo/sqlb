@@ -419,6 +419,8 @@ func (p *planner) planMySQLIndex(c indexChange) {
 	}
 	if c.desc != nil && c.desc.Unique {
 		ch.effect, ch.check = EffectBreaking, duplicatesCheck(table, *c.desc)
+	} else if c.desc == nil {
+		ch.check = uniqueExprCheck(ct, table, c.name)
 	}
 	p.changes = append(p.changes, ch)
 }
