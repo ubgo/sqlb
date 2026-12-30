@@ -3,6 +3,7 @@ package migrate
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
@@ -151,4 +152,37 @@ func (x postgresIndex) describeName() string {
 		return "a UNIQUE constraint"
 	}
 	return fmt.Sprintf("a %T", x.carried)
+}
+
+// saidTwice is every UNIQUE constraint of t that its CREATE TABLE states
+// after another of the same key. Postgres makes the first alone and says
+// nothing (measured on 17 and 18), where ALTER TABLE ... ADD CONSTRAINT makes
+// each, so they are added after the table; otherwise the next start would
+// find them missing.
+func (p *planner) saidTwice(t ownedTable) []schema.Index {
+	ct, ok := t.def.(*ddl.CreateTableReady[pg.Dialect])
+	if !ok {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []schema.Index
+	for _, cl := range ct.TableClauses() {
+		u, ok := cl.(pg.UniqueClause)
+		if !ok {
+			continue
+		}
+		var one schema.Table
+		u.DescribeInto(&one)
+		if len(one.Indexes) != 1 || one.Indexes[0].Name == "" {
+			continue
+		}
+		var b strings.Builder
+		u.WriteSQL(&b, render.NewInlineArgs(ct.Dialect()))
+		key := strings.TrimPrefix(b.String(), "CONSTRAINT "+ct.Dialect().QuoteIdent(one.Indexes[0].Name))
+		if seen[key] {
+			out = append(out, one.Indexes[0])
+		}
+		seen[key] = true
+	}
+	return out
 }

@@ -217,8 +217,9 @@ func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([
 }
 
 // presentIn reports whether the live table lt, the target's table, has the
-// target: the table itself, a column, an index of either list or an invalid
-// one, or a foreign key, check or unique index of the constraint's name.
+// target: the table itself, a column, an index of either list, an invalid one
+// or a UNIQUE constraint's, or a foreign key, check or unique index of the
+// constraint's name.
 func (t dropTarget) presentIn(lt catalog.Table) bool {
 	named := func(n string) bool { return n == t.name }
 	switch t.kind {
@@ -227,10 +228,10 @@ func (t dropTarget) presentIn(lt catalog.Table) bool {
 	case ChangeDropColumn:
 		return slices.ContainsFunc(lt.Columns, func(c catalog.Column) bool { return named(c.Name) })
 	case ChangeDropIndex:
-		return liveIndexNamed(lt, t.name)
+		return liveIndexNamed(lt, t.name) || uniqueNamed(lt, t.name) != nil
 	}
 	_, unique := uniqueIndex(lt, t.name)
-	return unique ||
+	return unique || uniqueNamed(lt, t.name) != nil ||
 		slices.ContainsFunc(lt.ForeignKeys, func(fk schema.ForeignKey) bool { return named(fk.Name) }) ||
 		slices.ContainsFunc(lt.Checks, func(c schema.Check) bool { return named(c.Name) })
 }
@@ -391,6 +392,12 @@ func (t dropTarget) change(d render.Dialect, lt catalog.Table) (change, error) {
 		script, err = pg.AlterTable(t.table).Action(ddl.DropColumn(sqlb.Col[any](t.table, t.name))).Build()
 		detail += ", " + t.why() + "; the table holds " + rowsText(lt.EstimatedRows)
 	case ChangeDropIndex:
+		if uniqueNamed(lt, t.name) != nil {
+			// Postgres drops a constraint's index only with it.
+			script, err = pg.AlterTable(t.table).Clause(pg.DropConstraint(pg.TableConstraint{Table: t.table, Name: t.name})).Build()
+			detail += ", " + t.why() + ", with the UNIQUE constraint it is of"
+			break
+		}
 		s := pg.DropIndex(pg.Index{Schema: t.table.Schema, Name: t.name})
 		if t.concurrently {
 			s = s.Concurrently()

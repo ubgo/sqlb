@@ -33,11 +33,11 @@ import (
 //
 // What cannot be restated exactly from the catalogue is not carried, and is
 // refused as an undeclared object is: a column of the primary key, one with
-// no declared type or with a collation of the application's own, and every
-// foreign key and UNIQUE constraint, since the catalogue does not say whether
-// a key is deferrable or what a conflict does.
+// no declared type or with a collation of the application's own, a UNIQUE
+// constraint comparing under such a collation, and every foreign key, since
+// the catalogue does not say whether one is deferrable.
 
-// carriedNames are the columns and checks of a live SQLite table a rebuild
+// carriedNames are the columns and the constraints, checks and UNIQUE ones, of a live SQLite table a rebuild
 // carries when the declaration it writes lacks them.
 type carriedNames struct {
 	columns, checks []string
@@ -79,15 +79,15 @@ func (o owned) retiredNames(key string) carriedNames {
 }
 
 // carryLive adds to the rebuild of a SQLite table, declared by ct and
-// described by desc, every column and check of the live table lt that names
-// lists and the declaration lacks, as lt has it, but for a relaxed column
-// that refuses an insert leaving it out, which becomes nullable. A check that names a carried
-// column is carried with it, listed or not: it stands or goes with its
-// column. One that cannot be restated is left out, for the caller to refuse
+// described by desc, every column, check and UNIQUE constraint of the live
+// table lt that names lists and the declaration lacks, as lt has it, but for a
+// relaxed column that refuses an insert leaving it out, which becomes
+// nullable. A check that names a carried column, or a UNIQUE constraint on
+// one, is carried with it, listed or not: it stands or goes with its column. One that cannot be restated is left out, for the caller to refuse
 // as lost.
 func carryLive(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, lt catalog.Table, names carriedNames) (*ddl.CreateTableReady[sqliteddl.Dialect], schema.Table) {
 	table := ct.Table()
-	desc.Columns, desc.Checks = slices.Clone(desc.Columns), slices.Clone(desc.Checks)
+	desc.Columns, desc.Checks, desc.Indexes = slices.Clone(desc.Columns), slices.Clone(desc.Checks), slices.Clone(desc.Indexes)
 	var carried []string
 	for _, lc := range lt.Columns {
 		if !slices.Contains(names.columns, lc.Name) || slices.ContainsFunc(desc.Columns, func(c schema.Column) bool { return c.Name == lc.Name }) {
@@ -130,7 +130,54 @@ func carryLive(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, l
 		ct = ct.Constraint(ddl.Check(ddl.TableConstraint{Table: table, Name: lc.Name}, expr.PredicateOf(func(*render.Args) string { return text })))
 		desc.Checks = append(desc.Checks, lc)
 	}
+	for _, u := range lt.UniqueConstraints {
+		listed := u.Name != "" && slices.Contains(names.checks, u.Name) || slices.ContainsFunc(u.Columns, func(c string) bool { return slices.Contains(carried, c) })
+		if !listed || u.Name != "" && slices.ContainsFunc(desc.Indexes, func(ix schema.Index) bool { return ix.Name == u.Name }) {
+			continue
+		}
+		key := keyOf(lt, u)
+		clause, ok := restatedUnique(table, desc, u, key)
+		if !ok {
+			continue
+		}
+		ct = ct.Clause(clause)
+		desc.Indexes = append(desc.Indexes, schema.Index{Name: u.Name, Columns: u.Columns, Unique: true, Orders: key.Orders, Collations: key.Collations})
+	}
 	return ct, desc
+}
+
+// restatedUnique is constraint u of a live table, whose index is key, as a
+// clause of table, described by desc, and whether it can be restated: every
+// column of it is in desc and every collation SQLite's own.
+func restatedUnique(table sqlb.Table, desc schema.Table, u catalog.UniqueConstraint, key schema.Index) (sqliteddl.KeyClause, bool) {
+	parts := make([]sqliteddl.KeyColumn, len(u.Columns))
+	for i, name := range u.Columns {
+		if !slices.ContainsFunc(desc.Columns, func(c schema.Column) bool { return c.Name == name }) {
+			return sqliteddl.KeyClause{}, false
+		}
+		parts[i] = sqliteddl.Key(sqlb.Col[any](table, name))
+		if i < len(key.Collations) && key.Collations[i] != "" {
+			coll := sqliteCollation(key.Collations[i])
+			if coll == 0 {
+				return sqliteddl.KeyClause{}, false
+			}
+			parts[i] = parts[i].Collate(coll)
+		}
+		if i < len(key.Orders) && key.Orders[i].Direction == schema.Descending {
+			parts[i] = parts[i].Desc()
+		}
+	}
+	if len(parts) == 0 {
+		return sqliteddl.KeyClause{}, false
+	}
+	clause := sqliteddl.UniqueOn(parts[0], parts[1:]...)
+	if u.Name != "" {
+		clause = clause.Named(ddl.TableConstraint{Table: table, Name: u.Name})
+	}
+	if u.Conflict != "" {
+		clause = clause.OnConflict(sqliteddl.OrAction(u.Conflict))
+	}
+	return clause, true
 }
 
 // sqliteCarryRefusal is why a SQLite rebuild cannot carry the column lc of lt
@@ -169,7 +216,7 @@ func sqliteCollation(name string) sqliteddl.Collation {
 }
 
 // afterDrop is the live table lt once target t, a column, an index or a
-// check, was dropped from it: what the next drop of the table is planned
+// constraint, was dropped from it: what the next drop of the table is planned
 // from. A column takes the keys, indexes and checks that name it with it.
 func afterDrop(t dropTarget, lt catalog.Table) catalog.Table {
 	on := func(columns []string) bool { return t.kind == ChangeDropColumn && slices.Contains(columns, t.name) }
@@ -178,8 +225,18 @@ func afterDrop(t dropTarget, lt catalog.Table) catalog.Table {
 	lt.Checks = slices.DeleteFunc(slices.Clone(lt.Checks), func(c schema.Check) bool {
 		return named(ChangeDropConstraint, c.Name) || t.kind == ChangeDropColumn && checkNames(c.Expr, t.name)
 	})
-	lt.ForeignKeys = slices.DeleteFunc(slices.Clone(lt.ForeignKeys), func(fk schema.ForeignKey) bool { return on(fk.Columns) })
-	lt.Indexes = slices.DeleteFunc(slices.Clone(lt.Indexes), func(ix schema.Index) bool { return named(ChangeDropIndex, ix.Name) || on(ix.Columns) })
+	lt.ForeignKeys = slices.DeleteFunc(slices.Clone(lt.ForeignKeys), func(fk schema.ForeignKey) bool {
+		return on(fk.Columns) || named(ChangeDropConstraint, fk.Name)
+	})
+	was := lt
+	lt.UniqueConstraints = slices.DeleteFunc(slices.Clone(lt.UniqueConstraints), func(u catalog.UniqueConstraint) bool {
+		return on(u.Columns) || named(ChangeDropConstraint, u.Name) || named(ChangeDropIndex, u.Name)
+	})
+	lt.Indexes = slices.DeleteFunc(slices.Clone(lt.Indexes), func(ix schema.Index) bool {
+		// The index of a constraint goes with the last one on its columns.
+		return named(ChangeDropIndex, ix.Name) || named(ChangeDropConstraint, ix.Name) || on(ix.Columns) ||
+			len(uniquesOn(was, ix.Name)) > 0 && len(uniquesOn(lt, ix.Name)) == 0
+	})
 	lt.EngineIndexes = slices.DeleteFunc(slices.Clone(lt.EngineIndexes), func(ix schema.EngineIndexRef) bool { return named(ChangeDropIndex, ix.Name) })
 	return lt
 }

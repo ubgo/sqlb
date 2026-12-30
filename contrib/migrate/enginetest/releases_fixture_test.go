@@ -290,3 +290,40 @@ func tableText(t *testing.T, e autoEngine, db *sql.DB, table string) string {
 	}
 	return string(b)
 }
+
+// refuseRelease takes a fresh database of prefix through the first release by
+// Auto and requires the second to be refused by Auto, nothing changed, and by
+// Diff, each saying every one of says.
+func refuseRelease(t *testing.T, e autoEngine, prefix string, rc releasesConfig, first, second []migrate.Contribution, says ...string) {
+	t.Helper()
+	cfg := autoConfig(e, prefix)
+	cfg.AllowDrop = !rc.keep
+	db := freshAutoDB(t, e, prefix)
+	if _, err := migrate.Auto(t.Context(), db, cfg, first...); err != nil {
+		t.Fatal(err)
+	}
+	if rc.fill != "" {
+		mustExec(t, db, rc.fill)
+	}
+	before := tableText(t, e, db, prefix+"_widgets")
+	refused := func(by string, err error) {
+		t.Helper()
+		if !errors.Is(err, migrate.ErrRefused) {
+			t.Fatalf("%s: %v, want ErrRefused", by, err)
+		}
+		for _, s := range says {
+			if !strings.Contains(err.Error(), s) {
+				t.Errorf("%s does not say %q: %v", by, s, err)
+			}
+		}
+	}
+	_, err := migrate.Auto(t.Context(), db, cfg, second...)
+	refused("Auto", err)
+	if after := tableText(t, e, db, prefix+"_widgets"); after != before {
+		t.Errorf("a refused release changed\n%s\nto\n%s", before, after)
+	}
+	dir := migrate.Directory{Engine: migrate.Engine(e.name)}
+	dir.Files = []migrate.File{diffRelease(t, cfg, dir, 0, first)}
+	_, err = migrate.Diff(t.Context(), cfg, dir, migrate.DiffOptions{Name: "refused"}, second...)
+	refused("Diff", err)
+}

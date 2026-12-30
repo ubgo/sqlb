@@ -394,6 +394,7 @@ func keepObjects(lt catalog.Table, keep func(kind, name string) bool) catalog.Ta
 	lt.NotValid = slices.DeleteFunc(slices.Clone(lt.NotValid), func(n string) bool { return !keep("check", n) })
 	lt.Columns = slices.DeleteFunc(slices.Clone(lt.Columns), func(c catalog.Column) bool { return !keep("column", c.Name) })
 	lt.Indexes = slices.DeleteFunc(slices.Clone(lt.Indexes), func(ix schema.Index) bool { return !keep("index", ix.Name) })
+	lt.UniqueConstraints = slices.DeleteFunc(slices.Clone(lt.UniqueConstraints), func(u catalog.UniqueConstraint) bool { return !keep("index", u.Name) })
 	lt.EngineIndexes = slices.DeleteFunc(slices.Clone(lt.EngineIndexes), func(ix schema.EngineIndexRef) bool { return !keep("index", ix.Name) })
 	lt.InvalidIndexes = slices.DeleteFunc(slices.Clone(lt.InvalidIndexes), func(ix catalog.InvalidIndex) bool { return !keep("index", ix.Name) })
 	return lt
