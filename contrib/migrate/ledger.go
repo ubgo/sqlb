@@ -83,6 +83,10 @@ type Ledger struct {
 	dialect render.Dialect
 	table   sqlb.Table
 	lock    Locker
+	// lockInSchema is true when lock, built for the bare table name, is to
+	// be named by the connection's schema as well (lockFollowsSchema); false,
+	// the zero value, takes lock as it is.
+	lockInSchema bool
 	// refuseUnknown is RefuseUnknown's switch; false, the zero value, keeps
 	// Apply's original behaviour of ignoring rows it was not given.
 	refuseUnknown bool

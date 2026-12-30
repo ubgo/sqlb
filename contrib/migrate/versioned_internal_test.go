@@ -378,10 +378,12 @@ func TestDiff_VersionSortsLast(t *testing.T) {
 // it back from its operation: a field the change struct gains that opOf and
 // Op.change do not carry fails here, so a versioned file never drops what a
 // run reads. step and file are exempt: a step is looked up by its owner,
-// name and version (or is the view check CheckViews names), and file is
-// what Up attaches while it applies.
+// name and version (or is the view check CheckViews names), file is what Up
+// attaches while it applies, and moved asks for a new plan, which a file,
+// whose operations are fixed, has none of: its CREATE EXTENSION IF NOT EXISTS
+// is run and recorded either way.
 func TestOp_CarriesEveryChangeField(t *testing.T) {
-	exempt := map[string]bool{"step": true, "file": true}
+	exempt := map[string]bool{"step": true, "file": true, "moved": true}
 	var c change
 	v := reflect.ValueOf(&c).Elem()
 	for i := range v.NumField() {

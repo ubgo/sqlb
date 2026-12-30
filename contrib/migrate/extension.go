@@ -217,7 +217,25 @@ func createExtension(x Extension, recorded bool) (change, error) {
 	return change{
 		owner: appOwner, kind: RowExtension, changeKind: ChangeCreateExtension, path: extensionPath(x.Name),
 		detail: detail, script: script, name: x.Name, replaces: recorded, step: x.notBelow,
+		moved: extensionIs(x.Name, true),
 	}, nil
+}
+
+// extensionIs reports whether the database has extension name, when there is
+// true, or lacks it, when there is false: whether a change that creates or
+// drops it was overtaken by a run on another ledger (change.moved).
+func extensionIs(name string, there bool) func(context.Context, sqlb.DBTX) (bool, error) {
+	return func(ctx context.Context, q sqlb.DBTX) (bool, error) {
+		rows, err := q.QueryContext(ctx, "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = $1", name)
+		if err != nil {
+			return false, fmt.Errorf("looking for extension %q: %w", name, err)
+		}
+		found := rows.Next()
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return false, fmt.Errorf("looking for extension %q: %w", name, err)
+		}
+		return found == there, nil
+	}
 }
 
 // notBelow fails when the extension the change just created is below

@@ -261,7 +261,7 @@ func AdoptLedger(ctx context.Context, db *sql.DB, cfg Config) ([]AdoptedRow, err
 	if err := validLegacyLedgers(cfg.Legacy, l); err != nil {
 		return nil, err
 	}
-	conn, err := l.pinConn(ctx, db)
+	l, conn, err := l.runConn(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("migrate: a connection for the adoption: %w", err)
 	}

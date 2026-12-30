@@ -23,8 +23,8 @@ var errNoFunc error = invalid("migrate: RunLocked needs a function to run under 
 
 // RunLocked runs fn in one transaction while the migration lock of cfg's
 // ledger is held: the lock Auto takes for cfg (Config.Ledger.Lock, its
-// default name the ledger table's, on MySQL qualified by the connection's
-// database, with every Config.Legacy entry's lock after it), waiting as that
+// default name the ledger table's, qualified by the connection's schema on
+// Postgres and by its database on MySQL, with every Config.Legacy entry's lock after it), waiting as that
 // lock's LockConfig.Wait says. A run of Auto or of AdoptLedger with the same
 // Config, or a Ledger.Apply under the same lock, waits while fn runs, and fn
 // waits while one of them holds the lock, so another tool's schema step
@@ -94,7 +94,7 @@ func (l Ledger) RunLocked(ctx context.Context, db *sql.DB, fn func(ctx context.C
 	if fn == nil {
 		return errNoFunc
 	}
-	conn, err := l.pinConn(ctx, db)
+	l, conn, err := l.runConn(ctx, db)
 	if err != nil {
 		return fmt.Errorf("migrate: a connection for RunLocked: %w", err)
 	}
