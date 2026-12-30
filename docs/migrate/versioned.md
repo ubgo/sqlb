@@ -188,7 +188,7 @@ The engine tests climb six generations (a column added, an index and a check add
 
 **`migrate.File`**: `Version`, `Name`, `Engine`, `Baseline`, `Ops`. **`migrate.Directory`**: `Engine` and `Files`, in version order. A `migrate.Op` mirrors the change it records: `Owner`, `Row` (`RowChange`, `RowMigration`, `RowStatement`, `RowStep`, `RowExtension`, `RowState`), `Kind` (a `ChangeKind`), `Object`, `Table`, `Effect`, `Generation`, `Detail`, `Rewrites`, `Name`, `Version`, `Replaces` (a row updated rather than inserted: an `OnChange` statement run again, an extension created again), `DoneBy` and `Text` (a `Once` statement a hand-written migration already did, recorded over its text without running), `Rows` (the operation only writes rows, so MySQL runs it in one transaction with its row), `CheckViews` (a SQLite drop after which every view must still prepare), `SQL`, `Checks`, `Rebuild` and `State`. `migrate.RowFile` is the kind of a file's own ledger row.
 
-**`migrate.Rebuild`**: a SQLite rebuild's `Table`, the `DeclaredIndexes` it builds from the declaration (every other index of the table is saved and created again) and the columns it `Loses` on purpose.
+**`migrate.Rebuild`**: a SQLite rebuild's `Table`, the `DeclaredIndexes` it builds from the declaration (every other index of the table is saved and created again), the columns it `Loses` on purpose, and the `[]migrate.RebuildColumn` it `Adds` (`Name`, `Definition`, `Default`), which the data checks need in place before they read the rows.
 
 **`migrate.DataCheck`** is one check a change runs before its statements, as data, of a closed `migrate.CheckKind`:
 

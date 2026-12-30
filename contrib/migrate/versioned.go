@@ -127,6 +127,27 @@ type Rebuild struct {
 	// Loses are the columns the rebuild drops on purpose; losing any other
 	// rolls it back.
 	Loses []string
+	// Adds are the columns the rebuild adds, set when one of the
+	// operation's Checks reads the table's rows, which it then reads with
+	// these columns in place. Empty in a file written before the field
+	// existed, whose checks read the table as it was.
+	Adds []RebuildColumn
+}
+
+// RebuildColumn is a column a SQLite rebuild adds, as its data checks read
+// it. The runner gives it to the old table before the checks, in the
+// rebuild's transaction, and the old table is dropped by the rebuild: SQLite
+// takes a quoted name that is no column for a string, so a check over a
+// column the table lacks would judge every row by the column's name.
+type RebuildColumn struct {
+	// Name is the column's name, bare.
+	Name string
+	// Definition is its type, its collation and, for a generated column, its
+	// expression, as ADD COLUMN takes them.
+	Definition string
+	// Default is the default expression every row is filled with, empty for
+	// none.
+	Default string
 }
 
 // Directory is a versioned directory as the application compiles it: the
@@ -206,7 +227,7 @@ func opOf(c change) Op {
 		Replaces: c.replaces, DoneBy: c.doneBy, Text: c.text, Rows: c.rows, CheckViews: c.checkViews, SQL: c.script, Checks: c.check, State: c.state,
 	}
 	if c.rebuild != nil {
-		op.Rebuild = &Rebuild{Table: c.rebuild.table, DeclaredIndexes: c.rebuild.declaredIndexes, Loses: c.rebuild.loses}
+		op.Rebuild = &Rebuild{Table: c.rebuild.table, DeclaredIndexes: c.rebuild.declaredIndexes, Loses: c.rebuild.loses, Adds: c.rebuild.adds}
 	}
 	return op
 }
@@ -260,7 +281,7 @@ func (op Op) planned() change {
 		replaces: op.Replaces, doneBy: op.DoneBy, text: op.Text, rows: op.Rows, checkViews: op.CheckViews, script: op.SQL, check: op.Checks, state: op.State,
 	}
 	if op.Rebuild != nil {
-		c.rebuild = &rebuildSpec{table: op.Rebuild.Table, declaredIndexes: op.Rebuild.DeclaredIndexes, loses: op.Rebuild.Loses}
+		c.rebuild = &rebuildSpec{table: op.Rebuild.Table, declaredIndexes: op.Rebuild.DeclaredIndexes, loses: op.Rebuild.Loses, adds: op.Rebuild.Adds}
 	}
 	return c
 }

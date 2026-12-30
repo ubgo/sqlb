@@ -239,6 +239,17 @@ func (w *goWriter) op(op Op) {
 		w.str("Table", r.Table)
 		w.list("DeclaredIndexes", r.DeclaredIndexes)
 		w.list("Loses", r.Loses)
+		if len(r.Adds) > 0 {
+			w.raw("Adds: []migrate.RebuildColumn{\n")
+			for _, c := range r.Adds {
+				w.raw("{\n")
+				w.str("Name", c.Name)
+				w.str("Definition", c.Definition)
+				w.str("Default", c.Default)
+				w.raw("},\n")
+			}
+			w.raw("},\n")
+		}
 		w.raw("},\n")
 	}
 	w.str("State", op.State)

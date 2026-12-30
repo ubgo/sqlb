@@ -97,6 +97,11 @@ func (f File) Hash() string {
 			line(" rebuild", quote(r.Table))
 			line("  declared_indexes", listText(r.DeclaredIndexes))
 			line("  loses", listText(r.Loses))
+			// Adds came after the first files were written, so a file with
+			// none keeps the hash it was recorded under.
+			for _, c := range r.Adds {
+				line("  adds", listText([]string{c.Name, c.Definition, c.Default}))
+			}
 		}
 		line(" state", quote(op.State))
 	}
