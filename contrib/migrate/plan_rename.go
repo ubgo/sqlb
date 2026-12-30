@@ -444,8 +444,8 @@ func renameColumnIn(lt *catalog.Table, from, to string) {
 }
 
 // renameColumnInTexts writes the quoted name to in place of column from in
-// every check and partial index's predicate of lt, a clone, as SQLite's RENAME COLUMN rewrites the
-// text it keeps of each. Without it a check whose text still named the old
+// every check, partial index's predicate and generated expression of lt, a
+// clone, as an engine's RENAME COLUMN rewrites what it keeps of each. Without it a check whose text still named the old
 // column would be planned as a changed one, and could not be carried through
 // a rebuild that no longer has the column (plan_sqlite_carry.go).
 func renameColumnInTexts(lt *catalog.Table, from, to string) {
@@ -454,6 +454,9 @@ func renameColumnInTexts(lt *catalog.Table, from, to string) {
 	}
 	for i := range lt.Indexes {
 		lt.Indexes[i].Where = renameInCheck(lt.Indexes[i].Where, from, to)
+	}
+	for i := range lt.Columns {
+		lt.Columns[i].Generated.Expr = renameInCheck(lt.Columns[i].Generated.Expr, from, to)
 	}
 }
 

@@ -55,6 +55,17 @@ type releaseSpec struct {
 	cols   []ddl.ColumnSpec
 	keys   []releaseKey
 	checks []releaseCheck
+	gen    []releaseGenerated
+	// named is what the release calls the name column, name when empty.
+	named string
+}
+
+// releaseGenerated is a text column of a release computed by expr: stored on
+// Postgres, whose 17 has no other, and elsewhere when stored says so.
+type releaseGenerated struct {
+	name   string
+	expr   sqlb.Expr[string]
+	stored bool
 }
 
 // releaseCheck is a named check of a release.
@@ -81,7 +92,12 @@ func shortText(e autoEngine, c ddl.ColumnDef[string]) ddl.ColumnDef[string] {
 func widgetsSpec(e autoEngine, prefix string, spec releaseSpec) migrate.Table {
 	w := widgetsT(prefix)
 	id := sqlb.Col[int64](w, "id")
-	cols := append([]ddl.ColumnSpec{ddl.Column(id), shortText(e, ddl.Column(sqlb.Col[string](w, "name")))}, spec.cols...)
+	cols := []ddl.ColumnSpec{ddl.Column(id), shortText(e, ddl.Column(sqlb.Col[string](w, cmp.Or(spec.named, "name"))))}
+	// Before the columns it may be computed from, which a plan orders.
+	for _, g := range spec.gen {
+		cols = append(cols, shortText(e, ddl.Column(sqlb.Col[string](w, g.name))).Nullable())
+	}
+	cols = append(cols, spec.cols...)
 	col := func(n string) sqlb.Expr[string] { return sqlb.Col[string](w, n) }
 	switch e.name {
 	case render.DialectPostgres:
@@ -96,6 +112,9 @@ func widgetsSpec(e autoEngine, prefix string, spec releaseSpec) migrate.Table {
 		for _, c := range spec.checks {
 			ct = ct.Constraint(ddl.Check(ddl.TableConstraint{Table: w, Name: c.name}, c.pred))
 		}
+		for _, g := range spec.gen {
+			ct = ct.Clause(pg.GeneratedStored(col(g.name), g.expr))
+		}
 		return ct
 	case render.DialectSQLite:
 		ct := sqliteddl.CreateTable(w).Columns(cols).Clause(sqliteddl.PrimaryKey(id))
@@ -109,6 +128,13 @@ func widgetsSpec(e autoEngine, prefix string, spec releaseSpec) migrate.Table {
 		for _, c := range spec.checks {
 			ct = ct.Constraint(ddl.Check(ddl.TableConstraint{Table: w, Name: c.name}, c.pred))
 		}
+		for _, g := range spec.gen {
+			if g.stored {
+				ct = ct.Clause(sqliteddl.GeneratedStored(col(g.name), g.expr))
+				continue
+			}
+			ct = ct.Clause(sqliteddl.GeneratedVirtual(col(g.name), g.expr))
+		}
 		return ct
 	}
 	ct := mysql.CreateTable(w).Columns(cols).Clause(mysql.PrimaryKey(id))
@@ -121,6 +147,13 @@ func widgetsSpec(e autoEngine, prefix string, spec releaseSpec) migrate.Table {
 	}
 	for _, c := range spec.checks {
 		ct = ct.Constraint(ddl.Check(ddl.TableConstraint{Table: w, Name: c.name}, c.pred))
+	}
+	for _, g := range spec.gen {
+		if g.stored {
+			ct = ct.Clause(mysql.GeneratedStored(col(g.name), g.expr))
+			continue
+		}
+		ct = ct.Clause(mysql.GeneratedVirtual(col(g.name), g.expr))
 	}
 	return ct
 }

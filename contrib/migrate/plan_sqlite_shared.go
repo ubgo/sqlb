@@ -205,7 +205,7 @@ func extensionSpecs(x ownedTable) []ddl.ColumnSpec {
 
 // carriedDifference is how column c, as table declares it, differs from the
 // live column of its name, empty when it does not: missing, or its type,
-// nullability or default.
+// nullability, default or generated expression.
 func carriedDifference(table schema.Table, c schema.Column, live map[string]catalog.Column) string {
 	lc, ok := live[c.Name]
 	if !ok {
@@ -220,6 +220,9 @@ func carriedDifference(table schema.Table, c schema.Column, live map[string]cata
 	}
 	if catalog.CompareDefault(c, lc.Default) == catalog.DefaultsDiffer {
 		what = append(what, "default")
+	}
+	if g, kind, stored := generatedDifference(c.Generated, lc.Generated); kind || stored || !sameGeneratedText(c.Generated.Expr, lc.Generated.Expr) {
+		what = append(what, "generated: "+g)
 	}
 	if len(what) == 0 {
 		return ""

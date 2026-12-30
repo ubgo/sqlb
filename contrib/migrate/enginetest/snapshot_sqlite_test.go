@@ -21,7 +21,7 @@ import (
 // lacked when it began.
 
 // liteColumnsQuery is the catalogue's column read, held for one table.
-const liteColumnsQuery = `"notnull", pk, dflt_value FROM pragma_table_info`
+const liteColumnsQuery = `"notnull", pk, dflt_value, hidden FROM pragma_table_xinfo`
 
 // heldLiteConnector opens modernc SQLite connections whose queries pass
 // through a heldQuery, held only for the table named table.

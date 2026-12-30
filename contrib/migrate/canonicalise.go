@@ -115,8 +115,9 @@ func canonicalise(ctx context.Context, q execQuerier, d render.Dialect, o owned,
 
 // comparePredicates records cmp's verdict on every pair of a declared and a
 // live predicate whose texts differ: each declared partial index's with each
-// live one's, each declared check's with each live check's, on every declared
-// table the database has.
+// live one's, each declared check's with each live check's, each generated
+// column's expression with the live one's (generatedPredicate), on every
+// declared table the database has.
 func comparePredicates(out canonical, cmp catalog.PredicateComparer, o owned, live catalog.Snapshot) {
 	for _, t := range slices.Concat(o.tables, o.extends) {
 		key := catalog.Key(t.desc.Schema, t.desc.Name)
@@ -125,6 +126,7 @@ func comparePredicates(out canonical, cmp catalog.PredicateComparer, o owned, li
 			continue
 		}
 		var declaredWhere, liveWhere, declaredChecks, liveChecks []string
+		pairs := [][2][]string{}
 		for _, ix := range t.desc.Indexes {
 			if ix.Where != "" {
 				declaredWhere = append(declaredWhere, ix.Where)
@@ -141,7 +143,14 @@ func comparePredicates(out canonical, cmp catalog.PredicateComparer, o owned, li
 		for _, c := range lt.Checks {
 			liveChecks = append(liveChecks, c.Expr)
 		}
-		for _, pair := range [][2][]string{{declaredWhere, liveWhere}, {declaredChecks, liveChecks}} {
+		for _, c := range t.desc.Columns {
+			for _, lc := range lt.Columns {
+				if c.Name == lc.Name && c.Generated.Expr != "" && lc.Generated.Expr != "" {
+					pairs = append(pairs, [2][]string{{generatedPredicate(c.Generated.Expr)}, {generatedPredicate(lc.Generated.Expr)}})
+				}
+			}
+		}
+		for _, pair := range append(pairs, [2][]string{declaredWhere, liveWhere}, [2][]string{declaredChecks, liveChecks}) {
 			for _, dp := range pair[0] {
 				for _, lp := range pair[1] {
 					k := predicatePair{table: key, declared: dp, live: lp}

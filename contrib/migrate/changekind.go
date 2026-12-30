@@ -138,6 +138,13 @@ const (
 	// A collation the column has that no definition declared is drift, which
 	// is refused, never changed.
 	ChangeAlterCollation
+	// ChangeAlterGenerated changes a generated column's expression to the
+	// declared one: Postgres ALTER COLUMN ... SET EXPRESSION (17 and later),
+	// MySQL MODIFY COLUMN, the SQLite rebuild, which also makes a stored
+	// column virtual and back. It is breaking, since a release from before it
+	// reads values it does not expect; no value is lost, each is computed
+	// again.
+	ChangeAlterGenerated
 )
 
 // changeKindNames is each kind's name as a plan, a refusal and a ledger row's
@@ -172,6 +179,7 @@ var changeKindNames = map[ChangeKind]string{
 	ChangeDropExtension:      "drop extension",
 	ChangeMoveTable:          "move table",
 	ChangeAlterCollation:     "alter collation",
+	ChangeAlterGenerated:     "alter generated",
 }
 
 // String is the kind's name, "add column". The zero value is "authored": it is
@@ -248,6 +256,7 @@ var changeClasses = map[ChangeKind]changeClass{
 	ChangeDropExtension:      classDrop,
 	ChangeMoveTable:          classSafe,
 	ChangeAlterCollation:     classDataChecked,
+	ChangeAlterGenerated:     classSafe,
 }
 
 // support is what one engine does with one kind of change.
@@ -327,6 +336,7 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeDropExtension:      {supportRuns, supportSkipped, supportSkipped},
 	ChangeMoveTable:          {supportRuns, supportRuns, supportRuns},
 	ChangeAlterCollation:     {supportRuns, supportRuns, supportRuns},
+	ChangeAlterGenerated:     {supportRuns, supportRuns, supportRuns},
 }
 
 // ErrNotInPhase1 is something a run on SQLite or MySQL does not make there:

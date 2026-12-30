@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/ubgo/sqlb/schema"
 )
 
 // What the owner declared when it last recorded a state is what tells a
@@ -38,6 +40,10 @@ type recordedState struct {
 	// definition stated them, by the index's path, in the encoding's list
 	// form; an index whose keys stated none is absent.
 	keyCollations map[string]string
+	// generated is each recorded generated column's expression as its
+	// definition wrote it, by the column's path; a column that is not
+	// generated is absent.
+	generated map[string]string
 }
 
 // declares reports whether the recorded state declared the object at path.
@@ -70,9 +76,17 @@ func (r recordedState) collationOf(path string) string { return r.collations[pat
 // definitions, which a plan refuses rather than undoes.
 func (r recordedState) keyCollationsOf(path string) string { return r.keyCollations[path] }
 
+// generatedOf is the expression the recorded state declared for the generated
+// column at path, as Describe gave it to the encoding, and empty for none. It
+// tells an expression the definition changed from one the engine only prints
+// otherwise, the way defaultOf does for a default.
+func (r recordedState) generatedOf(path string) string { return r.generated[path] }
+
 // renamed is r read through the rename hints of h: every path recorded
 // under a name a table or an object had is the path it has now, a table's
-// objects moving with it, and a column's recorded default with its column.
+// objects moving with it, and a column's recorded default with its column. A
+// generated column's expression names the columns it is computed from as they
+// are now, since a rename rewrites it in the database and in the definition.
 // A state written before a rename ran declares the object under its old
 // name; without this, the renamed object would read as declared for the
 // first time, and any change made in the same generation as the rename
@@ -95,7 +109,7 @@ func (r recordedState) renamed(h hints) recordedState {
 		}
 		return path
 	}
-	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults)), checks: make(map[string]string, len(r.checks)), collations: make(map[string]string, len(r.collations)), keyCollations: make(map[string]string, len(r.keyCollations))}
+	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults)), checks: make(map[string]string, len(r.checks)), collations: make(map[string]string, len(r.collations)), keyCollations: make(map[string]string, len(r.keyCollations)), generated: make(map[string]string, len(r.generated))}
 	for p := range r.declared {
 		out.declared[move(p)] = true
 	}
@@ -110,6 +124,24 @@ func (r recordedState) renamed(h hints) recordedState {
 	}
 	for p, c := range r.keyCollations {
 		out.keyCollations[move(p)] = c
+	}
+	for p, expr := range r.generated {
+		p = move(p)
+		table, _, _ := strings.Cut(p, " column ")
+		for now, olds := range h.objectsFrom {
+			for _, old := range olds {
+				to, isColumn := strings.CutPrefix(now, table+" column ")
+				from, same := strings.CutPrefix(old, table+" column ")
+				if !isColumn || !same {
+					continue
+				}
+				from, err := strconv.Unquote(from)
+				if err == nil {
+					expr = renameInCheck(expr, from, to)
+				}
+			}
+		}
+		out.generated[p] = expr
 	}
 	return out
 }
@@ -133,7 +165,7 @@ var pathWords = map[string]bool{
 // line: a retired object is one the owner no longer declared. An empty text
 // is no state recorded.
 func parseState(text string) (recordedState, error) {
-	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}, keyCollations: map[string]string{}}
+	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}, keyCollations: map[string]string{}, generated: map[string]string{}}
 	if text == "" {
 		return r, nil
 	}
@@ -175,6 +207,14 @@ func parseState(text string) (recordedState, error) {
 			// An index writes its keys' own collations on its collations
 			// line (writeIndex), only when one states one.
 			r.keyCollations[prefixes[len(prefixes)-1]] = value
+		}
+		if field == "generated" {
+			// Only a column writes a generated line (writeColumn).
+			var c schema.Column
+			if err := columnField(&c, field, value); err != nil {
+				return recordedState{}, fmt.Errorf("%w: line %d: a generated expression that does not read: %q", errBadState, i+3, value)
+			}
+			r.generated[prefixes[len(prefixes)-1]] = c.Generated.Expr
 		}
 		last := len(prefixes)
 		if field == "retired" {

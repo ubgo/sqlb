@@ -25,6 +25,10 @@ const (
 	// definition states none: SQLite has no table or database default, so
 	// it is every table's Collation and every such column's.
 	SQLiteDefaultCollation = "BINARY"
+	// sqliteVirtualColumn and sqliteStoredColumn are pragma_table_xinfo's
+	// hidden for the two kinds of generated column.
+	sqliteVirtualColumn = 2
+	sqliteStoredColumn  = 3
 	// sqliteAllTablesQuery is Tables on SQLite.
 	sqliteAllTablesQuery = `SELECT schema, name FROM pragma_table_list
 		WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'
@@ -35,8 +39,11 @@ const (
 	sqliteTableQuery = `SELECT "strict", wr FROM pragma_table_list
 		WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%' AND name = ?`
 	// sqliteColumnsQuery reads the columns in the table's order; pk is the
-	// column's position in the primary key, 0 for none.
-	sqliteColumnsQuery = `SELECT name, lower(type), "notnull", pk, dflt_value FROM pragma_table_info(?) ORDER BY cid`
+	// column's position in the primary key, 0 for none. pragma_table_xinfo
+	// lists the generated columns pragma_table_info leaves out, hidden 2 for
+	// a virtual one and 3 for a stored one; 1 is a virtual table's hidden
+	// column, which is not the table's.
+	sqliteColumnsQuery = `SELECT name, lower(type), "notnull", pk, dflt_value, hidden FROM pragma_table_xinfo(?) WHERE hidden <> 1 ORDER BY cid`
 	// sqlitePKIndexQuery names the index SQLite made for a primary key, if
 	// any. A rowid table's key has one unless the key is the rowid itself,
 	// which is the one case SQLite enforces NOT NULL without being told; its
@@ -133,7 +140,7 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 	if err := queryOne(ctx, q, sqliteTableSQLQuery, []any{name}, &create); err != nil {
 		return err
 	}
-	collations := sqliteCollations(create.String)
+	collations, generated := sqliteCollations(create.String), sqliteGenerated(create.String)
 	t := b.table(sqliteMainSchema, name)
 	t.EstimatedRows = sqliteNoEstimate
 	t.Collation = SQLiteDefaultCollation
@@ -144,14 +151,17 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 	var key []keyed
 	err = eachRow(ctx, q, sqliteColumnsQuery, []any{name}, func(rows *sql.Rows) error {
 		var c, typ string
-		var notnull, pk int
+		var notnull, pk, hidden int
 		var dflt sql.NullString
-		if err := rows.Scan(&c, &typ, &notnull, &pk, &dflt); err != nil {
+		if err := rows.Scan(&c, &typ, &notnull, &pk, &dflt, &hidden); err != nil {
 			return err
 		}
 		col := Column{Name: c, Type: typ, Nullable: notnull == 0 && (pk == 0 || !keyEnforced), Collation: SQLiteDefaultCollation}
 		if coll, ok := collations[sqliteFold(c)]; ok {
 			col.Collation = coll
+		}
+		if hidden >= sqliteVirtualColumn {
+			col.Generated = schema.Generated{Expr: generated[sqliteFold(c)], Stored: hidden == sqliteStoredColumn}
 		}
 		if dflt.Valid {
 			v := dflt.String
@@ -291,22 +301,13 @@ func sqliteForeignKeyNames(create string) []string {
 	return out
 }
 
-// sqliteCollations is the collation every column of a CREATE TABLE as SQLite
-// stores it states, keyed by the column's name folded as SQLite folds a name
-// (sqliteFold); a column that states none is absent. SQLite keeps a column's
-// collation nowhere else: no pragma reports it (pragma_table_xinfo has none,
-// measured on 3.50.3), and ALTER TABLE ADD COLUMN and RENAME COLUMN rewrite
-// this text, so it is always current. A column definition is an element of
-// the statement's list that does not open with a table constraint's keyword;
-// its COLLATE is the keyword outside every parenthesis, so a COLLATE inside a
-// CHECK, a DEFAULT or a generated expression is never read as the column's.
-// When a definition states two, the last is the one SQLite applies, measured.
-// The name is the one written, unquoted, with SQLite's built-in collations
-// spelled as sqlite.ColumnCollate describes them, BINARY, NOCASE and RTRIM,
-// since SQLite reads a collation's name without case.
-func sqliteCollations(create string) map[string]string {
+// sqliteColumnDefs calls fn with every column definition of a CREATE TABLE as
+// SQLite stores it: the column's name folded as SQLite folds a name
+// (sqliteFold), and the definition's tokens, its name first. A definition is
+// an element of the statement's list that does not open with a table
+// constraint's keyword.
+func sqliteColumnDefs(create string, fn func(name string, toks []string)) {
 	toks := sqliteBody(create)
-	out := map[string]string{}
 	start := 0
 	for i := 0; i <= len(toks); i++ {
 		if i < len(toks) && toks[i] != "," {
@@ -314,15 +315,47 @@ func sqliteCollations(create string) map[string]string {
 		}
 		el := toks[start:i]
 		start = i + 1
-		if len(el) == 0 || sqliteTableConstraint(el[0]) {
-			continue
-		}
-		for j := 1; j+1 < len(el); j++ {
-			if strings.EqualFold(el[j], "COLLATE") {
-				out[sqliteFold(sqliteUnquote(el[0]))] = sqliteCollationName(sqliteUnquote(el[j+1]))
-			}
+		if len(el) > 0 && !sqliteTableConstraint(el[0]) {
+			fn(sqliteFold(sqliteUnquote(el[0])), el)
 		}
 	}
+}
+
+// sqliteCollations is the collation every column of a CREATE TABLE states,
+// by the column's folded name; a column that states none is absent. SQLite
+// keeps a column's collation only in this text (no pragma reports it), which
+// ALTER TABLE ... ADD COLUMN and RENAME COLUMN keep current. Its COLLATE is
+// the keyword outside every parenthesis, so a COLLATE inside a CHECK, a
+// DEFAULT or a generated expression is never read as the column's. When a
+// definition states two, the last is the one SQLite applies, measured. The
+// name is the one written, unquoted, with SQLite's built-in collations
+// spelled as sqlite.ColumnCollate describes them, BINARY, NOCASE and RTRIM,
+// since SQLite reads a collation's name without case.
+func sqliteCollations(create string) map[string]string {
+	out := map[string]string{}
+	sqliteColumnDefs(create, func(name string, def []string) {
+		for j := 1; j+1 < len(def); j++ {
+			if strings.EqualFold(def[j], "COLLATE") {
+				out[name] = sqliteCollationName(sqliteUnquote(def[j+1]))
+			}
+		}
+	})
+	return out
+}
+
+// sqliteGenerated is the expression of every generated column of a CREATE
+// TABLE, by the column's folded name, as written between the parentheses
+// after its AS; pragma_table_xinfo says a column is generated and not from
+// what.
+func sqliteGenerated(create string) map[string]string {
+	out := map[string]string{}
+	sqliteColumnDefs(create, func(name string, def []string) {
+		for j := 1; j+1 < len(def); j++ {
+			if e := def[j+1]; strings.EqualFold(def[j], "AS") && strings.HasPrefix(e, "(") {
+				out[name] = strings.TrimSpace(e[1 : len(e)-1])
+			}
+		}
+	})
 	return out
 }
 

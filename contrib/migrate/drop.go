@@ -24,7 +24,8 @@ import (
 // the diff is:
 //
 //   - Order: constraints first, then indexes, then columns, then tables,
-//     each kind by table and name, and a table only after every retired table
+//     each kind by table and name, a generated column before what it is
+//     computed from, and a table only after every retired table
 //     whose foreign key references it (reverse foreign-key order), so a drop
 //     finds nothing an earlier one of the phase removes still in its way.
 //   - Never CASCADE. A drop is refused while an object it does not drop
@@ -193,6 +194,13 @@ func planDrops(d render.Dialect, targets []dropTarget, live catalog.Snapshot) ([
 				blocking = append(blocking, dependentText(dep))
 			}
 		}
+		if t.kind == ChangeDropColumn && engine == render.DialectSQLite {
+			// Postgres and MySQL refuse it themselves, naming the column;
+			// SQLite's rebuild would write a table that does not build.
+			for _, c := range computedFrom(lt, t.name) {
+				blocking = append(blocking, "generated column "+quote(c))
+			}
+		}
 		if len(blocking) > 0 {
 			remedy := "retire that too, or remove it first"
 			if t.pruned {
@@ -254,15 +262,26 @@ func uniqueIndex(lt catalog.Table, name string) (schema.Index, bool) {
 	return lt.Indexes[i], true
 }
 
+// columnsByDepth orders two retired columns of one table: a generated column
+// before the columns it is computed from (generatedDepth), which every engine
+// refuses to drop while it is there.
+func columnsByDepth(a, b dropTarget, live catalog.Snapshot) int {
+	if a.kind != ChangeDropColumn || b.kind != ChangeDropColumn || a.key() != b.key() {
+		return 0
+	}
+	return byDepth(live.Tables[a.key()], a.name, b.name)
+}
+
 // dropOrder is targets in the order they drop: by kind (dropRank), then by
-// table and name, with each table after every other target table whose
+// table and name, a generated column before the columns it is computed from,
+// with each table after every other target table whose
 // foreign key references it, so a child is dropped before its parent. A cycle
 // is broken at the first table by name, whose drop the dependents check then
 // refuses unless a retired constraint of the cycle went first.
 func dropOrder(targets []dropTarget, live catalog.Snapshot) []dropTarget {
 	out := slices.Clone(targets)
 	slices.SortFunc(out, func(a, b dropTarget) int {
-		return cmp.Or(cmp.Compare(dropRank[a.kind], dropRank[b.kind]), strings.Compare(a.key(), b.key()), strings.Compare(a.name, b.name))
+		return cmp.Or(cmp.Compare(dropRank[a.kind], dropRank[b.kind]), strings.Compare(a.key(), b.key()), columnsByDepth(a, b, live), strings.Compare(a.name, b.name))
 	})
 	first := slices.IndexFunc(out, func(t dropTarget) bool { return t.kind == ChangeDropTable })
 	if first < 0 {
