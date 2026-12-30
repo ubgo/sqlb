@@ -854,10 +854,6 @@ type ownerPlan struct {
 	// migrations and before changes, which were planned as the catalogue
 	// will read once they ran.
 	renames []change
-	// renamed is the catalogue of the owner's tables as it reads once its
-	// renames ran, which a versioned diff folds in before it plans the
-	// owner again.
-	renamed catalog.Snapshot
 	// changes are the diff's changes, then the owner's statements and steps
 	// that must run, in the order written, then the owner's state row when
 	// its definitions or its generation moved since the last one.
@@ -1000,7 +996,6 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 	outside := outsideNamespace(engine, live, rels)
 	o.namespace = outside.with(live)
 	renames := planRenames(o, live, h, s.refs, s.cfg)
-	p.renamed = renames.after
 	// The diff judges a name against the tables as the renames leave them,
 	// every owner's objects on them included (before claims.view).
 	o.namespace = outside.with(renames.after)

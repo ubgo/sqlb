@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/render"
 )
 
@@ -30,6 +29,10 @@ var errDiffBaseline = errors.New("migrate: a baseline file is the first file of 
 // errVersionedLegacy is versioned mode given Config.Legacy, which it never
 // adopts (V9).
 var errVersionedLegacy error = invalid("migrate: versioned mode does not adopt legacy ledgers; adopt them with Auto or AdoptLedger once, then switch")
+
+// errRenamedTwice is a diff that planned a rename again after recording it,
+// which would never end: a fault of the fold, said instead of looping.
+var errRenamedTwice = errors.New("migrate: a rename was planned again after it was written into the file")
 
 // Diff plans every contribution against the state dir's files reach and
 // returns the next file: every change, hand-written migration, statement,
@@ -99,7 +102,7 @@ func versionedSession(cfg Config, dir Directory, cs []Contribution) (*session, *
 	if err != nil {
 		return nil, nil, err
 	}
-	return s, newFoldedSource(cfg, st), nil
+	return s, newFoldedSource(cfg, st, s.owners), nil
 }
 
 // diffOps plans, from src, what Auto would apply and returns it as
@@ -129,6 +132,7 @@ func (s *session) diffOps(ctx context.Context, src *foldedSource) ([]Op, error) 
 	add(ep.changes)
 	var dropping []owned
 	for _, o := range s.owners {
+		renamed := map[string]bool{}
 		for {
 			p, err := s.plan(ctx, src, o)
 			if err != nil {
@@ -149,9 +153,15 @@ func (s *session) diffOps(ctx context.Context, src *foldedSource) ([]Op, error) 
 				src.declare(o)
 				continue
 			case len(p.renames) > 0:
+				for _, c := range p.renames {
+					if renamed[c.path] {
+						return nil, fmt.Errorf("%w: %s: %s", errRenamedTwice, o.c.Owner, c.path)
+					}
+					renamed[c.path] = true
+				}
 				add(p.renames)
-				if err := src.renamed(o, p.renamed); err != nil {
-					return nil, err
+				if addErr != nil {
+					return nil, addErr
 				}
 				continue
 			}
@@ -176,45 +186,19 @@ func (s *session) diffOps(ctx context.Context, src *foldedSource) ([]Op, error) 
 
 // declare records that o's tables are now its definitions: what applying
 // its plan leaves, the planner's own contract, and the effect V4 gives its
-// hand-written migrations. The overrides its renames left are dropped.
+// hand-written migrations.
 func (f *foldedSource) declare(o owned) {
-	st := ownedState{kept: f.owned[o.c.Owner].kept}
+	next := f.owned[o.c.Owner]
+	next.tables, next.extends, next.enums = nil, nil, nil
 	for _, e := range o.enums {
-		st.enums = append(st.enums, e.desc)
+		next.enums = append(next.enums, e.desc)
 	}
 	for _, t := range o.tables {
-		st.tables = append(st.tables, t.desc)
-		delete(f.overrides, f.key(t.desc.Schema, t.desc.Name))
+		next.tables = append(next.tables, t.desc)
 	}
 	for _, t := range o.extends {
-		st.extends = append(st.extends, t.desc)
+		next.extends = append(next.extends, t.desc)
 	}
-	f.owned[o.c.Owner] = st
-	for k, t := range f.overrides {
-		if t.Name == "" {
-			delete(f.overrides, k)
-		}
-	}
-}
-
-// renamed records the catalogue of o's tables as its renames leave it:
-// each table under its declared name as after reads it, and each old name it
-// had gone.
-func (f *foldedSource) renamed(o owned, after catalog.Snapshot) error {
-	h, err := newHints(o.hintTables(), o.c.Renames, o.c.Retired)
-	if err != nil {
-		return err
-	}
-	for _, t := range o.tables {
-		for _, old := range h.renamedFrom[tablePath(t.desc)] {
-			if _, ok := after.Tables[catalog.Key(t.desc.Schema, old)]; !ok {
-				// A table of no name is a table gone: catalogue drops it.
-				f.overrides[f.key(t.desc.Schema, old)] = catalog.Table{}
-			}
-		}
-		if lt, ok := after.Tables[catalog.Key(t.desc.Schema, t.desc.Name)]; ok {
-			f.overrides[f.key(t.desc.Schema, t.desc.Name)] = lt
-		}
-	}
-	return nil
+	f.settle(o.c.Owner, next, stateHints{}, doubtMigrated)
+	f.owned[o.c.Owner] = next
 }
