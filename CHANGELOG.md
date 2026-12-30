@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/vet/cmd/sqlb 0.1.11] - 2026-12-30
+
+### Changed
+
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.22** (it required v0.1.21), so `go install` builds the command from the versions this repository releases and `task cli:pins` holds. The root's changes are in what `catalog` reads: generated columns on SQLite, and which unique indexes are a `UNIQUE` constraint's.
+
 ## [contrib/migrate 0.1.41] - 2026-12-30
 
 ### Added
