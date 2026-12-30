@@ -66,6 +66,10 @@ type UnrestrictedAddColumn = render.UnrestrictedAddColumn
 // literal default only in parentheses. See render.ExpressionDefaults.
 type ExpressionDefaults = render.ExpressionDefaults
 
+// OffsetAfterLimit is satisfied by a dialect that takes an OFFSET only after a
+// LIMIT, and says which limit is none. See render.OffsetAfterLimit.
+type OffsetAfterLimit = render.OffsetAfterLimit
+
 // UntypedParameters is satisfied by a dialect that must be told a bound
 // parameter's type in a function taking any. See render.UntypedParameters.
 type UntypedParameters = render.UntypedParameters

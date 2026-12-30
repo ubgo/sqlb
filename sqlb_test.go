@@ -255,6 +255,32 @@ func TestLimitOffset_AreBound(t *testing.T) {
 	}
 }
 
+// TestOffset_WithoutALimit pins that an offset alone builds what each engine's
+// grammar takes: SQLite and MySQL have OFFSET only after a LIMIT, so one of
+// every row is written there and nowhere else, and never where a limit is set.
+func TestOffset_WithoutALimit(t *testing.T) {
+	for _, c := range []struct {
+		d         sqlb.Dialect
+		alone, by string
+	}{
+		{sqlb.PostgresDialect{}, " OFFSET $1", " LIMIT $1 OFFSET $2"},
+		{sqlb.SQLiteDialect{}, " LIMIT -1 OFFSET ?", " LIMIT ? OFFSET ?"},
+		{sqlb.MySQLDialect{}, " LIMIT 18446744073709551615 OFFSET ?", " LIMIT ? OFFSET ?"},
+		{sqlb.ClickHouseDialect{}, " OFFSET ?", " LIMIT ? OFFSET ?"},
+	} {
+		all := sqlb.NewSelect(c.d).Exprs(colUserID).From(tblUser)
+		if q := buildOK(t, all.Offset(5)); !strings.HasSuffix(q.SQL, c.alone) || len(q.Args) != 1 {
+			t.Errorf("%s: %s %v, want it to end in %q", sqlb.DialectName(c.d), q.SQL, q.Args, c.alone)
+		}
+		if q := buildOK(t, all.Limit(0).Offset(5)); !strings.HasSuffix(q.SQL, c.by) || len(q.Args) != 2 {
+			t.Errorf("%s: %s %v, want it to end in %q", sqlb.DialectName(c.d), q.SQL, q.Args, c.by)
+		}
+	}
+	if q := buildOK(t, sqlb.NewSelect(sqlb.PostgresDialect{}).Exprs(colUserID).From(tblUser).Offset(5)); strings.Contains(q.SQL, "LIMIT") {
+		t.Errorf("Postgres takes an OFFSET alone: %s", q.SQL)
+	}
+}
+
 func TestOrderBy(t *testing.T) {
 	var d dest
 	q := buildOK(t, sqlb.NewSelect(sqlb.PostgresDialect{}).

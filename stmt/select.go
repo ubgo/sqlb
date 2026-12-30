@@ -224,7 +224,9 @@ func (s *Select[D]) Order(ts ...OrderTerm) *Select[D] {
 // rendered into the statement.
 func (s *Select[D]) Limit(n int) *Select[D] { c := s.derive(); c.limit = n; return c }
 
-// Offset sets the row offset, also bound. Paging far into a large result
+// Offset sets the row offset, also bound. It needs no Limit: on an engine that
+// takes OFFSET only after one (render.OffsetAfterLimit), the statement says a
+// limit of every row. Paging far into a large result
 // with OFFSET is slow on every engine; a keyset predicate in Where is the
 // alternative.
 func (s *Select[D]) Offset(n int) *Select[D] { c := s.derive(); c.offset = n; return c }
@@ -621,6 +623,14 @@ func (s *Select[D]) writeTail(b *strings.Builder, args *Args) {
 		b.WriteString(args.Next(s.limit))
 	}
 	if s.offset >= 0 {
+		// An engine that has OFFSET only after a LIMIT is given the limit
+		// that is none.
+		if all, ok := args.Dialect().(render.OffsetAfterLimit); ok && s.limit < 0 {
+			b.WriteString(sepSpace)
+			b.WriteString(kwLimit)
+			b.WriteString(sepSpace)
+			b.WriteString(all.NoLimit())
+		}
 		b.WriteString(sepSpace)
 		b.WriteString(kwOffset)
 		b.WriteString(sepSpace)

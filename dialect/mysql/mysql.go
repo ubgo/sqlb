@@ -42,6 +42,11 @@ func (Dialect) Name() string { return Name }
 // SupportsLikeEscape reports true: MySQL accepts an ESCAPE clause on LIKE.
 func (Dialect) SupportsLikeEscape() bool { return true }
 
+// NoLimit is 2^64-1, the limit MySQL's manual gives for every row from an
+// offset on: MySQL has OFFSET only after a LIMIT, and refuses a negative one.
+// See render.OffsetAfterLimit.
+func (Dialect) NoLimit() string { return "18446744073709551615" }
+
 // SupportsCombinedAlter reports true: MySQL applies several ALTER TABLE
 // actions in one statement.
 func (Dialect) SupportsCombinedAlter() bool { return true }

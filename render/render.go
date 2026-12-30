@@ -175,6 +175,17 @@ type NumericParameters interface {
 	NumericParam(placeholder string, v any) string
 }
 
+// OffsetAfterLimit is satisfied by a dialect whose grammar has OFFSET only
+// after a LIMIT, and says which limit is none. SQLite and MySQL are the case:
+// "SELECT ... OFFSET 5" alone is a syntax error on both. A SELECT with an
+// offset and no limit writes "LIMIT NoLimit() OFFSET ?" there, so the same
+// statement pages the same rows on every engine. Postgres and ClickHouse
+// decline it: both take an OFFSET alone. The text is the dialect's own
+// constant, never a value from outside.
+type OffsetAfterLimit interface {
+	NoLimit() string
+}
+
 // InsertAliasing is satisfied by dialects that accept "INSERT INTO t AS
 // alias", which Postgres does and MySQL does not. With it, RETURNING and
 // ON CONFLICT ... DO UPDATE may use alias-qualified columns; without it the

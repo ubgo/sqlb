@@ -113,7 +113,7 @@ func Cases() []Case {
 		{"update", "the update builder writes, and only where the predicate says", caseUpdate},
 		{"delete", "the delete builder removes, and only where the predicate says", caseDelete},
 		{"join_group", "a join with an aggregate and GROUP BY scans both sides", caseJoinGroup},
-		{"limit_offset", "LIMIT and OFFSET are bound parameters and page correctly", caseLimitOffset},
+		{"limit_offset", "LIMIT and OFFSET are bound parameters and page correctly, and an OFFSET alone skips rows", caseLimitOffset},
 		{"search_escapes", "Contains, StartsWith and EndsWith match a value's %, _, ! and backslash as themselves", caseSearchEscapes},
 		{"set_ops", "UNION, UNION ALL, INTERSECT and EXCEPT combine two selects with the counts each promises", caseSetOps},
 		{"cte", "WITH and WITH RECURSIVE run, the recursive one counting to a bound", caseCTE},
@@ -482,6 +482,26 @@ func caseLimitOffset(t *testing.T, c Config) {
 	}
 	if email != "b@example.com" {
 		t.Fatalf("LIMIT/OFFSET paged wrong: got %q", email)
+	}
+
+	// An offset alone, as a statement and as a branch of another.
+	rest := sqlb.NewSelect(c.Dialect).
+		Exprs(UserID).
+		From(Users).
+		Order(sqlb.OrderBy(UserID, sqlb.SortAsc)).
+		Offset(1)
+	var n int64
+	for what, from := range map[string]*sqlb.AnySelect{
+		"alone":              rest,
+		"in a set operation": sqlb.NewSelect(c.Dialect).Exprs(UserID).From(Users).Where(sqlb.Eq(UserID, 1)).Union(rest),
+	} {
+		want := map[string]int64{"alone": 2, "in a set operation": 3}[what]
+		if err := one(t, c, sqlb.NewSelect(c.Dialect).Columns(sqlb.Bind(sqlb.Count(), &n)).From(sqlb.Derived(from, "rest"))); err != nil {
+			t.Fatalf("an OFFSET %s: %v", what, err)
+		}
+		if n != want {
+			t.Fatalf("an OFFSET %s left %d rows, want %d", what, n, want)
+		}
 	}
 }
 
