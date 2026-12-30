@@ -330,29 +330,123 @@ func TestKeys_SQLiteCarriesAConstraintAsItIs(t *testing.T) {
 	emptyPlan(t, db, cfg, next)
 }
 
-// TestKeys_SQLiteReferencedKeyStays drops a UNIQUE constraint another table
-// references, which would leave that table's every write failing with a
-// foreign key mismatch: refused, and the key is still there.
+// TestKeys_SQLiteReferencedKeyStays retires a UNIQUE constraint, or a unique
+// index, another table's foreign key refers to: dropped, every write of that
+// table would fail with a foreign key mismatch. The drop waits, naming the
+// table and its key, and the run after the reference is gone makes it. Another
+// key on the same columns serves the reference, so the drop is not put off, nor
+// is that of a key no reference can use: a partial one, or one with a collation
+// of its own.
 func TestKeys_SQLiteReferencedKeyStays(t *testing.T) {
 	e := autoEngines()[render.DialectSQLite]
-	db := freshAutoDB(t, e, "ksj")
-	cfg := allowDrop(autoConfig(e, "ksj"))
 	w := widgetsT("ksj")
 	con := ddl.TableConstraint{Table: w, Name: "ksj_key"}
-	if _, err := migrate.Auto(t.Context(), db, cfg, liteWidgets("ksj", 1, nil, sqliteddl.Unique(nameCol("ksj")).Named(con))); err != nil {
+	cfg := allowDrop(autoConfig(e, "ksj"))
+	index := func(f func(*sqliteddl.CreateIndexQuery) *sqliteddl.CreateIndexReady) migrate.Contribution {
+		id := sqlb.Col[int64](w, "id")
+		ct := sqliteddl.CreateTable(w).Columns([]ddl.ColumnSpec{ddl.Column(id), ddl.Column(nameCol("ksj"))}).Clause(sqliteddl.PrimaryKey(id)).
+			Index(f(sqliteddl.CreateIndex(sqliteddl.Index{Name: "ksj_key"}, w)))
+		return migrate.Contribution{Owner: "acme/widgets", Generation: 1, Tables: []migrate.Table{ct}}
+	}
+	constraint := liteWidgets("ksj", 1, nil, sqliteddl.Unique(nameCol("ksj")).Named(con))
+	unique := index(func(q *sqliteddl.CreateIndexQuery) *sqliteddl.CreateIndexReady {
+		return q.Unique().OnColumns(nameCol("ksj"))
+	})
+	partial := index(func(q *sqliteddl.CreateIndexQuery) *sqliteddl.CreateIndexReady {
+		return q.Unique().OnColumns(nameCol("ksj")).Where(sqlb.NotEq(nameCol("ksj"), ""))
+	})
+	nocase := index(func(q *sqliteddl.CreateIndexQuery) *sqliteddl.CreateIndexReady {
+		return q.Unique().On(sqliteddl.IndexKey(nameCol("ksj")).Collate(sqliteddl.NoCase))
+	})
+	const also, plain = "CREATE UNIQUE INDEX ksj_also ON ksj_widgets (name)", "CREATE UNIQUE INDEX ksj_also ON ksj_widgets (name COLLATE NOCASE)"
+	const uses = `CREATE TABLE ksj_uses (id INTEGER PRIMARY KEY, name TEXT, CONSTRAINT uses_name FOREIGN KEY (name) REFERENCES ksj_widgets (name))`
+	for _, c := range []struct {
+		name  string
+		first migrate.Contribution
+		// refer makes the reference and gone takes it away.
+		refer, gone []string
+		retired     migrate.Retirement
+		says        string
+	}{
+		{"by another table", constraint, []string{uses}, []string{"DROP TABLE ksj_uses"}, migrate.RetireConstraint(con), `foreign key "uses_name" (name) of table "ksj_uses"`},
+		{"by another table, in other letters", constraint, []string{strings.ReplaceAll(uses, "REFERENCES ksj_widgets", "REFERENCES KSJ_Widgets")}, []string{"DROP TABLE ksj_uses"}, migrate.RetireConstraint(con), `foreign key "uses_name" (name) of table "ksj_uses"`},
+		{"retired as an index", constraint, []string{uses}, []string{"DROP TABLE ksj_uses"}, migrate.RetireIndex(w, "ksj_key"), `foreign key "uses_name" (name) of table "ksj_uses"`},
+		{"served by another key", constraint, []string{uses, also}, nil, migrate.RetireConstraint(con), ""},
+		{"beside one of another collation", constraint, []string{uses, plain}, []string{"DROP TABLE ksj_uses"}, migrate.RetireConstraint(con), `foreign key "uses_name" (name) of table "ksj_uses"`},
+		{"a unique index", unique, []string{uses}, []string{"DROP TABLE ksj_uses"}, migrate.RetireIndex(w, "ksj_key"), `foreign key "uses_name" (name) of table "ksj_uses"`},
+		{"a unique index, in other letters", unique, []string{strings.NewReplacer("REFERENCES ksj_widgets (name)", "REFERENCES KSJ_Widgets (NAME)").Replace(uses)}, []string{"DROP TABLE ksj_uses"}, migrate.RetireIndex(w, "ksj_key"), `foreign key "uses_name" (name) of table "ksj_uses"`},
+		{"a unique index served by another", unique, []string{uses, also}, nil, migrate.RetireIndex(w, "ksj_key"), ""},
+		{"a unique index nothing refers to", unique, []string{"CREATE TABLE ksj_uses (id INTEGER PRIMARY KEY, name TEXT)"}, nil, migrate.RetireIndex(w, "ksj_key"), ""},
+		{"a partial index", partial, []string{uses, also}, nil, migrate.RetireIndex(w, "ksj_key"), ""},
+		{"a partial index alone", partial, []string{uses}, nil, migrate.RetireIndex(w, "ksj_key"), ""},
+		{"an index of another collation alone", nocase, []string{uses}, nil, migrate.RetireIndex(w, "ksj_key"), ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := freshAutoDB(t, e, "ksj")
+			if _, err := migrate.Auto(t.Context(), db, cfg, c.first); err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range c.refer {
+				mustExec(t, db, q)
+			}
+			mustExec(t, db, "INSERT INTO ksj_widgets (id, name) VALUES (1, 'bolt')")
+			writes := func(id int, name string) error {
+				_, err := db.ExecContext(t.Context(), "INSERT INTO ksj_uses (id, name) VALUES (?, ?)", id, name)
+				return err
+			}
+			// A key no reference can use leaves the table that refers to it
+			// refusing writes, before the drop as after it.
+			served := !strings.HasSuffix(c.name, " alone")
+			if err := writes(1, "bolt"); (err == nil) != served {
+				t.Fatalf("a write of the table that refers to it: %v", err)
+			}
+			next := liteWidgets("ksj", 2, nil)
+			next.Retired = []migrate.Retirement{c.retired}
+			if c.says != "" {
+				for again := range 2 {
+					res, err := migrate.Auto(t.Context(), db, cfg, next)
+					if err != nil || len(res.Applied) != 0 {
+						t.Errorf("a run while it is referred to applied\n%s%v", res.Applied.Text(), err)
+					}
+					if !slices.ContainsFunc(res.Findings, func(f migrate.Finding) bool {
+						return !f.Refused && strings.Contains(f.Object, "ksj_key") && strings.Contains(f.Message, "waits") && strings.Contains(f.Message, c.says)
+					}) {
+						t.Errorf("nothing says the drop waits for %s: %+v", c.says, res.Findings)
+					}
+					if !hasKey(t, db, "ksj_key") {
+						t.Error("the key is gone")
+					}
+					if err := writes(10+again, "bolt"); err != nil {
+						t.Errorf("the table that refers to it refuses a write: %v", err)
+					}
+				}
+			}
+			for _, q := range c.gone {
+				mustExec(t, db, q)
+			}
+			if res, err := migrate.Auto(t.Context(), db, cfg, next); err != nil || len(res.Applied) != 1 {
+				t.Fatalf("with nothing in the way: applied\n%s%v", res.Applied.Text(), err)
+			}
+			if hasKey(t, db, "ksj_key") {
+				t.Error("the key stays")
+			}
+			if c.gone == nil {
+				if err := writes(2, "bolt"); (err == nil) != served {
+					t.Errorf("a write after the drop: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// hasKey reports whether the key name is there, a constraint or an index.
+func hasKey(t *testing.T, db *sql.DB, name string) bool {
+	t.Helper()
+	var n int
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_master WHERE sql LIKE '%' || ? || '%'", name).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	mustExec(t, db, "CREATE TABLE ksj_uses (name TEXT REFERENCES ksj_widgets (name))")
-	next := liteWidgets("ksj", 2, nil)
-	next.Retired = []migrate.Retirement{migrate.RetireConstraint(con)}
-	if _, err := migrate.Auto(t.Context(), db, cfg, next); err == nil {
-		t.Error("a key another table references was dropped")
-	} else {
-		t.Log(err)
-	}
-	if text := constraintText(t, db, "ksj"); !strings.Contains(text, "ksj_key") {
-		t.Errorf("the key is gone: %s", text)
-	}
+	return n > 0
 }
 
 // TestKeys_SQLiteForeignKeyRenamed renames a foreign key with a hint.
@@ -401,4 +495,88 @@ func TestKeys_RetiredByTheOtherWord(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestKeys_SQLiteReferencedKeyStaysByFiles retires the key while a table of the
+// same application still refers to it: Auto and the files both leave it, start
+// again and again, and drop it in the release that takes the reference away,
+// with its foreign key, its column or its table, whatever the names' order.
+func TestKeys_SQLiteReferencedKeyStaysByFiles(t *testing.T) {
+	e := autoEngines()[render.DialectSQLite]
+	w := widgetsT("ksk")
+	con := ddl.TableConstraint{Table: w, Name: "ksk_key"}
+	for _, k := range []struct {
+		table string
+		index bool // the key is a unique index
+	}{{"ksk_uses", false}, {"ksk_xuses", false}, {"ksk_uses", true}, {"ksk_xuses", true}} {
+		table := k.table
+		uses := sqlb.Table{Name: table}
+		id, name := sqlb.Col[int64](uses, "id"), sqlb.Col[*string](uses, "name")
+		fk := ddl.TableConstraint{Table: uses, Name: "ksk_uses_name"}
+		for _, gone := range []struct {
+			what string
+			migrate.Retirement
+		}{
+			{"its foreign key", migrate.RetireConstraint(fk)},
+			{"its column", migrate.RetireColumn(uses, "name")},
+			{"its table", migrate.RetireTable(uses)},
+		} {
+			t.Run(fmt.Sprintf("%s loses %s, index %t", table, gone.what, k.index), func(t *testing.T) {
+				at := func(gen int) migrate.Contribution {
+					wid := sqlb.Col[int64](w, "id")
+					wt := sqliteddl.CreateTable(w).Columns([]ddl.ColumnSpec{ddl.Column(wid), ddl.Column(nameCol("ksk"))}).Clause(sqliteddl.PrimaryKey(wid))
+					c := migrate.Contribution{Owner: "acme/widgets", Generation: gen}
+					switch {
+					case gen > 1 && k.index:
+						c.Retired = append(c.Retired, migrate.RetireIndex(w, "ksk_key"))
+					case gen > 1:
+						c.Retired = append(c.Retired, migrate.RetireConstraint(con))
+					case k.index:
+						wt = wt.Index(sqliteddl.CreateIndex(sqliteddl.Index{Name: "ksk_key"}, w).Unique().OnColumns(nameCol("ksk")))
+					default:
+						wt = wt.Clause(sqliteddl.Unique(nameCol("ksk")).Named(con))
+					}
+					c.Tables = append(c.Tables, wt)
+					cols := []ddl.ColumnSpec{ddl.Column(id), ddl.Column(name)}
+					clauses := []ddl.TableClause[sqliteddl.Dialect]{sqliteddl.PrimaryKey(id), sqliteddl.ForeignKey(fk, sqliteddl.RefPair(name, sqlb.Col[*string](w, "name")))}
+					if gen == 3 {
+						clauses = clauses[:1]
+						if gone.what == "its column" {
+							cols = cols[:1]
+						}
+						c.Retired = append(c.Retired, gone.Retirement)
+					}
+					if gen < 3 || gone.what != "its table" {
+						c.Tables = append(c.Tables, sqliteddl.CreateTable(uses).Columns(cols).Clause(clauses...))
+					}
+					return c
+				}
+				cfg := allowDrop(autoConfig(e, "ksk"))
+				byAuto, byFiles := freshAutoDB(t, e, "ksk"), freshAutoDB(t, e, "ksk")
+				dir := migrate.Directory{Engine: migrate.Engine(e.name)}
+				for i, c := range []migrate.Contribution{at(1), at(2), at(3)} {
+					if f := diffRelease(t, cfg, dir, i, []migrate.Contribution{c}); len(f.Ops) > 0 {
+						dir.Files = append(dir.Files, f)
+					}
+					for range 2 {
+						if _, err := migrate.Auto(t.Context(), byAuto, cfg, c); err != nil {
+							t.Fatalf("Auto, release %d: %v", i+1, err)
+						}
+						if _, err := migrate.Up(t.Context(), byFiles, cfg, dir, migrate.UpOptions{}, c); err != nil {
+							t.Fatalf("Up, release %d: %v", i+1, err)
+						}
+					}
+					for by, db := range map[string]*sql.DB{"Auto": byAuto, "Up": byFiles} {
+						mustExec(t, db, fmt.Sprintf("INSERT INTO ksk_widgets (id, name) VALUES (%d, 'bolt %d')", i+1, i))
+						if i < 2 {
+							mustExec(t, db, fmt.Sprintf("INSERT INTO %s (id, name) VALUES (%d, 'bolt %d')", table, i+1, i))
+						}
+						if has := hasKey(t, db, "ksk_key"); has != (i < 2) {
+							t.Errorf("%s, release %d: the key is there: %t", by, i+1, has)
+						}
+					}
+				}
+			})
+		}
+	}
 }

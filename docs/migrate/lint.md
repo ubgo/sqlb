@@ -101,7 +101,7 @@ SB103 acme/widgets: table "widgets" index "widgets_by_sku": drops the index; no 
 
 ### SB104
 
-**Drop constraint** (`migrate.LintDropConstraint`). A foreign key, check or `UNIQUE` constraint: the rule it held no longer holds, and rows that break it can be written.
+**Drop constraint** (`migrate.LintDropConstraint`). A foreign key, check or `UNIQUE` constraint: the rule it held no longer holds, and rows that break it can be written. On SQLite any rebuild of a table leaves out the foreign keys its owner retired, since none can be carried, and raises this for each.
 
 ```text
 SB104 acme/orders: table "orders" constraint "orders_total_ck": drops the constraint; the rule it held no longer holds

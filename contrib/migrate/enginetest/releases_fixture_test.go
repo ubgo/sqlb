@@ -226,6 +226,11 @@ type releasesConfig struct {
 	fill string
 	// keep is true for a run that drops nothing.
 	keep bool
+	// anyOrder is true when both ways may leave the columns and checks they
+	// keep in an order of their own.
+	anyOrder bool
+	// autoOnly is true for a release files take elsewhere than Auto does.
+	autoOnly bool
 }
 
 // takeReleases takes a fresh database of prefix through releases by Auto and
@@ -253,6 +258,9 @@ func takeReleases(t *testing.T, e autoEngine, prefix string, rc releasesConfig, 
 		}
 		want = append(want, tableText(t, e, db, prefix+"_widgets"))
 	}
+	if rc.autoOnly {
+		return db
+	}
 	db = freshAutoDB(t, e, prefix)
 	dir := migrate.Directory{Engine: migrate.Engine(e.name)}
 	for i, cs := range releases {
@@ -267,11 +275,25 @@ func takeReleases(t *testing.T, e autoEngine, prefix string, rc releasesConfig, 
 		if again := diffRelease(t, cfg, dir, i, cs); len(again.Ops) != 0 {
 			t.Fatalf("Diff, release %d again, wrote %s", i+1, opsText(again))
 		}
-		if got := tableText(t, e, db, prefix+"_widgets"); got != want[i] {
+		got := tableText(t, e, db, prefix+"_widgets")
+		if rc.anyOrder {
+			got, want[i] = sortedLines(got), sortedLines(want[i])
+		}
+		if got != want[i] {
 			t.Fatalf("release %d by files leaves\n%s\nand by Auto\n%s", i+1, got, want[i])
 		}
 	}
 	return db
+}
+
+// sortedLines is s with its lines sorted, a comma at the end of one left out.
+func sortedLines(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimSuffix(l, ",")
+	}
+	slices.Sort(lines)
+	return strings.Join(lines, "\n")
 }
 
 // diffRelease is Diff's file for release i of cs, which must end.

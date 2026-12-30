@@ -25,7 +25,15 @@ import (
 // Carrying never drops, so a run without Config.AllowDrop keeps every retired
 // object through the rebuild, a check still refusing the rows it refused; the
 // drop phase, planned after it, drops them one at a time, each rebuild
-// carrying the ones still to come. And it changes one thing in what it
+// carrying the ones still to come. A retired foreign key is the exception,
+// since none can be carried: under Config.AllowDrop the first rebuild of the
+// table, whatever it is for, leaves out every one its owner retired
+// (goesWith, rebuildSpec.drops), and without it the rebuild is refused.
+//
+// A rebuild that only a constraint's new name asks for (nameOnly) is never
+// refused for what it would lose, retired or undeclared: the name waits,
+// reported, and the database serves the release as it is. So a library that
+// has learned to make a name it used to leave stops no start. And it changes one thing in what it
 // carries: the owner's own retired column that would refuse an insert leaving
 // it out becomes nullable (plan_retired.go). A
 // check another owner declares with a new predicate is carried with the old
@@ -58,6 +66,17 @@ func (n carriedNames) relaxing() carriedNames {
 // and is n with more's names after its own.
 func (n carriedNames) and(more carriedNames) carriedNames {
 	return carriedNames{columns: slices.Concat(n.columns, more.columns), checks: slices.Concat(n.checks, more.checks), relaxed: slices.Concat(n.relaxed, more.relaxed)}
+}
+
+// goesWith reports whether l, which a rebuild cannot keep, is a foreign key n
+// retires, by its name or with a column of it. No rebuild carries one, so
+// under Config.AllowDrop the first rebuild of the table leaves it out with
+// what else it does; without, none is made. Any other object n retires is
+// carried, or is one a rebuild refuses to lose. n is one owner's own
+// retirements: another's foreign key is that owner's to drop.
+func (n carriedNames) goesWith(l lostObject) bool {
+	return l.kind == lostForeignKey &&
+		(l.name != "" && slices.Contains(n.checks, l.name) || slices.ContainsFunc(l.columns, func(c string) bool { return slices.Contains(n.columns, c) }))
 }
 
 // retiredNames are the columns and constraints owner o retired on the table
@@ -244,6 +263,18 @@ func afterDrop(t dropTarget, lt catalog.Table) catalog.Table {
 			len(uniquesOn(was, ix.Name)) > 0 && len(uniquesOn(lt, ix.Name)) == 0
 	})
 	lt.EngineIndexes = slices.DeleteFunc(slices.Clone(lt.EngineIndexes), func(ix schema.EngineIndexRef) bool { return named(ChangeDropIndex, ix.Name) })
+	return lt
+}
+
+// withoutForeignKeys is lt without the foreign keys whose paths a rebuild of it
+// lists as left out.
+func withoutForeignKeys(lt catalog.Table, paths []string) catalog.Table {
+	tp := tablePath(schema.Table{Schema: lt.Schema, Name: lt.Name})
+	bare := tablePath(schema.Table{Name: lt.Name})
+	lt.ForeignKeys = slices.DeleteFunc(slices.Clone(lt.ForeignKeys), func(fk schema.ForeignKey) bool {
+		l := lostObject{name: fk.Name, columns: fk.Columns}
+		return slices.Contains(paths, l.foreignKeyPath(tp)) || slices.Contains(paths, l.foreignKeyPath(bare))
+	})
 	return lt
 }
 

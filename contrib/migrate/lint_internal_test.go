@@ -172,6 +172,7 @@ func TestLint_RaisesOnlyWhatTheChangeSays(t *testing.T) {
 		{"rename under NewerAllow", change{owner: "a", changeKind: ChangeRenameColumn, path: `table "w" column "n"`, effect: EffectBreaking, generation: 3}, render.DialectPostgres, NewerAllow, lintFloor{}, nil, []LintCode{LintOlderRefused, LintOlderBreaks}},
 		{"enum label", change{owner: "a", changeKind: ChangeAddEnumValue, path: `enum "status" label "c"`, effect: EffectAdditive, detail: "add enum value, after \"b\""}, render.DialectPostgres, 0, lintFloor{}, nil, []LintCode{LintEnumLabel}},
 		{"create enum", change{owner: "a", changeKind: ChangeCreateEnum, path: `enum "status"`, effect: EffectAdditive}, render.DialectPostgres, 0, lintFloor{}, nil, nil},
+		{"a rebuild that leaves out a retired foreign key", change{owner: "a", changeKind: ChangeSetDefault, path: `table "w"`, effect: EffectAdditive, rebuild: &rebuildSpec{table: "w", drops: []string{`table "w" foreign_key "w_v"`}}}, render.DialectSQLite, 0, lintFloor{}, nil, []LintCode{LintDropConstraint}},
 		{"extension drop", change{owner: appOwner, changeKind: ChangeDropExtension, path: `extension "citext"`, effect: EffectBreaking}, render.DialectPostgres, 0, lintFloor{}, nil, []LintCode{LintDropExtension}},
 	} {
 		if got := codes(lint([]change{tc.c, tc.c}, tc.engine, tc.policy, map[string]lintFloor{tc.c.owner: tc.f}, tc.rows)); !slices.Equal(got, tc.want) {

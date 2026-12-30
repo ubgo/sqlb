@@ -560,12 +560,12 @@ func columnRenamedIn(one schema.Table, from, to, quoted string) schema.Table {
 	return one
 }
 
-// drop takes away what op, a drop of a retired object, drops, whoever
+// drop takes away the retired object at path, whoever
 // declared it last: a table with all of it, and with a column every index,
 // foreign key and check on it, but for a MySQL index, which keeps its other
 // columns.
-func (f *foldedSource) drop(op Op) {
-	sch, table, word, name, ok := objectAt(op.Object)
+func (f *foldedSource) drop(path string) {
+	sch, table, word, name, ok := objectAt(path)
 	if !ok {
 		return
 	}
@@ -580,7 +580,7 @@ func (f *foldedSource) drop(op Op) {
 	}
 	var kept []foldedObject
 	for _, o := range ft.objects {
-		if slices.Contains(objectPaths(o.one), op.Object) {
+		if slices.Contains(objectPaths(o.one), path) {
 			continue
 		}
 		if word == "column" && usesColumn(o.one, name) {

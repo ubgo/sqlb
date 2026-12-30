@@ -240,6 +240,11 @@ func (f *foldedSource) add(op Op) error {
 	f.seq++
 	f.rows = recordRow(f.rows, rowOf(op, f.seq))
 	f.noteUniques(op.SQL)
+	if op.Rebuild != nil {
+		for _, path := range op.Rebuild.Drops {
+			f.drop(path)
+		}
+	}
 	o := f.owned[op.Owner]
 	switch {
 	case op.Row == RowState:
@@ -268,7 +273,7 @@ func (f *foldedSource) add(op Op) error {
 		f.owned[op.Owner] = o
 	case op.Row != RowChange:
 	case dropChangeKinds[op.Kind]:
-		f.drop(op)
+		f.drop(op.Object)
 	case renameKinds[op.Kind] && op.Rebuild == nil:
 		f.rename(op)
 	case op.Kind == ChangeDropNotNull || op.Rebuild != nil:
@@ -370,6 +375,18 @@ func (f *foldedSource) read(_ context.Context, names []string) (catalog.Snapshot
 		}
 	}
 	return snap, nil
+}
+
+// referencing is every other table the files hold a foreign key of to table.
+func (f *foldedSource) referencing(_ context.Context, table string) ([]string, error) {
+	var out []string
+	for _, t := range f.catalogue() {
+		if !strings.EqualFold(t.Name, table) && slices.ContainsFunc(t.ForeignKeys, func(fk schema.ForeignKey) bool { return refersTo(fk, table) }) {
+			out = append(out, t.Name)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // relations is who holds each of names in the folded catalogue, keyed as
@@ -551,6 +568,10 @@ func addDependents(engine string, tables map[string]catalog.Table) {
 			}
 		}
 		for _, fk := range t.ForeignKeys {
+			if engine == render.DialectSQLite {
+				// As a check does.
+				break
+			}
 			for _, c := range fk.Columns {
 				deps = append(deps, catalog.Dependent{Column: c, Kind: catalog.DependentForeignKey, Table: k, Name: fk.Name})
 			}

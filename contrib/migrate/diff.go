@@ -959,7 +959,7 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 			continue
 		}
 		if p.engine == render.DialectSQLite && g.Name != fk.Name && slices.Contains(p.h.renamedFrom[fp], g.Name) {
-			p.needRebuild(ChangeRenameConstraint, fp, fmt.Sprintf("from %q; breaking: a release from before it still uses %q", g.Name, g.Name), EffectBreaking, nil)
+			p.needRename(fp, g.Name, nil)
 			continue
 		}
 		if notValid[g.Name] {
@@ -1047,8 +1047,12 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 				// the rename is the rebuild's, not a change of the rename
 				// phase (plan_rename.go).
 				matched[old] = true
-				p.needRebuild(ChangeRenameConstraint, cp, fmt.Sprintf("from %q; breaking: a release from before it still uses %q", old, old), EffectBreaking,
-					violationsCheck(tableRef(t).Qualified(p.cfg.Dialect), t.PrimaryKey, c))
+				p.needRename(cp, old, violationsCheck(tableRef(t).Qualified(p.cfg.Dialect), t.PrimaryKey, c))
+				if m, _ := catalog.PredicatesByText(t, c.Expr, liveByName[old].Expr); m != catalog.PredicateSame {
+					// A rule that may have changed with its name is not put
+					// off as a name is.
+					p.rebuild[len(p.rebuild)-1].nameOnly = false
+				}
 				continue
 			}
 			if addedWithItsColumn(ot.def, c.Name, lt) {

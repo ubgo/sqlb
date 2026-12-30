@@ -2,16 +2,19 @@ package migrate
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/ubgo/sqlb/catalog"
 	"github.com/ubgo/sqlb/render"
 )
 
-// A plan reads seven things: the ledger's rows, an owner's recorded states
+// A plan reads eight things: the ledger's rows, an owner's recorded states
 // (its last, and every state of the previous owner of a table that moved),
 // the old ledgers Config.Legacy names, the catalogue of the tables it
 // compares, who holds the names the owner may make a table or an index
-// under, the owner's named enum types, and the engine's answers to what
+// under, the tables that refer to a SQLite table it drops a key of, the
+// owner's named enum types, and the engine's answers to what
 // text alone cannot judge. Auto,
 // PlanDB, Check and Inspect read them from the live database, inside the
 // snapshot session.snapshot opens; a versioned directory's diff reads them
@@ -36,6 +39,10 @@ type source interface {
 	// tables and indexes in one namespace (catalog.Relations's contract);
 	// nil on MySQL, whose index names are per table, and for no names.
 	relations(ctx context.Context, names []string) (map[string]catalog.Relation, error)
+	// referencing is every other table a foreign key of which refers to the
+	// SQLite table named table, whoever made it: the catalogue is read by
+	// name and SQLite's lists no dependents.
+	referencing(ctx context.Context, table string) ([]string, error)
 	// canonicalise is the engine's answers for o's tables against live.
 	canonicalise(ctx context.Context, o owned, live catalog.Snapshot) (canonical, error)
 	// enums is o's declared enum types as the database has them
@@ -48,6 +55,25 @@ type source interface {
 type liveSource struct {
 	s *session
 	q execQuerier
+}
+
+// referencing reads the tables that refer to table from SQLite's schema.
+func (l liveSource) referencing(ctx context.Context, table string) ([]string, error) {
+	rows, err := l.q.QueryContext(ctx, `SELECT DISTINCT m.name FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS f
+WHERE m.type = 'table' AND m.name <> ?1 AND f."table" = ?1 COLLATE NOCASE ORDER BY m.name`, table)
+	if err != nil {
+		return nil, fmt.Errorf("migrate: reading what refers to %s: %w", table, err)
+	}
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, errors.Join(rows.Err(), rows.Close())
 }
 
 // live is the source that reads the database through q.

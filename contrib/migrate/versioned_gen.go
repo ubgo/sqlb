@@ -241,6 +241,7 @@ func (w *goWriter) op(op Op) {
 		w.str("Table", r.Table)
 		w.list("DeclaredIndexes", r.DeclaredIndexes)
 		w.list("Loses", r.Loses)
+		w.list("Drops", r.Drops)
 		if len(r.Adds) > 0 {
 			w.raw("Adds: []migrate.RebuildColumn{\n")
 			for _, c := range r.Adds {

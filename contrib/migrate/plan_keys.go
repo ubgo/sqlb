@@ -166,7 +166,7 @@ func claimedKeys(t schema.Table, lt catalog.Table) map[string]bool {
 // one out.
 func (p *planner) renameSQLiteKey(k sqliteKey, path string) {
 	p.replacedKeys = append(p.replacedKeys, k.renamedFrom)
-	p.needRebuild(ChangeRenameConstraint, path, fmt.Sprintf("from %q; breaking: a release from before it still uses %q", k.renamedFrom, k.renamedFrom), EffectBreaking, nil)
+	p.needRename(path, k.renamedFrom, nil)
 }
 
 // declaresIndex reports whether the recorded state declared an index named as

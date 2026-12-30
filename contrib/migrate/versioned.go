@@ -127,6 +127,11 @@ type Rebuild struct {
 	// Loses are the columns the rebuild drops on purpose; losing any other
 	// rolls it back.
 	Loses []string
+	// Drops are the paths of the retired foreign keys the rebuild leaves
+	// out beside the operation's own Object: no rebuild can keep one, so the
+	// first of its table drops them. The folded directory reads them as
+	// gone, and Lint reports each.
+	Drops []string
 	// Adds are the columns the rebuild adds, set when one of the
 	// operation's Checks reads the table's rows, which it then reads with
 	// these columns in place. Empty in a file written before the field
@@ -227,7 +232,7 @@ func opOf(c change) Op {
 		Replaces: c.replaces, DoneBy: c.doneBy, Text: c.text, Rows: c.rows, CheckViews: c.checkViews, SQL: c.script, Checks: c.check, State: c.state,
 	}
 	if c.rebuild != nil {
-		op.Rebuild = &Rebuild{Table: c.rebuild.table, DeclaredIndexes: c.rebuild.declaredIndexes, Loses: c.rebuild.loses, Adds: c.rebuild.adds}
+		op.Rebuild = &Rebuild{Table: c.rebuild.table, DeclaredIndexes: c.rebuild.declaredIndexes, Loses: c.rebuild.loses, Drops: c.rebuild.drops, Adds: c.rebuild.adds}
 	}
 	return op
 }
@@ -281,7 +286,7 @@ func (op Op) planned() change {
 		replaces: op.Replaces, doneBy: op.DoneBy, text: op.Text, rows: op.Rows, checkViews: op.CheckViews, script: op.SQL, check: op.Checks, state: op.State,
 	}
 	if op.Rebuild != nil {
-		c.rebuild = &rebuildSpec{table: op.Rebuild.Table, declaredIndexes: op.Rebuild.DeclaredIndexes, loses: op.Rebuild.Loses, adds: op.Rebuild.Adds}
+		c.rebuild = &rebuildSpec{table: op.Rebuild.Table, declaredIndexes: op.Rebuild.DeclaredIndexes, loses: op.Rebuild.Loses, drops: op.Rebuild.Drops, adds: op.Rebuild.Adds}
 	}
 	return c
 }
