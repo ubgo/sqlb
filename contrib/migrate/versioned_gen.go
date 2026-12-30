@@ -230,6 +230,7 @@ func (w *goWriter) op(op Op) {
 			w.str("Collation", c.Collation)
 			w.str("From", c.From)
 			w.list("Collations", c.Collations)
+			w.list("Exprs", c.Exprs)
 			w.flag("NullsNotDistinct", c.NullsNotDistinct)
 			w.raw("},\n")
 		}

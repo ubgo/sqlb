@@ -127,3 +127,28 @@ func TestCreateTable_CarriesMySQLIndexes(t *testing.T) {
 		}
 	}
 }
+
+// TestUniqueKey_MySQL: a prefix part reads as the prefix it compares, a key
+// part over an array is not read, and an index that is not unique has none.
+func TestUniqueKey_MySQL(t *testing.T) {
+	key, err := mysql.CreateIndex(mysql.Index{Name: "u"}, myWidgets).Unique().
+		On(mysql.IndexKey(myOrg).Desc(), mysql.IndexPrefix(myNote, 8), mysql.IndexExpr(sqlb.Lower(myNote))).UniqueKey()
+	if want := []string{"`org`", "LEFT(`note`, 8)", "(lower(`note`))"}; err != nil || !reflect.DeepEqual(key, ddl.UniqueKey{Exprs: want}) {
+		t.Fatalf("%+v (%v), want %q", key, err, want)
+	}
+	plain, err := mysql.CreateIndex(mysql.Index{Name: "u"}, myWidgets).Unique().OnColumns(myID).UniqueKey()
+	if err != nil || !reflect.DeepEqual(plain, ddl.UniqueKey{Exprs: []string{"`id`"}}) {
+		t.Fatalf("a column alone: %+v (%v)", plain, err)
+	}
+	for name, ix := range map[string]*mysql.CreateIndexReady{
+		"not unique": mysql.CreateIndex(mysql.Index{Name: "u"}, myWidgets).OnColumns(myID),
+		"an array":   mysql.CreateIndex(mysql.Index{Name: "u"}, myWidgets).Unique().On(mysql.IndexExpr(sqlb.Literal[string]("CAST(note AS UNSIGNED ARRAY)"))),
+	} {
+		if key, err := ix.UniqueKey(); !errors.Is(err, ddl.ErrNotDescribable) {
+			t.Errorf("%s: %+v (%v)", name, key, err)
+		}
+	}
+	if _, err := mysql.CreateIndex(mysql.Index{Name: "u"}, myWidgets).Unique().OnColumns(myOrderID).UniqueKey(); !errors.Is(err, ddl.ErrForeignColumn) {
+		t.Errorf("a statement Build refuses: %v", err)
+	}
+}

@@ -236,7 +236,8 @@ func TestKeys_OnARetiredColumn(t *testing.T) {
 // TestKeys_FilesNameTheRowsInTheWay applies a file whose key or check the
 // rows are against: Up refuses it before anything is changed and names what
 // is in the way, as Auto does, a SQLite rebuild too, where the engine's own
-// refusal says neither.
+// refusal says neither. A key over an expression was refused in the engine's
+// words alone.
 func TestKeys_FilesNameTheRowsInTheWay(t *testing.T) {
 	eachAutoEngine(t, "ksh", func(t *testing.T, e autoEngine, _ *sql.DB) {
 		check := func(not string) releaseSpec {
@@ -252,6 +253,8 @@ func TestKeys_FilesNameTheRowsInTheWay(t *testing.T) {
 			{"a changed check", check(""), check("bolt"), migrate.ErrCheckViolated, "(1)"},
 			{"a UNIQUE constraint", releaseSpec{}, releaseSpec{keys: []releaseKey{{name: "ksh_key", kind: uniqueConstraint, cols: []string{"name"}}}}, migrate.ErrDuplicateKeys, `"nut"`},
 			{"a unique index", releaseSpec{}, releaseSpec{keys: []releaseKey{{name: "ksh_key", kind: uniqueIndex, cols: []string{"name"}}}}, migrate.ErrDuplicateKeys, `"nut"`},
+			{"a unique index over an expression", releaseSpec{}, releaseSpec{keys: []releaseKey{{name: "ksh_key", kind: lowerIndex, cols: []string{"name"}}}}, migrate.ErrDuplicateKeys, `"nut"`},
+			{"an index made a unique one over an expression", releaseSpec{keys: []releaseKey{{name: "ksh_key", kind: plainIndex, cols: []string{"name"}}}}, releaseSpec{keys: []releaseKey{{name: "ksh_key", kind: lowerIndex, cols: []string{"name"}}}}, migrate.ErrDuplicateKeys, `"nut"`},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				cfg := autoConfig(e, "ksh")
@@ -271,6 +274,14 @@ func TestKeys_FilesNameTheRowsInTheWay(t *testing.T) {
 				}
 				if after := tableText(t, e, db, "ksh_widgets"); after != before {
 					t.Errorf("a refused file changed\n%s\nto\n%s", before, after)
+				}
+				db = freshAutoDB(t, e, "ksh")
+				if _, err := migrate.Auto(t.Context(), db, cfg, first...); err != nil {
+					t.Fatal(err)
+				}
+				mustExec(t, db, "INSERT INTO ksh_widgets (id, name) VALUES (1, 'bolt'), (2, 'nut'), (3, 'nut')")
+				if _, err = migrate.Auto(t.Context(), db, cfg, second...); !errors.Is(err, c.is) || !strings.Contains(err.Error(), c.says) {
+					t.Errorf("Auto: %v, want %v naming %s", err, c.is, c.says)
 				}
 			})
 		}

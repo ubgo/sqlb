@@ -103,7 +103,7 @@ func everyFieldFile() File {
 			Checks: []DataCheck{{
 				Kind: CheckOrphans, Table: `"w"`, Name: "fk", Column: `"c"`, Columns: []string{"a"}, Where: "a > 0", Expr: "a <> b",
 				RefTable: "public.v", RefColumns: []string{"id"}, Key: []string{"id"}, Spelling: "integer", Affinity: "INTEGER", Collation: "C", From: "POSIX",
-				Collations: []string{"und-ci"}, NullsNotDistinct: true,
+				Collations: []string{"und-ci"}, Exprs: []string{"lower(a)"}, NullsNotDistinct: true,
 			}},
 			Rebuild: &Rebuild{Table: "w", DeclaredIndexes: []string{"w_by_a"}, Loses: []string{"old"},
 				Adds: []RebuildColumn{{Name: "stage", Definition: "text", Default: "'draft'"}}},
@@ -179,15 +179,15 @@ func TestFileHash_CoversEveryField(t *testing.T) {
 }
 
 // TestFileHash_UnchangedWithoutACollation pins the hash of the every-field
-// file with no DataCheck.Collation, DataCheck.From, DataCheck.Collations or
-// DataCheck.NullsNotDistinct and no Rebuild.Adds to the one it had before any
+// file with no DataCheck.Collation, DataCheck.From, DataCheck.Collations,
+// DataCheck.NullsNotDistinct or DataCheck.Exprs and no Rebuild.Adds to the one it had before any
 // of them existed, so every file written by an earlier release still matches
 // the hash its ledger row was recorded under (V6: a changed hash is
 // ErrChecksumMismatch on every database that applied it).
 func TestFileHash_UnchangedWithoutACollation(t *testing.T) {
 	f := everyFieldFile()
 	f.Ops[0].Checks[0].Collation, f.Ops[0].Checks[0].From, f.Ops[0].Checks[0].Collations = "", "", nil
-	f.Ops[0].Checks[0].NullsNotDistinct = false
+	f.Ops[0].Checks[0].NullsNotDistinct, f.Ops[0].Checks[0].Exprs = false, nil
 	f.Ops[0].Rebuild.Adds = nil
 	const before = "h1:2bd53bff924fdc6f80fbc4f435e04225f53af95b88a5044bfcb98addb41ab625"
 	if got := f.Hash(); got != before {
@@ -278,6 +278,27 @@ func TestCheckFiles_AndRebase(t *testing.T) {
 	if err := CheckFiles(ctx, cfg, edited, nil, versionedWidgets(d, 1)); !errors.Is(err, ErrRendersDifferently) {
 		t.Fatalf("an edited newest file: %v", err)
 	}
+	// A newest file from before a check of the rows was written is not
+	// refused for it; one whose own check was edited is.
+	lower, err := Diff(ctx, cfg, dir, DiffOptions{Name: "lower", Now: at.Add(time.Hour)}, versionedLower(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	byExpr := func(c DataCheck) bool { return len(c.Exprs) > 0 }
+	i := slices.IndexFunc(lower.Ops, func(op Op) bool { return slices.ContainsFunc(op.Checks, byExpr) })
+	if i < 0 {
+		t.Fatalf("no check of the expression's rows in %+v", lower.Ops)
+	}
+	older := Directory{Engine: EnginePostgres, Files: []File{a, lower}}
+	older.Files[1].Ops = slices.Clone(lower.Ops)
+	older.Files[1].Ops[i].Checks = nil
+	if err := CheckFiles(ctx, cfg, older, nil, versionedLower(2)); err != nil {
+		t.Fatalf("a file without the check: %v", err)
+	}
+	older.Files[1].Ops[i].Checks = checks{{Kind: CheckDuplicates, Table: lower.Ops[i].Checks[0].Table, Name: "widgets_lower", Exprs: []string{"1"}}}
+	if err := CheckFiles(ctx, cfg, older, nil, versionedLower(2)); !errors.Is(err, ErrRendersDifferently) {
+		t.Fatalf("a file with another check: %v", err)
+	}
 	// Two branches from a: one adds color (generation 2), the other a size
 	// column (generation 2); merged, the definitions have both (3).
 	color, err := Diff(ctx, cfg, dir, DiffOptions{Name: "color", Now: at.Add(time.Hour)}, versionedWidgets(d, 2))
@@ -321,6 +342,16 @@ func versionedSize(gen int, withColor bool) Contribution {
 	}
 	cols = append(cols, ddl.Column(sqlb.Col[*int64](t, "size")))
 	table := pg.CreateTable(t).Columns(cols).Clause(pg.PrimaryKey(id)).Index(pg.CreateIndex(pg.Index{Name: "widgets_by_name"}, t).OnColumns(name))
+	return Contribution{Owner: "acme/widgets", Generation: gen, Tables: []Table{table}}
+}
+
+// versionedLower is versionedWidgets' first generation at gen with a unique
+// index over lower(name).
+func versionedLower(gen int) Contribution {
+	t := sqlb.Table{Name: "widgets"}
+	id, name := sqlb.Col[int64](t, "id"), sqlb.Col[string](t, "name")
+	table := pg.CreateTable(t).Columns([]ddl.ColumnSpec{ddl.Column(id), ddl.Column(name).Default("")}).Clause(pg.PrimaryKey(id)).
+		Index(pg.CreateIndex(pg.Index{Name: "widgets_by_name"}, t).OnColumns(name), pg.CreateIndex(pg.Index{Name: "widgets_lower"}, t).Unique().On(pg.IndexExpr(sqlb.Lower(name))))
 	return Contribution{Owner: "acme/widgets", Generation: gen, Tables: []Table{table}}
 }
 

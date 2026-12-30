@@ -368,3 +368,23 @@ func TestTableConstraint_SQLiteRefusesAnotherTable(t *testing.T) {
 		t.Errorf("an unnamed unique key: %v", err)
 	}
 }
+
+// TestUniqueKey_SQLite: the keys read as the index compares them, without
+// their order, with the predicate; an index that is not unique has none.
+func TestUniqueKey_SQLite(t *testing.T) {
+	key, err := sqlite.CreateIndex(sqlite.Index{Name: "u"}, tUsers).Unique().
+		On(sqlite.IndexKey(tID).Desc(), sqlite.IndexExpr(sqlb.Lower(tEmail)).Collate(sqlite.NoCase).Desc()).Where(sqlb.IsNull(tNick)).UniqueKey()
+	if err != nil || strings.Join(key.Exprs, "|") != `"id"|(lower("email")) COLLATE NOCASE` || key.Where != `"nick" IS NULL` || key.NullsNotDistinct {
+		t.Fatalf("%+v (%v)", key, err)
+	}
+	plain, err := sqlite.CreateIndex(sqlite.Index{Name: "u"}, tUsers).Unique().OnColumns(tEmail).UniqueKey()
+	if err != nil || strings.Join(plain.Exprs, "|") != `"email"` {
+		t.Fatalf("a column alone: %+v (%v)", plain, err)
+	}
+	if _, err := sqlite.CreateIndex(sqlite.Index{Name: "u"}, tUsers).OnColumns(tEmail).UniqueKey(); !errors.Is(err, ddl.ErrNotDescribable) {
+		t.Errorf("an index that is not unique: %v", err)
+	}
+	if _, err := sqlite.CreateIndex(sqlite.Index{Name: "u"}, tUsers).Unique().OnColumns(tSessID).UniqueKey(); !errors.Is(err, ddl.ErrForeignColumn) {
+		t.Errorf("a statement Build refuses: %v", err)
+	}
+}

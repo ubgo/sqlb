@@ -88,7 +88,11 @@ func (f File) Hash() string {
 			if len(c.Collations) > 0 {
 				line("  collations", listText(c.Collations))
 			}
-			// NullsNotDistinct came after all three, under the same rule.
+			// Exprs came later still, under the same rule.
+			if len(c.Exprs) > 0 {
+				line("  exprs", listText(c.Exprs))
+			}
+			// NullsNotDistinct came before Exprs, under the same rule.
 			if c.NullsNotDistinct {
 				line("  nulls_not_distinct", "true")
 			}

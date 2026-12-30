@@ -109,3 +109,31 @@ func TestDescribe_PostgresCreateIndex(t *testing.T) {
 		t.Fatalf("a statement Build refuses: %v", err)
 	}
 }
+
+// TestUniqueKey_Postgres: the keys read as the index compares them, without
+// their order, with the predicate and the NULL rule, and nothing is said of an
+// index two rows may share a key of or whose operator class decides.
+func TestUniqueKey_Postgres(t *testing.T) {
+	lower := pg.IndexExpr(sqlb.Lower(tEmail))
+	key, err := pg.CreateIndex(pg.Index{Name: "u"}, tUsers).Unique().
+		On(pg.IndexKey(tEmail).Desc().Collate("C"), lower.Asc().NullsFirst()).Where(sqlb.IsNotNull(tNick)).NullsNotDistinct().UniqueKey()
+	want := ddl.UniqueKey{Exprs: []string{`"email" COLLATE "C"`, `(lower("email"))`}, Where: `"nick" IS NOT NULL`, NullsNotDistinct: true}
+	if err != nil || !reflect.DeepEqual(key, want) {
+		t.Fatalf("%+v (%v), want %+v", key, err, want)
+	}
+	plain, err := pg.CreateIndex(pg.Index{Name: "u"}, tUsers).Unique().OnColumns(tUserID).UniqueKey()
+	if err != nil || !reflect.DeepEqual(plain, ddl.UniqueKey{Exprs: []string{`"id"`}}) {
+		t.Fatalf("a column alone: %+v (%v)", plain, err)
+	}
+	for name, ix := range map[string]*pg.CreateIndexReady{
+		"not unique":        pg.CreateIndex(pg.Index{Name: "u"}, tUsers).On(lower),
+		"an operator class": pg.CreateIndex(pg.Index{Name: "u"}, tUsers).Unique().On(lower.Opclass(pg.NewOpClass[string]("text_pattern_ops"))),
+	} {
+		if key, err := ix.UniqueKey(); !errors.Is(err, ddl.ErrNotDescribable) {
+			t.Errorf("%s: %+v (%v)", name, key, err)
+		}
+	}
+	if _, err := pg.CreateIndex(pg.Index{Name: "u"}, tUsers).Unique().OnColumns(sqlb.Col[int64](tSessions, "id")).UniqueKey(); !errors.Is(err, ddl.ErrForeignColumn) {
+		t.Errorf("a statement Build refuses: %v", err)
+	}
+}
