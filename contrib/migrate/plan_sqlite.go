@@ -88,9 +88,7 @@ type rebuildSpec struct {
 // list, which a rebuild adds, the ones that are not generated first: a data
 // check may name one, a check over it, a key, a foreign key, and the runner
 // gives the old table those columns, filled as the declaration fills them,
-// before the checks read its rows (addForChecks). SQLite's catalogue lists
-// no generated column, so one the table does have is here too and the runner
-// passes it over.
+// before the checks read its rows (addForChecks).
 func sqliteAddedColumns(desc schema.Table, lt catalog.Table) []RebuildColumn {
 	var plain, generated []RebuildColumn
 	for _, c := range desc.Columns {
@@ -175,7 +173,8 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 // not state is refused, never dropped. A column whose collation the rebuild
 // changes, in changing, has a CheckCollationChange instead, and after every
 // column's check the duplicate checks of the keys on it. A generated column
-// is not listed by SQLite's catalogue and is not checked.
+// is not checked: it is computed, so a collation it had is one no value was
+// written under.
 func rebuildCollationChecks(desc schema.Table, changing map[string]collationChange) checks {
 	var out, keys checks
 	key := catalog.Key(desc.Schema, desc.Name)

@@ -42,8 +42,9 @@ import (
 // as it was.
 
 // ErrRebuildLoses is a SQLite rebuild that would end with fewer columns than
-// the table had, a column no definition declares and the catalogue did not
-// list (a generated column is not listed): the change is rolled back.
+// the table had, a column no definition declares that a versioned file, which
+// is written without reading the database, could not name: the change is
+// rolled back.
 var ErrRebuildLoses = errors.New("migrate: a SQLite rebuild would drop a column no definition declares")
 
 // ErrForeignKeyViolation is a SQLite rebuild after which PRAGMA

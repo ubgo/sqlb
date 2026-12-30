@@ -438,10 +438,6 @@ func describedTable(engine, defaultSchema string, t schema.Table) catalog.Table 
 		lt.PrimaryKeyName = derivedKeyName(t.Name)
 	}
 	for _, c := range t.Columns {
-		if engine == render.DialectSQLite && c.Generated.Expr != "" {
-			// SQLite's catalogue does not list a generated column.
-			continue
-		}
 		lt.Columns = append(lt.Columns, describedColumn(engine, defaultSchema, t, c))
 	}
 	for _, fk := range t.ForeignKeys {
@@ -476,8 +472,11 @@ func describedColumn(engine, defaultSchema string, t schema.Table, c schema.Colu
 	if reads.comments {
 		lc.Comment = c.Comment
 	}
-	if reads.columnFacts {
-		lc.Identity, lc.Generated = c.Identity, c.Generated
+	if reads.generated {
+		lc.Generated = c.Generated
+	}
+	if reads.identity {
+		lc.Identity = c.Identity
 		if c.Identity != schema.IdentityNone && engine == render.DialectPostgres {
 			lc.Nullable = false
 		}

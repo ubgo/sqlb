@@ -48,6 +48,7 @@ var (
 		ChangeDropIndex: "ChangeDropIndex", ChangeDropConstraint: "ChangeDropConstraint", ChangeComment: "ChangeComment",
 		ChangeCreateExtension: "ChangeCreateExtension", ChangeCreateEnum: "ChangeCreateEnum", ChangeAddEnumValue: "ChangeAddEnumValue", ChangeDropExtension: "ChangeDropExtension",
 		ChangeMoveTable: "ChangeMoveTable", ChangeAlterCollation: "ChangeAlterCollation",
+		ChangeAlterGenerated: "ChangeAlterGenerated",
 	}
 	effectConsts    = map[Effect]string{EffectAdditive: "EffectAdditive", EffectBreaking: "EffectBreaking"}
 	engineConsts    = map[Engine]string{EnginePostgres: "EnginePostgres", EngineSQLite: "EngineSQLite", EngineMySQL: "EngineMySQL"}

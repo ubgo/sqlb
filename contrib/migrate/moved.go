@@ -196,7 +196,7 @@ func newestHolding(states []stateRecord, paths []string) (recordedState, string,
 // through the owner's rename hints (recordedState.renamed), which move a
 // path recorded under an old name onto the declared one.
 func (r recordedState) inherit(base recordedState, held string) recordedState {
-	out := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}, keyCollations: map[string]string{}}
+	out := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}, keyCollations: map[string]string{}, generated: map[string]string{}}
 	for p := range r.declared {
 		out.declared[p] = true
 	}
@@ -211,6 +211,9 @@ func (r recordedState) inherit(base recordedState, held string) recordedState {
 	}
 	for p, c := range r.keyCollations {
 		out.keyCollations[p] = c
+	}
+	for p, e := range r.generated {
+		out.generated[p] = e
 	}
 	inside := func(p string) bool { return p == held || strings.HasPrefix(p, held+" ") }
 	for p := range base.declared {
@@ -236,6 +239,11 @@ func (r recordedState) inherit(base recordedState, held string) recordedState {
 	for p, c := range base.keyCollations {
 		if inside(p) {
 			out.keyCollations[p] = c
+		}
+	}
+	for p, e := range base.generated {
+		if inside(p) {
+			out.generated[p] = e
 		}
 	}
 	return out

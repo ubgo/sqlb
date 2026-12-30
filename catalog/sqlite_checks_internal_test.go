@@ -102,3 +102,20 @@ func TestSQLiteCollations_ReadsEachColumnsOwn(t *testing.T) {
 		}
 	}
 }
+
+// TestSQLiteGenerated_ReadsEachColumnsExpression: the expression is what stands
+// after a definition's own AS, with GENERATED ALWAYS or without, and an AS
+// inside a CAST, a default or a constraint is not one.
+func TestSQLiteGenerated_ReadsEachColumnsExpression(t *testing.T) {
+	const create = `CREATE TABLE t (
+		id INTEGER PRIMARY KEY, name TEXT DEFAULT (CAST(1 AS TEXT)), -- AS (no)
+		"Upper" TEXT GENERATED ALWAYS AS ( upper("name") ) VIRTUAL,
+		n INTEGER NOT NULL as (CAST(length(name) AS INTEGER)) STORED,
+		w TEXT COLLATE NOCASE AS (name || ' AS (x)'),
+		c TEXT CHECK (CAST(c AS TEXT) <> ''),
+		CHECK (CAST(id AS TEXT) <> ''))`
+	want := map[string]string{"upper": `upper("name")`, "n": "CAST(length(name) AS INTEGER)", "w": "name || ' AS (x)'"}
+	if got := sqliteGenerated(create); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

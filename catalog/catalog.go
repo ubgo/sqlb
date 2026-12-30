@@ -44,17 +44,15 @@
 // field holds (Column.Unmodelled), and a table's dependents, put together
 // from view_table_usage, the foreign keys referencing it and its own indexes,
 // keys and checks, since MySQL has no pg_depend; it has no index validity,
-// NOT VALID constraint or extension to read. Left to a later phase, because
-// none of it is a cheap read: on SQLite, identity and generated columns,
-// which exist only in the CREATE TABLE text in sqlite_master and would have
-// to be parsed. SQLite's checks and column collations are read from that
-// text: every CHECK of the element list, named by its CONSTRAINT or unnamed,
-// with its predicate as written, every UNIQUE constraint with its name, and
-// the COLLATE of every column definition, BINARY for a column that states none
-// (no pragma reports a column's collation), and every foreign key's name.
-// SQLite names its expression indexes and keeps no comments, row estimates or anything Postgres-only. A
-// SQLite generated column is not listed at all: pragma_table_info leaves it
-// out.
+// NOT VALID constraint or extension to read. Left to a later phase is SQLite's
+// identity (AUTOINCREMENT), which exists only in the CREATE TABLE text in
+// sqlite_master. Read from that text already, since no pragma reports them:
+// every CHECK of the element list, named by its CONSTRAINT or unnamed, with
+// its predicate as written, every UNIQUE constraint with its name, every
+// foreign key's name, a generated column's expression, and the COLLATE of
+// every column definition, BINARY for a column that states none. SQLite names
+// its expression indexes and keeps no comments, row estimates or anything
+// Postgres-only.
 //
 // The package stays out of the root facade, as scan, schema and ddl do: its
 // Table, Column, Read and Key would collide with, or read as, the query

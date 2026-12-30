@@ -593,12 +593,34 @@ func TestRebuild_SQLiteRefusesToLoseAnUndeclaredColumn(t *testing.T) {
 	liteRefused(t, db, cfg, "su", liteShop{skuDefault: ptr("none")}.at("su", 2), migrate.ErrRefused, `column "notes"`)
 }
 
-// TestRebuild_SQLiteNeverDropsAColumnTheCatalogueDoesNotList rebuilds a
-// table holding a generated column no definition declares, which the
-// catalogue does not list and the plan therefore cannot see: the runner's
-// own count of the table's columns refuses the rebuild and rolls it back.
-func TestRebuild_SQLiteNeverDropsAColumnTheCatalogueDoesNotList(t *testing.T) {
+// TestRebuild_SQLiteNeverDropsAColumnTheFilesDoNotHold rebuilds a table
+// holding a generated column no definition declares. Auto sees it and refuses
+// the plan; a file is written without reading the database, and there the
+// runner's own count of the table's columns refuses the rebuild and rolls it
+// back.
+func TestRebuild_SQLiteNeverDropsAColumnTheFilesDoNotHold(t *testing.T) {
+	const label = `ALTER TABLE "sg_widgets" ADD COLUMN label TEXT GENERATED ALWAYS AS (upper(name)) VIRTUAL`
 	db, cfg := liteStart(t, "sg", liteShop{})
-	liteExec(t, db, `ALTER TABLE "sg_widgets" ADD COLUMN label TEXT GENERATED ALWAYS AS (upper(name)) VIRTUAL`)
-	liteRefused(t, db, cfg, "sg", liteShop{skuDefault: ptr("none")}.at("sg", 2), migrate.ErrRebuildLoses, `column "label"`)
+	next := liteShop{skuDefault: ptr("none")}
+	liteExec(t, db, label)
+	liteRefused(t, db, cfg, "sg", next.at("sg", 2), migrate.ErrRefused, `column "label"`)
+
+	e := autoEngines()[render.DialectSQLite]
+	byFiles := freshAutoDB(t, e, "sg")
+	dir := migrate.Directory{Engine: migrate.EngineSQLite}
+	first, second := []migrate.Contribution{liteShop{}.at("sg", 1)}, []migrate.Contribution{next.at("sg", 2)}
+	dir.Files = append(dir.Files, diffRelease(t, cfg, dir, 0, first))
+	if _, err := migrate.Up(t.Context(), byFiles, cfg, dir, migrate.UpOptions{}, first...); err != nil {
+		t.Fatal(err)
+	}
+	liteExec(t, byFiles, label)
+	before := liteSQL(t, byFiles, "sg_widgets")
+	dir.Files = append(dir.Files, diffRelease(t, cfg, dir, 1, second))
+	_, err := migrate.Up(t.Context(), byFiles, cfg, dir, migrate.UpOptions{}, second...)
+	if !errors.Is(err, migrate.ErrRebuildLoses) || !strings.Contains(err.Error(), `column "label"`) {
+		t.Errorf("Up: %v, want ErrRebuildLoses naming label", err)
+	}
+	if after := liteSQL(t, byFiles, "sg_widgets"); after != before {
+		t.Errorf("the table changed\nfrom %s\nto   %s", before, after)
+	}
 }

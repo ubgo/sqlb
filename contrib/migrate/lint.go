@@ -164,6 +164,7 @@ var lintKinds = map[ChangeKind][]LintCode{
 	// SB207 is any change's that carries a collation change, which a
 	// MySQL MODIFY COLUMN or a SQLite rebuild may fold under another kind.
 	ChangeAlterCollation: {},
+	ChangeAlterGenerated: {},
 }
 
 // lintAnyKind is the codes any change may raise whatever its kind, from its

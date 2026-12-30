@@ -53,6 +53,7 @@ const (
 	ltNamed       = "TestCatalog_SQLiteReadsOnlyTheNamedTables"
 	ltNullability = "TestCatalog_SQLiteKeyNullabilityIsTheEngines"
 	ltCollations  = "TestCatalog_SQLiteReadsColumnCollations"
+	ltGenerated   = "TestCatalog_SQLiteReadsGeneratedColumns"
 	pgKeyColls    = "TestCatalog_PostgresReadsDomainAndKeyCollations"
 	ltKeyColls    = "TestCatalog_SQLiteReadsKeyCollations"
 	pgUniques     = "TestCatalog_PostgresReadsUniqueConstraints"
@@ -122,7 +123,7 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Column.Default":             {"postgres": by(pgOwnSchema), "mysql": by(myOwnSchema), "sqlite": by(ltNamed)},
 	"Column.Comment":             {"postgres": by(pgComments), "mysql": by(myFacts), "sqlite": noComments},
 	"Column.Identity":            {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
-	"Column.Generated":           {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": sqlitePhase2},
+	"Column.Generated":           {"postgres": by(pgDescribed), "mysql": by(myFacts), "sqlite": by(ltGenerated)},
 	"Column.Collation":           {"postgres": by(pgCollations), "mysql": by(myFacts), "sqlite": by(ltCollations)},
 	"Column.CollationVisible":    {"postgres": by(pgCollations), "mysql": noVisibility, "sqlite": noVisibility},
 	"Column.TypeSchema":          {"postgres": by(pgEnums), "mysql": noTypeSchema, "sqlite": noTypeSchema},

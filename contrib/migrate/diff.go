@@ -45,7 +45,8 @@ import (
 //   - A refusal stops the owner's plan: a NOT NULL column with no default,
 //     an object declared for the first time whose live shape differs, an
 //     index that would duplicate an undeclared one, a change of identity,
-//     generated expression or collation, or a kind the engine does not make
+//     a collation no definition declared, a column that is generated on one
+//     side only, or a kind the engine does not make
 //     (ErrNotInPhase1) or this release does not write yet.
 //   - A finding reports an object the database has and no definition
 //     declares, a comment included, or one the owner retired while
@@ -98,9 +99,10 @@ func (f Finding) String() string {
 // something the engine's catalogue does not read cannot be seen, so it is
 // never judged, rather than judged against an empty value.
 type engineReads struct {
-	// columnFacts are identity and generated columns; a SQLite generated
-	// column is not listed at all.
-	columnFacts bool
+	// identity is a column's identity.
+	identity bool
+	// generated is a column's generated expression and whether it is stored.
+	generated bool
 	// collations are column collations, which SQLite's catalogue reads from
 	// the CREATE TABLE text.
 	collations bool
@@ -112,9 +114,9 @@ type engineReads struct {
 
 // catalogReads is engineReads per engine.
 var catalogReads = map[string]engineReads{
-	render.DialectPostgres: {columnFacts: true, collations: true, checks: true, comments: true},
-	render.DialectMySQL:    {columnFacts: true, collations: true, checks: true, comments: true},
-	render.DialectSQLite:   {collations: true, checks: true},
+	render.DialectPostgres: {identity: true, generated: true, collations: true, checks: true, comments: true},
+	render.DialectMySQL:    {identity: true, generated: true, collations: true, checks: true, comments: true},
+	render.DialectSQLite:   {generated: true, collations: true, checks: true},
 }
 
 // planner holds one owner's diff as it is made.
@@ -388,15 +390,10 @@ func (p *planner) compareColumns(t ownedTable, lt catalog.Table) {
 	// added is every declared column the table lacks, which an undeclared
 	// live column of its type may be under an old name.
 	var added []schema.Column
-	for _, c := range t.desc.Columns {
+	for _, c := range inComparedOrder(t.desc, lt) {
 		cp := tp + " column " + quote(c.Name)
 		lc, ok := liveCols[c.Name]
 		if !ok {
-			if !p.reads.columnFacts && c.Generated != (schema.Generated{}) {
-				// SQLite does not list a generated column, so its
-				// absence says nothing.
-				continue
-			}
 			added = append(added, c)
 			p.addColumn(t, c, cp)
 			continue
@@ -441,10 +438,10 @@ func (p *planner) renameSuggestion(lc catalog.Column, added []schema.Column) str
 // different one is refused when the owner adopts the column and changed
 // (alterType) when it declared it before, and one the catalogue cannot
 // compare is reported. Its nullability and default are compared as
-// plan_default_null.go says. A change of identity or generated expression is
-// refused whether or not the owner declared the column before: no engine
-// changes one in place, and dropping and adding the column is not a change a
-// plan makes. A collation is changed when the definition's changed since the
+// plan_default_null.go says. A change of identity is refused
+// whether or not the owner declared the column before: no engine changes one
+// in place, and dropping and adding the column is not a change a plan makes.
+// A generated column is compared as plan_generated.go says. A collation is changed when the definition's changed since the
 // owner's recorded state, and refused or reported otherwise, as
 // plan_collation.go says.
 func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column, lc catalog.Column, cp string) {
@@ -476,13 +473,11 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 	}
 	p.compareNullability(t.desc, lt, c, lc, cp)
 	p.compareDefault(t.desc, c, lc, cp)
-	if p.reads.columnFacts {
-		if c.Identity != lc.Identity {
-			p.refuse(cp, fmt.Sprintf("identity: live %s, declared %s; an identity is not changed in place, it needs the column dropped and added, which a plan never does", identityText(lc.Identity), identityText(c.Identity)), nil)
-		}
-		if what, ok := generatedDifference(c.Generated, lc.Generated); ok {
-			p.refuse(cp, "generated: "+what+"; a generated column is not changed in place, it needs the column dropped and added, which a plan never does", nil)
-		}
+	if p.reads.identity && c.Identity != lc.Identity {
+		p.refuse(cp, fmt.Sprintf("identity: live %s, declared %s; an identity is not changed in place, it needs the column dropped and added, which a plan never does", identityText(lc.Identity), identityText(c.Identity)), nil)
+	}
+	if p.reads.generated {
+		p.compareGenerated(t, c, lc, cp)
 	}
 	if p.reads.collations {
 		switch {
@@ -563,34 +558,6 @@ func deref(p *string) string {
 		return ""
 	}
 	return *p
-}
-
-// generatedDifference says how a declared generated column differs from the
-// live one, and whether it does. Whether each side is generated and whether
-// it is stored are judged; the expressions only when their normal forms are
-// equal, since the engine reprints an expression and no plan acts on a
-// reprint.
-func generatedDifference(declared, live schema.Generated) (string, bool) {
-	switch {
-	case (declared.Expr != "") != (live.Expr != ""):
-		return fmt.Sprintf("live %s, declared %s", generatedText(live), generatedText(declared)), true
-	case declared.Expr == "":
-		return "", false
-	case declared.Stored != live.Stored:
-		return fmt.Sprintf("live %s, declared %s", generatedText(live), generatedText(declared)), true
-	}
-	return "", false
-}
-
-// generatedText is a generated column for a message.
-func generatedText(g schema.Generated) string {
-	switch {
-	case g.Expr == "":
-		return "not generated"
-	case g.Stored:
-		return "stored (" + g.Expr + ")"
-	}
-	return "virtual (" + g.Expr + ")"
 }
 
 // cols is a column list for a message.

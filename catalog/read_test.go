@@ -363,8 +363,21 @@ func sqliteTable(name string, strict, wr int64, pkIndex string, cols [][]driver.
 	return []fakeQuery{
 		{match: ltTable, args: a, cols: []string{"strict", "wr"}, rows: [][]driver.Value{{strict, wr}}},
 		{match: ltPKIndex, args: a, cols: []string{"n"}, rows: pk},
-		{match: ltColumns, args: a, cols: []string{"name", "type", "notnull", "pk", "dflt"}, rows: cols},
+		{match: ltColumns, args: a, cols: []string{"name", "type", "notnull", "pk", "dflt", "hidden"}, rows: withHidden(cols)},
 	}
+}
+
+// withHidden is cols with pragma_table_xinfo's hidden, 0 for an ordinary
+// column, for a row that does not say it.
+func withHidden(cols [][]driver.Value) [][]driver.Value {
+	out := make([][]driver.Value, len(cols))
+	for i, c := range cols {
+		if len(c) == 5 {
+			c = append(slices.Clone(c), int64(0))
+		}
+		out[i] = c
+	}
+	return out
 }
 
 // TestRead_SQLite runs the SQLite reader on canned rows: the primary key in
@@ -517,7 +530,7 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 	ltT := fakeQuery{match: ltTable, cols: []string{"strict", "wr"}, rows: [][]driver.Value{{int64(0), int64(0)}}}
 	ltPKI := fakeQuery{match: ltPKIndex, cols: []string{"n"}}
 	ltTSQL := fakeQuery{match: ltTableSQL, cols: []string{"sql"}, rows: [][]driver.Value{{"CREATE TABLE t (c TEXT COLLATE NOCASE)"}}}
-	ltCol := fakeQuery{match: ltColumns, cols: []string{"name", "type", "notnull", "pk", "dflt"}, rows: [][]driver.Value{{"c", "text", int64(0), int64(0), nil}}}
+	ltCol := fakeQuery{match: ltColumns, cols: []string{"name", "type", "notnull", "pk", "dflt", "hidden"}, rows: [][]driver.Value{{"c", "text", int64(0), int64(0), nil, int64(0)}}}
 	ltIdx := fakeQuery{match: ltIndexList, cols: []string{"name", "unique", "partial"}, rows: [][]driver.Value{{"i", int64(0), int64(1)}}}
 	ltInfo := fakeQuery{match: ltIndexInfo, cols: []string{"name", "desc", "coll"}, rows: [][]driver.Value{{"c", int64(0), "NOCASE"}}}
 	ltSQL := fakeQuery{match: ltIndexSQL, cols: []string{"sql"}, rows: [][]driver.Value{{"CREATE INDEX i ON t (c) WHERE c > 0"}}}

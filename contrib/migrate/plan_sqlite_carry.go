@@ -82,14 +82,15 @@ func (o owned) retiredNames(key string) carriedNames {
 // described by desc, every column, check and UNIQUE constraint of the live
 // table lt that names lists and the declaration lacks, as lt has it, but for a
 // relaxed column that refuses an insert leaving it out, which becomes
-// nullable. A check that names a carried column, or a UNIQUE constraint on
+// nullable. A generated column is carried when every column it is computed from
+// is in the table. A check that names a carried column, or a UNIQUE constraint on
 // one, is carried with it, listed or not: it stands or goes with its column. One that cannot be restated is left out, for the caller to refuse
 // as lost.
 func carryLive(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, lt catalog.Table, names carriedNames) (*ddl.CreateTableReady[sqliteddl.Dialect], schema.Table) {
 	table := ct.Table()
 	desc.Columns, desc.Checks, desc.Indexes = slices.Clone(desc.Columns), slices.Clone(desc.Checks), slices.Clone(desc.Indexes)
 	var carried []string
-	for _, lc := range lt.Columns {
+	for _, lc := range inTwo(lt.Columns, func(c catalog.Column) bool { return c.Generated.Expr == "" }) {
 		if !slices.Contains(names.columns, lc.Name) || slices.ContainsFunc(desc.Columns, func(c schema.Column) bool { return c.Name == lc.Name }) {
 			continue
 		}
@@ -109,6 +110,13 @@ func carryLive(ct *ddl.CreateTableReady[sqliteddl.Dialect], desc schema.Table, l
 		if lc.Default != nil {
 			sc.Default = *lc.Default
 			spec = spec.DefaultExpr(verbatim[any](sc.Default))
+		}
+		if lc.Generated.Expr != "" {
+			clause, ok := carriedGenerated(table, desc, lt, lc)
+			if !ok {
+				continue
+			}
+			sc.Generated, ct = lc.Generated, ct.Clause(clause)
 		}
 		ct = ct.Column(spec)
 		if catalog.HasStatedCollation(lc, lt) {
@@ -190,8 +198,6 @@ func sqliteCarryRefusal(lc catalog.Column, lt catalog.Table) string {
 		return "it is part of the primary key"
 	case catalog.HasStatedCollation(lc, lt) && sqliteCollation(lc.Collation) == 0:
 		return "its collation " + lc.Collation + " is not one of BINARY, NOCASE and RTRIM"
-	case lc.Generated != (schema.Generated{}):
-		return "it is generated"
 	}
 	return ""
 }

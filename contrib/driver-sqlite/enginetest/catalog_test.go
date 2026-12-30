@@ -211,6 +211,44 @@ func TestCatalog_SQLiteReadsColumnCollations(t *testing.T) {
 	}
 }
 
+// TestCatalog_SQLiteReadsGeneratedColumns: a generated column is read with its
+// expression as SQLite keeps it and whether it is stored, one ALTER TABLE
+// added and one whose source was renamed included, in the table's own order
+// and with its NOT NULL and collation, and it has no default.
+func TestCatalog_SQLiteReadsGeneratedColumns(t *testing.T) {
+	db := catalogDB(t,
+		`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, up TEXT GENERATED ALWAYS AS (upper("name")) VIRTUAL, n INTEGER NOT NULL AS (length(name)) STORED, fold TEXT COLLATE NOCASE AS (name), note TEXT)`,
+		`ALTER TABLE items ADD COLUMN low TEXT GENERATED ALWAYS AS (lower("name")) VIRTUAL`,
+		`ALTER TABLE items RENAME COLUMN name TO title`,
+	)
+	snap, err := catalog.Read(context.Background(), db, sqlite.Dialect{}, []string{"items"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []schema.Column{
+		{Name: "id", Nullable: true},
+		{Name: "title", Nullable: true},
+		{Name: "up", Nullable: true, Generated: schema.Generated{Expr: `upper("title")`}},
+		{Name: "n", Generated: schema.Generated{Expr: `length(title)`, Stored: true}},
+		{Name: "fold", Nullable: true, Collation: "NOCASE", Generated: schema.Generated{Expr: `title`}},
+		{Name: "note", Nullable: true},
+		{Name: "low", Nullable: true, Generated: schema.Generated{Expr: `lower("title")`}},
+	}
+	cols := snap.Tables["items"].Columns
+	if len(cols) != len(want) {
+		t.Fatalf("columns %+v", cols)
+	}
+	for i, w := range want {
+		c := cols[i]
+		if w.Collation == "" {
+			w.Collation = catalog.SQLiteDefaultCollation
+		}
+		if c.Name != w.Name || c.Generated != w.Generated || c.Collation != w.Collation || c.Default != nil || w.Name != "id" && c.Nullable != w.Nullable {
+			t.Errorf("column %d: %+v, want %+v", i, c, w)
+		}
+	}
+}
+
 // TestCatalog_SQLitePredicatesAreTheTextAsWritten pins the comparer on
 // SQLite: the stored predicate is the text the index was created with, so a
 // spelling the normal form joins is the same and any other is different.
