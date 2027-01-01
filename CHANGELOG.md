@@ -43,6 +43,7 @@ These were passed over in silence, the database left other than declared, and ar
 - **A generated column added as stored, or one whose expression or storage changed,** is refused while the table holds something no definition declares, or a retired foreign key without `AllowDrop`: declare or drop the first, run with `AllowDrop` for the second.
 - **An index changed to one over an expression, `lower(email)`, under its own name** is refused while two rows hold the same key (`ErrDuplicateKeys` names them): change or remove one of them.
 - **A `UNIQUE` constraint changed to an index under its own name,** in the release that also upgrades the library, is refused as the generated column is, and fails while another table's foreign key refers to it: keep it a constraint, or take the reference away first.
+
 ## [0.1.23] - 2027-01-01
 
 ### Added
