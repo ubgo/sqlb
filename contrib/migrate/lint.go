@@ -165,6 +165,7 @@ var lintKinds = map[ChangeKind][]LintCode{
 	// MySQL MODIFY COLUMN or a SQLite rebuild may fold under another kind.
 	ChangeAlterCollation: {},
 	ChangeAlterGenerated: {},
+	ChangeAlterSetting:   {},
 }
 
 // lintAnyKind is the codes any change may raise whatever its kind, from its

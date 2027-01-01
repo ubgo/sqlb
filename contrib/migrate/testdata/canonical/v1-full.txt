@@ -5,6 +5,10 @@ table "widgets" charset "utf8mb4"
 table "widgets" collation "utf8mb4_bin"
 table "widgets" primary_key ["id"]
 table "widgets" primary_key_collations ["BINARY"]
+table "widgets" setting ["" "" "persistence" "UNLOGGED"]
+table "widgets" setting ["column" "flags" "storage" "EXTERNAL"]
+table "widgets" setting ["index" "widgets_name_trgm" "key 1" "lower(\"name\")"]
+table "widgets" setting ["primary_key" "" "storage parameter fillfactor" "70"]
 table "widgets" column "flags" type "json"
 table "widgets" column "flags" default "('{}')"
 table "widgets" column "id" type "bigint"

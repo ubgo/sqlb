@@ -48,7 +48,7 @@ var (
 		ChangeDropIndex: "ChangeDropIndex", ChangeDropConstraint: "ChangeDropConstraint", ChangeComment: "ChangeComment",
 		ChangeCreateExtension: "ChangeCreateExtension", ChangeCreateEnum: "ChangeCreateEnum", ChangeAddEnumValue: "ChangeAddEnumValue", ChangeDropExtension: "ChangeDropExtension",
 		ChangeMoveTable: "ChangeMoveTable", ChangeAlterCollation: "ChangeAlterCollation",
-		ChangeAlterGenerated: "ChangeAlterGenerated",
+		ChangeAlterGenerated: "ChangeAlterGenerated", ChangeAlterSetting: "ChangeAlterSetting",
 	}
 	effectConsts    = map[Effect]string{EffectAdditive: "EffectAdditive", EffectBreaking: "EffectBreaking"}
 	engineConsts    = map[Engine]string{EnginePostgres: "EnginePostgres", EngineSQLite: "EngineSQLite", EngineMySQL: "EngineMySQL"}
@@ -234,6 +234,7 @@ func (w *goWriter) op(op Op) {
 			w.list("Collations", c.Collations)
 			w.list("Exprs", c.Exprs)
 			w.flag("NullsNotDistinct", c.NullsNotDistinct)
+			w.list("Settings", c.Settings)
 			w.raw("},\n")
 		}
 		w.raw("},\n")

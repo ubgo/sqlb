@@ -157,10 +157,9 @@ func TestChangeAddIndex_Postgres(t *testing.T) {
 	if text := planText(t, db, cfg, gen2); text != "nothing to apply\n" {
 		t.Errorf("the plan afterwards:\n%s", text)
 	}
-	// An engine index is matched by name and validity only: another
-	// expression under the same name is not a change.
-	if text := planText(t, db, cfg, indexed("xa", 2, byColor, named, nameKey, index("xa", "lower_name").On(pg.IndexExpr(sqlb.Lower(sqlb.Col[string](widgetsT("xa"), "color")))))); text != "nothing to apply\n" {
-		t.Errorf("a changed engine index under the same name was planned:\n%s", text)
+	// Another expression under the same name is a change.
+	if text := planText(t, db, cfg, indexed("xa", 2, byColor, named, nameKey, index("xa", "lower_name").On(pg.IndexExpr(sqlb.Lower(sqlb.Col[string](widgetsT("xa"), "color")))))); !strings.Contains(text, `engine_index "xa_lower_name": replace index`) {
+		t.Errorf("a changed engine index under the same name was not planned:\n%s", text)
 	}
 
 	t.Run("duplicates", func(t *testing.T) {

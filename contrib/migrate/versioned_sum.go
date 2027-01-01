@@ -104,6 +104,10 @@ func (f File) Hash() string {
 			if c.NullsNotDistinct {
 				line("  nulls_not_distinct", "true")
 			}
+			// Settings came last, under the same rule.
+			if len(c.Settings) > 0 {
+				line("  settings", listText(c.Settings))
+			}
 		}
 		if r := op.Rebuild; r != nil {
 			line(" rebuild", quote(r.Table))

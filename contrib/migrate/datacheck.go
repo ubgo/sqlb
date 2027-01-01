@@ -86,9 +86,9 @@ const (
 	CheckCollation
 	// CheckUnmodelled refuses a MySQL MODIFY COLUMN of column Column of the
 	// table Table names (as CheckCollation names it) while the live column
-	// has an attribute no definition models (catalog.Column.Unmodelled: ON
-	// UPDATE CURRENT_TIMESTAMP, INVISIBLE, an SRID), which the restatement
-	// would drop. Auto refuses such a column when it plans; this is the
+	// has a setting beside the ones Settings names (ON UPDATE
+	// CURRENT_TIMESTAMP, INVISIBLE, an SRID), which the restatement would
+	// drop. Auto refuses such a column when it plans; this is the
 	// same refusal for a versioned file. ErrColumnDrifted.
 	CheckUnmodelled
 	// CheckCollationChange is the check of a change that changes column
@@ -135,7 +135,7 @@ const lastCheckKind = CheckCollationOrphans
 
 // ErrColumnDrifted is a change refused because the live column is not the
 // column it was planned against: restating it from its declaration would
-// change its collation or drop an attribute no definition models, which no
+// change its collation or drop a setting no definition states, which no
 // plan does. Auto reads the column, so it meets this only when the column
 // changed between the plan and the change; a versioned file reads no
 // database, so it meets it whenever the column was changed outside the
@@ -201,6 +201,11 @@ type DataCheck struct {
 	// False leaves rows with a NULL in the key out, the rule of every other
 	// unique index.
 	NullsNotDistinct bool
+	// Settings are, for a CheckUnmodelled, the names (schema.Setting.Name) of
+	// the settings of the column that its statement states or takes away
+	// because the definition did. One with none, as every file written before
+	// the field existed has, refuses whatever catalog.Column.Unmodelled says.
+	Settings []string
 }
 
 // ErrUnknownDataCheck is a DataCheck of no kind the planner makes, which a
@@ -758,9 +763,10 @@ func collationCheck(key, column, collation string) DataCheck {
 }
 
 // unmodelledCheck is the check of a MySQL MODIFY COLUMN of column of the
-// table named by key.
-func unmodelledCheck(key, column string) DataCheck {
-	return DataCheck{Kind: CheckUnmodelled, Table: key, Column: column}
+// table named by key, settings being the ones of the column the statement
+// states or takes away.
+func unmodelledCheck(key, column string, settings []string) DataCheck {
+	return DataCheck{Kind: CheckUnmodelled, Table: key, Column: column, Settings: settings}
 }
 
 // runRestatement runs a CheckCollation or a CheckUnmodelled: it reads the
@@ -790,9 +796,13 @@ func runRestatement(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCh
 				ErrColumnDrifted, c.Table, c.Column, lc.Collation, restatedDefault(d, lt), how)
 		}
 	case CheckUnmodelled:
-		if lc.Unmodelled != "" {
-			return fmt.Errorf("%w: %s column %q has %s, which no definition models and MODIFY COLUMN, restating the column from its declaration, would drop; change the column by hand",
-				ErrColumnDrifted, c.Table, c.Column, lc.Unmodelled)
+		others := lc.Unmodelled
+		if len(c.Settings) > 0 {
+			others = otherColumnSettings(lt, lc, c.Settings)
+		}
+		if others != "" {
+			return fmt.Errorf("%w: %s column %q has %s, which no definition states and MODIFY COLUMN, restating the column from its declaration, would drop; declare it, or change the column by hand",
+				ErrColumnDrifted, c.Table, c.Column, others)
 		}
 	}
 	return nil

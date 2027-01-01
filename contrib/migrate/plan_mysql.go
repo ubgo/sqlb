@@ -33,14 +33,14 @@ import (
 //     restatement carries the live collation when the declaration names none
 //     and the column has another than the table's default, since MODIFY
 //     without COLLATE gives the column the table's default, and is refused
-//     while the catalogue shows an attribute no definition models
-//     (catalog.Column.Unmodelled: ON UPDATE CURRENT_TIMESTAMP, INVISIBLE, an
-//     SRID), which it would drop. A column whose collation is the table's
-//     default is restated with none, as a versioned file, which never read
-//     it, restates it, so the two modes write one statement; and the change
-//     carries CheckCollation and CheckUnmodelled, which read the column
-//     again before the statement and refuse it, ErrColumnDrifted, when it
-//     is no longer what the plan read. Auto meets them only when the column
+//     while the database has a setting of the column, ON UPDATE
+//     CURRENT_TIMESTAMP, INVISIBLE, an SRID (settings.go), that the definition
+//     neither states nor stated before, which it would drop. A column whose
+//     collation is the table's default is restated with none, as a versioned
+//     file, which never read it, restates it, so the two modes write one
+//     statement; and the change carries CheckCollation and CheckUnmodelled,
+//     which read the column again before the statement and refuse it,
+//     ErrColumnDrifted, when it is no longer what the plan read. Auto meets them only when the column
 //     changed after it planned; a versioned file meets them whenever it was
 //     changed outside the files, which it cannot see when it is written.
 //   - A default alone is ALTER COLUMN SET DEFAULT with the declared text
@@ -117,8 +117,9 @@ func (p *planner) planMySQLColumn(t ownedTable, lt catalog.Table, c schema.Colum
 	if len(diffs) == 0 {
 		return
 	}
-	if lc.Unmodelled != "" {
-		p.refuse(cp, fmt.Sprintf("%s needs MODIFY COLUMN, which restates the column from its declaration and would drop what the database has that no definition models: %s; change the column by hand", columnWhat(diffs), lc.Unmodelled), nil)
+	stated := p.statedColumnSettings(t.desc, lt, c.Name)
+	if others := otherColumnSettings(lt, lc, stated); others != "" {
+		p.refuse(cp, fmt.Sprintf("%s needs MODIFY COLUMN, which restates the column from its declaration and would drop what the database has that no definition states: %s; declare it, or change the column by hand", columnWhat(diffs), others), nil)
 		return
 	}
 	spec, with, err := declaredColumn(ct, c.Name)
@@ -126,7 +127,7 @@ func (p *planner) planMySQLColumn(t ownedTable, lt catalog.Table, c schema.Colum
 	// one of its name is refused (3822), so the restatement leaves it out.
 	with = withoutColumnChecks(with)
 	key := catalog.Key(t.desc.Schema, t.desc.Name)
-	restated := checks{unmodelledCheck(key, c.Name)}
+	restated := checks{unmodelledCheck(key, c.Name, stated)}
 	switch cc := p.collation; {
 	case cc != nil:
 		// The column's collation changes: the restatement states the
@@ -134,12 +135,12 @@ func (p *planner) planMySQLColumn(t ownedTable, lt catalog.Table, c schema.Colum
 		// from as well as that one.
 		restated = append(restated, collationChangeCheck(key, c.Name, cc.from, cc.to))
 	case mysqlCharacter(declaredType(p.engine, c)):
-		stated := c.Collation
-		if err == nil && stated == "" && catalog.HasStatedCollation(lc, lt) {
-			stated = lc.Collation
-			with = append(with, mysql.ColumnCollate(sqlb.Col[string](ct.Table(), c.Name), stated))
+		collation := c.Collation
+		if err == nil && collation == "" && catalog.HasStatedCollation(lc, lt) {
+			collation = lc.Collation
+			with = append(with, mysql.ColumnCollate(sqlb.Col[string](ct.Table(), c.Name), collation))
 		}
-		restated = append(restated, collationCheck(key, c.Name, stated))
+		restated = append(restated, collationCheck(key, c.Name, collation))
 	}
 	var script ddl.Script
 	if err == nil {
@@ -298,10 +299,15 @@ func (p *planner) planMySQLConstraint(c constraintChange) {
 		p.refuse(c.path, fmt.Sprintf("%s (%s): the constraint does not build: %v", c.kind, c.why, err), nil)
 		return
 	}
+	effect, check := c.effect(), p.rowsCheck(c)
+	if c.check != nil && notEnforced(c.t.desc, c.name) {
+		// It refuses nothing, so the rows are not read for it.
+		effect, check = EffectAdditive, nil
+	}
 	p.constraintChanges = append(p.constraintChanges, change{
 		owner: p.o.c.Owner, kind: RowChange, changeKind: c.kind, path: c.path, table: ct.Table().Qualified(p.cfg.Dialect),
-		effect: c.effect(), generation: int64(p.o.c.Generation), detail: c.kind.String() + ": " + c.why,
-		script: script, check: p.rowsCheck(c),
+		effect: effect, generation: int64(p.o.c.Generation), detail: c.kind.String() + ": " + c.why,
+		script: script, check: check,
 	})
 }
 

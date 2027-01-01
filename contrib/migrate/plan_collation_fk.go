@@ -356,8 +356,8 @@ func (p *planner) partnerRefusal(gc groupColumn, to schema.Column, toTable catal
 		if gc.col.Comment != gc.lc.Comment {
 			what = append(what, "comment")
 		}
-		if gc.lc.Unmodelled != "" {
-			what = append(what, gc.lc.Unmodelled+", which no definition models")
+		if others := otherColumnSettings(gc.lt, gc.lc, p.statedColumnSettings(gc.ot.desc, gc.lt, gc.column)); others != "" {
+			what = append(what, others+", which no definition states")
 		}
 	}
 	if len(what) > 0 {
@@ -429,7 +429,7 @@ func (p *planner) mysqlPartners(t ownedTable, c schema.Column, cp string, cc *co
 			from = gc.lc.Collation
 		}
 		mg.script = append(mg.script, script...)
-		mg.check = append(mg.check, unmodelledCheck(key, gc.column), collationChangeCheck(key, gc.column, from, gc.col.Collation))
+		mg.check = append(mg.check, unmodelledCheck(key, gc.column, p.statedColumnSettings(gc.ot.desc, gc.lt, gc.column)), collationChangeCheck(key, gc.column, from, gc.col.Collation))
 		mg.keys = append(mg.keys, collationKeyChecks(gc.ot.desc, gc.column, gc.col.Collation)...)
 		if gc.col.Collation != "" && mysqlCharset(gc.col.Collation) != mysqlCharset(cmp.Or(from, gc.lt.Collation)) {
 			spelling := declaredType(p.engine, gc.col) + " COLLATE " + p.cfg.Dialect.QuoteIdent(gc.col.Collation)

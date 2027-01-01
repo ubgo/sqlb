@@ -32,6 +32,12 @@ type canonical struct {
 	// rewrites is, for each column to add with a default, whether adding it
 	// rewrites the table: measured on Postgres.
 	rewrites map[columnKey]rewrite
+	// folded is true when the catalogue is folded from files: what it says of
+	// a table is what its owners' statements and definitions said.
+	folded bool
+	// byHand reports whether a setting of the table t the files hold is one
+	// a hand-written migration set; nil unless folded.
+	byHand func(t schema.Table, s schema.Setting) bool
 }
 
 // predicatePair is a declared and a live predicate of the table named by
@@ -96,7 +102,7 @@ const (
 func canonicalise(ctx context.Context, q execQuerier, d render.Dialect, o owned, live catalog.Snapshot) (_ canonical, err error) {
 	out := canonical{predicates: map[predicatePair]predicateVerdict{}, rewrites: map[columnKey]rewrite{}}
 	if render.DialectName(d) != render.DialectPostgres {
-		comparePredicates(out, catalog.PredicatesOn(ctx, q, d), o, live)
+		comparePredicates(out, render.DialectName(d), catalog.PredicatesOn(ctx, q, d), o, live)
 		return out, nil
 	}
 	if _, err := q.ExecContext(ctx, "SAVEPOINT "+canonicaliseSavepoint); err != nil {
@@ -108,7 +114,7 @@ func canonicalise(ctx context.Context, q execQuerier, d render.Dialect, o owned,
 			err = fmt.Errorf("migrate: %s: asking the engine: %w", o.c.Owner, undo)
 		}
 	}()
-	comparePredicates(out, catalog.PredicatesOn(ctx, q, d), o, live)
+	comparePredicates(out, render.DialectName(d), catalog.PredicatesOn(ctx, q, d), o, live)
 	probeRewrites(ctx, q, d, out, columnsToAdd(o, live))
 	return out, nil
 }
@@ -116,9 +122,11 @@ func canonicalise(ctx context.Context, q execQuerier, d render.Dialect, o owned,
 // comparePredicates records cmp's verdict on every pair of a declared and a
 // live predicate whose texts differ: each declared partial index's with each
 // live one's, each declared check's with each live check's, each generated
-// column's expression with the live one's (generatedPredicate), on every
+// column's expression with the live one's (generatedPredicate), and each key and
+// predicate of an index with an expression among its keys with the live one's
+// of its name (enginePredicates), on every
 // declared table the database has.
-func comparePredicates(out canonical, cmp catalog.PredicateComparer, o owned, live catalog.Snapshot) {
+func comparePredicates(out canonical, engine string, cmp catalog.PredicateComparer, o owned, live catalog.Snapshot) {
 	for _, t := range slices.Concat(o.tables, o.extends) {
 		key := catalog.Key(t.desc.Schema, t.desc.Name)
 		lt, ok := live.Tables[key]
@@ -126,7 +134,7 @@ func comparePredicates(out canonical, cmp catalog.PredicateComparer, o owned, li
 			continue
 		}
 		var declaredWhere, liveWhere, declaredChecks, liveChecks []string
-		pairs := [][2][]string{}
+		pairs := enginePredicates(engine, t.desc, lt)
 		for _, ix := range t.desc.Indexes {
 			if ix.Where != "" {
 				declaredWhere = append(declaredWhere, ix.Where)

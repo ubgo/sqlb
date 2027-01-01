@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -196,7 +197,7 @@ func newestHolding(states []stateRecord, paths []string) (recordedState, string,
 // through the owner's rename hints (recordedState.renamed), which move a
 // path recorded under an old name onto the declared one.
 func (r recordedState) inherit(base recordedState, held string) recordedState {
-	out := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}, keyCollations: map[string]string{}, generated: map[string]string{}}
+	out := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}, keyCollations: map[string]string{}, generated: map[string]string{}, raws: map[string]string{}, comments: map[string]string{}, tableDefaults: map[string]string{}}
 	for p := range r.declared {
 		out.declared[p] = true
 	}
@@ -244,6 +245,22 @@ func (r recordedState) inherit(base recordedState, held string) recordedState {
 	for p, e := range base.generated {
 		if inside(p) {
 			out.generated[p] = e
+		}
+	}
+	for _, m := range []struct{ into, own, base map[string]string }{{out.raws, r.raws, base.raws}, {out.comments, r.comments, base.comments}, {out.tableDefaults, r.tableDefaults, base.tableDefaults}} {
+		maps.Copy(m.into, m.own)
+		for p, text := range m.base {
+			if inside(p) {
+				m.into[p] = text
+			}
+		}
+	}
+	for _, s := range r.settingTables {
+		out.addSetting(s.table, s.setting)
+	}
+	for _, s := range base.settingTables {
+		if inside(s.table) {
+			out.addSetting(s.table, s.setting)
 		}
 	}
 	return out
