@@ -58,6 +58,9 @@ const (
 	ltKeyColls    = "TestCatalog_SQLiteReadsKeyCollations"
 	pgUniques     = "TestCatalog_PostgresReadsUniqueConstraints"
 	ltUniques     = "TestCatalog_SQLiteReadsUniqueConstraints"
+	pgSettingsOf  = "TestCatalog_PostgresReadsSettings"
+	mySettingsOf  = "TestCatalog_MySQLReadsSettings"
+	ltSettingsOf  = "TestCatalog_SQLiteReadsSettings"
 )
 
 // The reasons an engine has no case for a field.
@@ -76,6 +79,7 @@ var (
 	noTypeColl     = none("only a Postgres type brings a collation of its own (typcollation, a domain's COLLATE)")
 	noUniqueKind   = none("MySQL's UNIQUE constraint is its unique index and nothing says which was written")
 	noConflict     = none("only SQLite's key takes an ON CONFLICT action")
+	settingsRead   = none("only MySQL asks for a privilege to print a table's statement; a Postgres catalogue and sqlite_master are read by anyone")
 	onlyMySQLExtra = none("only MySQL restates a whole column (MODIFY COLUMN), the statement an attribute no schema.Column field holds would be lost by")
 )
 
@@ -112,6 +116,8 @@ var fieldReads = map[string]map[string]fieldRead{
 	"Table.Checks":               {"postgres": by(pgChecksCase), "mysql": by(myFacts), "sqlite": sqlitePhase2},
 	"Table.NotValid":             {"postgres": by(pgChecksCase), "mysql": noValidity, "sqlite": noValidity},
 	"Table.Dependents":           {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
+	"Table.Settings":             {"postgres": by(pgSettingsOf), "mysql": by(mySettingsOf), "sqlite": by(ltSettingsOf)},
+	"Table.SettingsUnread":       {"postgres": settingsRead, "mysql": by(mySettingsOf), "sqlite": settingsRead},
 	"Dependent.Column":           {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
 	"Dependent.Kind":             {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},
 	"Dependent.Table":            {"postgres": by(pgDependsCase), "mysql": by(myDepends), "sqlite": sqlitePhase2},

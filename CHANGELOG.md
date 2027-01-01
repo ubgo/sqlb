@@ -4,6 +4,18 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [0.1.24] - 2027-01-01
+
+### Added
+
+- **`schema.Table.Settings`: what a definition says that `schema`'s types have no field for.** Use case: a release gives an index another `fillfactor` or changes the predicate of one over an expression, and keeps its name, or makes a foreign key `DEFERRABLE` or a table `STRICT`. A tool comparing the definition with the database saw no change, because the description left all of it out. Each is now a `schema.Setting`: what it is of (`SettingOfTable`, `SettingOfPrimaryKey`, `SettingOfColumn`, `SettingOfIndex`, `SettingOfConstraint`) and whose, its `Name`, one of the `Setting…` names the [docs](docs/schema/README.md#settings) list, its `Value` as the engine keeps it, and whether that is the engine's own `Default`. An index `schema.Index` holds has only what its fields lack; one over an expression, in `EngineIndexes`, has its keys, method, predicate and the rest there. `schema.ReadStatement` reads them from a `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE` or `ALTER INDEX` of each engine (`schema.Stated`, `schema.StatedObject`), a describable statement's `Describe` fills them, and `ddl.ScriptSettings` gives those of any script. A test that compares a whole description gains them where a definition states one. `TestReadStatement`, `TestEngineClauses_SettingsAreDescribed`. (#37)
+- **`catalog.Table.Settings`: the same settings as the database has them,** from `pg_class`, `pg_index`, `pg_attribute` and `pg_constraint` on Postgres, from `SHOW CREATE TABLE` on MySQL and from the kept statements on SQLite. `SettingsUnread` says why when a MySQL user may not read the statement. `TestCatalog_PostgresReadsSettings`, `TestCatalog_MySQLReadsSettings`, `TestCatalog_SQLiteReadsSettings`. (#37)
+
+### Fixed
+
+- **`catalog` on MySQL reads the labels of an `ENUM` or a `SET` with their case.** `Column.ColumnType` was in lower case throughout, so `ENUM('a', 'B')` read as `enum('a','b')`, and a statement written from it changed the label. (#37)
+- **`catalog.CompareType` on MySQL knows the spellings MySQL rewrites.** `DECIMAL(5)`, `DATETIME(0)`, `TIMESTAMP(0)`, `TIME(0)`, `YEAR(4)` and `FLOAT(30)` are the `decimal(5,0)`, `datetime`, `timestamp`, `time`, `year` and `double` the catalogue prints, and two label lists that differ in case, or in a space inside a label, are two types. (#37)
+
 ## [contrib/vet/cmd/sqlb 0.1.12] - 2027-01-01
 
 ### Changed

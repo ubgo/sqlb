@@ -252,6 +252,7 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 		"Collation":            {how: "line", wire: "collation"},
 		"Checks":               {how: "line", wire: "check"},
 		"EngineIndexes":        {how: "line", wire: "engine_index"},
+		"Settings":             {how: "skipped", reason: "contrib/migrate compares no setting yet"},
 	},
 	reflect.TypeFor[schema.Column](): {
 		"Name":            {how: "path"},
@@ -606,6 +607,10 @@ func setProbe(t *testing.T) func(reflect.Value) {
 		case reflect.Bool:
 			v.SetBool(true)
 		case reflect.Slice:
+			if v.Type().Elem().Kind() == reflect.Struct {
+				v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+				return
+			}
 			if v.Type().Elem().Kind() != reflect.String {
 				t.Fatalf("no probe value for a slice of %s field; add one", v.Type().Elem().Kind())
 			}

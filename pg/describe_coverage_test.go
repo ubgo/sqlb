@@ -1,11 +1,13 @@
 package pg_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -14,6 +16,8 @@ import (
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/mysql"
 	"github.com/ubgo/sqlb/pg"
+	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
 	"github.com/ubgo/sqlb/sqlite"
 )
 
@@ -114,20 +118,18 @@ var (
 )
 
 // clauseCase is one clause constructor: a value it returns, and, for a clause
-// that adds nothing to a CREATE TABLE's description, why. A clause with no
-// reason must describe; a clause with one must not, so a constructor that
-// starts describing has its reason removed rather than kept as a stale claim.
+// that describes nothing itself, the schema.Setting its statement is read as,
+// or why it says nothing worth one. A clause with neither must describe; a
+// clause with one must not, so a constructor that starts describing has it
+// removed rather than kept as a stale claim.
 type clauseCase struct {
 	sample  any
+	setting string
 	nothing string
 }
 
-// Reasons shared by several clauses.
-const (
-	whyStorage   = "how the engine stores the table's rows, not its columns, keys or checks; schema.Table has no place for it"
-	whyTemporary = "a temporary table belongs to one connection and is never compared with a database or migrated"
-	whyPartition = "schema.Table has no place for partitioning; phase 1 neither plans nor compares it"
-)
+// whyTemporary is the reason shared by what only a temporary table says.
+const whyTemporary = "a temporary table belongs to one connection and is never compared with a database or migrated"
 
 // engineClauses classifies every clause constructor a CREATE TABLE takes in
 // pg, sqlite and mysql. TestEngineClauses_DescribeOrAreListed fails on a
@@ -149,18 +151,18 @@ var engineClauses = map[string]clauseCase{
 	"pg.TableComment":      {sample: pg.TableComment(ecT, "c")},
 	"pg.ColumnComment":     {sample: pg.ColumnComment(ecName, "c")},
 	"pg.ColumnCollation":   {sample: pg.ColumnCollation(ecName, pg.Collation{Name: "ci"})},
-	"pg.ColumnStorage":     {sample: pg.ColumnStorage(ecName, pg.StorageExternal), nothing: "where a wide value is kept, a storage property of the column rather than its type or value; schema.Column has no place for it"},
-	"pg.ColumnCompression": {sample: pg.ColumnCompression(ecName, "lz4"), nothing: "how a wide value is compressed, a storage property of the column; schema.Column has no place for it"},
-	"pg.Exclude":           {sample: pg.Exclude(ecPgCon, pg.GiST, pg.ExcludeOn(ecID, pg.OpEquals)), nothing: "schema.Table has no place for an exclusion constraint; it is neither a key nor a check, and phase 1 neither plans nor compares one"},
-	"pg.Unlogged":          {sample: pg.Unlogged(), nothing: whyStorage},
+	"pg.ColumnStorage":     {sample: pg.ColumnStorage(ecName, pg.StorageExternal), setting: schema.SettingStorage},
+	"pg.ColumnCompression": {sample: pg.ColumnCompression(ecName, "lz4"), setting: schema.SettingCompression},
+	"pg.Exclude":           {sample: pg.Exclude(ecPgCon, pg.GiST, pg.ExcludeOn(ecID, pg.OpEquals)), setting: schema.SettingExclusion},
+	"pg.Unlogged":          {sample: pg.Unlogged(), setting: schema.SettingPersistence},
 	"pg.Temporary":         {sample: pg.Temporary(), nothing: whyTemporary},
 	"pg.OnCommit":          {sample: pg.OnCommit(pg.DeleteRows), nothing: whyTemporary},
-	"pg.Inherits":          {sample: pg.Inherits(ecT), nothing: "the inherited columns are the parent's, described with the parent; schema.Table has no place for the relationship"},
-	"pg.TableAccessMethod": {sample: pg.TableAccessMethod(pg.Heap), nothing: whyStorage},
-	"pg.TableStorage":      {sample: pg.TableStorage(pg.IntParameter("fillfactor", 70)), nothing: whyStorage},
-	"pg.PartitionByRange":  {sample: pg.PartitionByRange(ecID), nothing: whyPartition},
-	"pg.PartitionByList":   {sample: pg.PartitionByList(ecID), nothing: whyPartition},
-	"pg.PartitionByHash":   {sample: pg.PartitionByHash(ecID), nothing: whyPartition},
+	"pg.Inherits":          {sample: pg.Inherits(ecT), setting: schema.SettingInherits},
+	"pg.TableAccessMethod": {sample: pg.TableAccessMethod(pg.Heap), setting: schema.SettingAccessMethod},
+	"pg.TableStorage":      {sample: pg.TableStorage(pg.IntParameter("fillfactor", 70)), setting: schema.SettingStorageParameter + " fillfactor"},
+	"pg.PartitionByRange":  {sample: pg.PartitionByRange(ecID), setting: schema.SettingPartitionBy},
+	"pg.PartitionByList":   {sample: pg.PartitionByList(ecID), setting: schema.SettingPartitionBy},
+	"pg.PartitionByHash":   {sample: pg.PartitionByHash(ecID), setting: schema.SettingPartitionBy},
 
 	"sqlite.PrimaryKey":        {sample: sqlite.PrimaryKey(ecID)},
 	"sqlite.PrimaryKeyOn":      {sample: sqlite.PrimaryKeyOn(sqlite.Key(ecID))},
@@ -175,9 +177,9 @@ var engineClauses = map[string]clauseCase{
 	"sqlite.ColumnCollate":     {sample: sqlite.ColumnCollate(ecName, sqlite.NoCase)},
 	"sqlite.ColumnCheck":       {sample: sqlite.ColumnCheck(ecLtCon, ecID, sqlb.Greater(ecID, 0))},
 	"sqlite.ColumnOneOf":       {sample: sqlite.ColumnOneOf(ecLtCon, ecName, "a")},
-	"sqlite.NotNullOnConflict": {sample: sqlite.NotNullOnConflict(ecName, sqlite.OrAbort), nothing: "what SQLite does when a write breaks NOT NULL, not whether the column is NOT NULL, which the column's definition describes; schema.Column has no place for it"},
-	"sqlite.Strict":            {sample: sqlite.Strict(), nothing: "whether SQLite enforces the declared types, a property of the table's storage; schema.Table has no place for it"},
-	"sqlite.WithoutRowID":      {sample: sqlite.WithoutRowID(), nothing: whyStorage},
+	"sqlite.NotNullOnConflict": {sample: sqlite.NotNullOnConflict(ecName, sqlite.OrIgnore), setting: schema.SettingNotNullConflict},
+	"sqlite.Strict":            {sample: sqlite.Strict(), setting: schema.SettingStrict},
+	"sqlite.WithoutRowID":      {sample: sqlite.WithoutRowID(), setting: schema.SettingWithoutRowID},
 	"sqlite.Temporary":         {sample: sqlite.Temporary(), nothing: whyTemporary},
 
 	"mysql.PrimaryKey":              {sample: mysql.PrimaryKey(ecID)},
@@ -198,28 +200,28 @@ var engineClauses = map[string]clauseCase{
 	"mysql.ColumnOneOf":             {sample: mysql.ColumnOneOf(ecMyCon, ecName, "a")},
 	"mysql.ColumnComment":           {sample: mysql.ColumnComment(ecName, "c")},
 	"mysql.TableComment":            {sample: mysql.TableComment("c")},
-	"mysql.ColumnInvisible":         {sample: mysql.ColumnInvisible(ecName), nothing: "whether SELECT * returns the column, not what it holds; schema.Column has no place for it"},
+	"mysql.ColumnInvisible":         {sample: mysql.ColumnInvisible(ecName), setting: schema.SettingInvisible},
 	"mysql.ColumnVisible":           {sample: mysql.ColumnVisible(ecName), nothing: "the default visibility, stated so a MODIFY COLUMN keeps it; nothing to describe"},
 	"mysql.DefaultCharset":          {sample: mysql.DefaultCharset("utf8mb4")},
 	"mysql.TableCollate":            {sample: mysql.TableCollate("utf8mb4_bin")},
-	"mysql.InnoDB":                  {sample: mysql.InnoDB(), nothing: whyStorage},
-	"mysql.TableEngine":             {sample: mysql.TableEngine(mysql.EngineInnoDB), nothing: whyStorage},
-	"mysql.RowFormat":               {sample: mysql.RowFormat(mysql.RowFormatDynamic), nothing: whyStorage},
-	"mysql.RawTableOption":          {sample: mysql.RawTableOption("KEY_BLOCK_SIZE = 8"), nothing: "raw SQL this module does not read, so it cannot say what it means"},
+	"mysql.InnoDB":                  {sample: mysql.InnoDB(), setting: schema.SettingEngine},
+	"mysql.TableEngine":             {sample: mysql.TableEngine(mysql.EngineInnoDB), setting: schema.SettingEngine},
+	"mysql.RowFormat":               {sample: mysql.RowFormat(mysql.RowFormatDynamic), setting: schema.SettingRowFormat},
+	"mysql.RawTableOption":          {sample: mysql.RawTableOption("KEY_BLOCK_SIZE = 8"), setting: schema.SettingOption + " key_block_size"},
 	"mysql.Temporary":               {sample: mysql.Temporary(), nothing: whyTemporary},
-	"mysql.PartitionByRange":        {sample: mysql.PartitionByRange(mysql.PartitionOn(ecID)), nothing: whyPartition},
-	"mysql.PartitionByRangeColumns": {sample: mysql.PartitionByRangeColumns(ecID), nothing: whyPartition},
-	"mysql.PartitionByList":         {sample: mysql.PartitionByList(mysql.PartitionOn(ecID)), nothing: whyPartition},
-	"mysql.PartitionByListColumns":  {sample: mysql.PartitionByListColumns(ecID), nothing: whyPartition},
-	"mysql.PartitionByHash":         {sample: mysql.PartitionByHash(mysql.PartitionOn(ecID), 4), nothing: whyPartition},
-	"mysql.PartitionByKey":          {sample: mysql.PartitionByKey(4, ecID), nothing: whyPartition},
+	"mysql.PartitionByRange":        {sample: mysql.PartitionByRange(mysql.PartitionOn(ecID)).With(mysql.LessThan("p", 1)), setting: schema.SettingPartitionBy},
+	"mysql.PartitionByRangeColumns": {sample: mysql.PartitionByRangeColumns(ecID).With(mysql.LessThan("p", 1)), setting: schema.SettingPartitionBy},
+	"mysql.PartitionByList":         {sample: mysql.PartitionByList(mysql.PartitionOn(ecID)).With(mysql.In("p", 1)), setting: schema.SettingPartitionBy},
+	"mysql.PartitionByListColumns":  {sample: mysql.PartitionByListColumns(ecID).With(mysql.In("p", 1)), setting: schema.SettingPartitionBy},
+	"mysql.PartitionByHash":         {sample: mysql.PartitionByHash(mysql.PartitionOn(ecID), 4), setting: schema.SettingPartitionBy},
+	"mysql.PartitionByKey":          {sample: mysql.PartitionByKey(4, ecID), setting: schema.SettingPartitionBy},
 }
 
 // TestEngineClauses_DescribeOrAreListed is the detector for a clause the
 // description leaves out. Every function in pg, sqlite and mysql that returns
 // a clause CREATE TABLE takes, found by parsing the packages' source, either
 // adds to the description through one of ddl's describer interfaces or is in
-// engineClauses with the reason it describes nothing. Before it existed a
+// engineClauses with the setting it is read as, or the reason it is nothing. Before it existed a
 // CHECK, an identity, a generated column and a collation were all silently
 // absent from Describe, and migrate's planner and checksum, which read only
 // the description, could not see them. It fails closed on a scan that finds
@@ -242,10 +244,10 @@ func TestEngineClauses_DescribeOrAreListed(t *testing.T) {
 		switch {
 		case !ok:
 			problems = append(problems, name+" ("+pos+") is not classified: make it describe, or list it with the reason it describes nothing")
-		case c.nothing == "" && !describes(c.sample):
-			problems = append(problems, name+" neither describes nor is listed as describing nothing")
-		case c.nothing != "" && describes(c.sample):
-			problems = append(problems, name+" describes, so its reason for describing nothing is stale")
+		case c.nothing == "" && c.setting == "" && !describes(c.sample):
+			problems = append(problems, name+" neither describes nor is listed with its setting or as describing nothing")
+		case (c.nothing != "" || c.setting != "") && describes(c.sample):
+			problems = append(problems, name+" describes, so its setting or its reason for describing nothing is stale")
 		}
 	}
 	for name := range engineClauses {
@@ -256,5 +258,46 @@ func TestEngineClauses_DescribeOrAreListed(t *testing.T) {
 	sort.Strings(problems)
 	for _, p := range problems {
 		t.Error(p)
+	}
+}
+
+// createSettings is what a CREATE TABLE of a table with an id and a name column
+// and the one clause c describes beside its fields.
+func createSettings[D render.Dialect](create *ddl.CreateTable[D], c any) ([]schema.Setting, error) {
+	clause, ok := c.(ddl.TableClause[D])
+	if !ok {
+		return nil, fmt.Errorf("%T is not a clause of the engine's CREATE TABLE", c)
+	}
+	desc, err := create.Column(ddl.Column(ecID), ddl.Column(ecName)).Clause(clause).Describe()
+	return desc.Settings, err
+}
+
+// TestEngineClauses_SettingsAreDescribed builds a CREATE TABLE with each clause
+// listed with a setting and asks its description for that setting: what a
+// clause says and no field of schema.Table holds is in Table.Settings, so a
+// tool comparing it with a database is never silent about it.
+func TestEngineClauses_SettingsAreDescribed(t *testing.T) {
+	asked := 0
+	for name, c := range engineClauses {
+		if c.setting == "" {
+			continue
+		}
+		asked++
+		var got []schema.Setting
+		var err error
+		switch {
+		case strings.HasPrefix(name, "pg."):
+			got, err = createSettings(pg.CreateTable(ecT), c.sample)
+		case strings.HasPrefix(name, "mysql."):
+			got, err = createSettings(mysql.CreateTable(ecT), c.sample)
+		default:
+			got, err = createSettings(sqlite.CreateTable(ecT), c.sample)
+		}
+		if err != nil || !slices.ContainsFunc(got, func(s schema.Setting) bool { return s.Name == c.setting && s.Value != "" }) {
+			t.Errorf("%s: no setting %q in %+v (%v)", name, c.setting, got, err)
+		}
+	}
+	if asked == 0 {
+		t.Fatal("no clause is listed with a setting")
 	}
 }

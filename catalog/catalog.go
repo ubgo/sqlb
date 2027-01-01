@@ -161,6 +161,16 @@ type Extension struct {
 // 18) is never in it: Postgres stores one as not validated but refuses to
 // validate it, so it is not waiting for anything. Dependents are the objects that use the table or one of its
 // columns (see [Dependent]).
+//
+// Settings is everything else the database has of the table and its objects, by
+// the names a definition's statement has it under (schema.Setting), so the two
+// compare: storage parameters, how a foreign key is deferred, a column's
+// storage, the keys of an index schema.Index has no place for. One marked
+// Default is what an object that states none has. Postgres's are read from
+// pg_class, pg_index, pg_attribute and pg_constraint; SQLite's and MySQL's from
+// the statement the engine keeps or prints, SHOW CREATE TABLE on MySQL, which
+// needs SELECT on the table: where the connection may not, Settings is nil and
+// SettingsUnread says why.
 type Table struct {
 	Schema         string
 	Name           string
@@ -183,6 +193,9 @@ type Table struct {
 	Checks               []schema.Check
 	NotValid             []string
 	Dependents           []Dependent
+	// Settings and SettingsUnread: see the settings above.
+	Settings       []schema.Setting
+	SettingsUnread string
 }
 
 // UniqueConstraint is one UNIQUE constraint of a table: a key that is part of

@@ -108,6 +108,24 @@ var mysqlBuiltin = map[string]bool{
 	"date": true, "datetime": true, "timestamp": true, "time": true, "year": true, "json": true,
 }
 
+// mysqlAsPrinted is t with its modifiers as column_type prints them: a
+// decimal's scale of 0 written out, a time's precision of 0 and a year's width
+// left out, and a float's precision made the type it chooses.
+func mysqlAsPrinted(t mysqlType) mysqlType {
+	switch {
+	case t.name == "decimal" && len(t.mods) == 1:
+		t.mods = []int{t.mods[0], 0}
+	case t.name == "year", slices.Contains([]string{"datetime", "timestamp", "time"}, t.name) && slices.Equal(t.mods, []int{0}):
+		t.mods = nil
+	case t.name == "float" && len(t.mods) == 1:
+		if t.mods[0] > 24 {
+			t.name = "double"
+		}
+		t.mods = nil
+	}
+	return t
+}
+
 // compareMySQLRaw compares a declared raw MySQL type with column_type's, both
 // parsed, as CompareType says: not compared unless both are built-in types,
 // or when the declaration leaves out modifiers column_type has; an integer's
@@ -116,6 +134,7 @@ func compareMySQLRaw(declared, live mysqlType) TypeVerdict {
 	if !mysqlBuiltin[declared.name] || !mysqlBuiltin[live.name] {
 		return TypeNotCompared
 	}
+	declared, live = mysqlAsPrinted(declared), mysqlAsPrinted(live)
 	if declared.name != live.name || declared.unsigned != live.unsigned {
 		return TypeDiffers
 	}
@@ -144,7 +163,11 @@ const (
 
 // normaliseType lower-cases a type spelling and drops its spaces.
 func normaliseType(s string) string {
-	return strings.ReplaceAll(strings.ToLower(s), " ", "")
+	parts := strings.Split(s, "'")
+	for i := 0; i < len(parts); i += 2 {
+		parts[i] = strings.ReplaceAll(strings.ToLower(parts[i]), " ", "")
+	}
+	return strings.Join(parts, "'")
 }
 
 // OrderDifference compares the key orders of a declared index with those of

@@ -114,12 +114,14 @@ const (
 	pgFKs        = "con.confdeltype"
 	pgChecks     = "pg_get_expr(con.conbin"
 	pgDependents = "FROM pg_depend"
+	pgSettings   = "s.kind, s.object"
 	myDefault    = "SELECT DATABASE()"
 	myColumns    = "lower(c.data_type)"
 	myIndexes    = "information_schema.statistics"
 	myFKs        = "key_column_usage"
 	myChecks     = "check_constraints"
 	myViews      = "view_table_usage"
+	myCreate     = "SHOW CREATE TABLE"
 	myReferences = "key_column_usage r"
 	ltTable      = "'sqlite_%' AND name = ?"
 	ltPKIndex    = "origin = 'pk'"
@@ -145,6 +147,12 @@ const (
 func TestRead_Postgres(t *testing.T) {
 	sep := "\x1f"
 	f := &faultDB{queries: []fakeQuery{
+		// The settings question reads the catalogues of the others too, so it
+		// is matched before them.
+		{match: pgSettings, cols: []string{"s", "t", "k", "o", "n", "v", "d"}, rows: [][]driver.Value{
+			{"public", "orders", "column", "status", "storage", "EXTENDED", true},
+			{"public", "orders", "index", "orders_lower", "key 1", "lower(status)", false},
+		}},
 		{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}},
 		{match: pgExtensions, cols: []string{"n", "s", "v"}, rows: [][]driver.Value{{"citext", "ext", "1.6"}, {"plpgsql", "pg_catalog", "1.0"}}},
 		{match: pgColumns, cols: columnCols, rows: colRows(
@@ -225,6 +233,10 @@ func TestRead_Postgres(t *testing.T) {
 			{Column: "id", Kind: catalog.DependentForeignKey, Table: "public.returns", Name: "returns_order_fk"},
 			{Column: "status", Kind: catalog.DependentCheck, Table: "public.orders", Name: "orders_a_check"},
 		},
+		Settings: []schema.Setting{
+			{Of: schema.SettingOfColumn, Object: "status", Name: schema.SettingStorage, Value: "EXTENDED", Default: true},
+			{Of: schema.SettingOfIndex, Object: "orders_lower", Name: schema.SettingKey + " 1", Value: "lower(status)"},
+		},
 	}
 	if !reflect.DeepEqual(o, want) {
 		t.Fatalf("orders:\n got %+v\nwant %+v", o, want)
@@ -258,7 +270,7 @@ func TestRead_Postgres(t *testing.T) {
 	if s := f.seen[3]; !strings.Contains(s.sql, pgIndexes) {
 		t.Fatalf("the questions are not in the order this test reads them: %v", f.statements())
 	}
-	if deps := f.seen[len(f.seen)-1].sql; strings.Count(deps, filters[1]) != 3 {
+	if deps := f.seen[len(f.seen)-2].sql; strings.Count(deps, filters[1]) != 3 {
 		t.Errorf("every dependents branch must filter on the named tables: %s", deps)
 	}
 }
@@ -294,6 +306,8 @@ func TestRead_MySQL(t *testing.T) {
 		}},
 		{match: myChecks, cols: []string{"s", "t", "n", "e"}, rows: [][]driver.Value{{"app", "orders", "orders_id_positive", "(`id` > 0)"}}},
 		{match: myViews, cols: []string{"s", "t", "vs", "v"}, rows: [][]driver.Value{{"app", "orders", "app", "recent"}}},
+		{match: myCreate, cols: []string{"Table", "Create Table"}, rows: [][]driver.Value{{"orders", "CREATE TABLE `orders` (\n  `id` bigint NOT NULL,\n  `s` varchar(255) DEFAULT 'it''s' /*!80023 INVISIBLE */,\n" +
+			"  PRIMARY KEY (`id`),\n  KEY `orders_expr` ((lower(`s`))) COMMENT 'by name'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='the orders'"}}},
 	}}
 	snap, err := catalog.Read(context.Background(), f.open(), mysql.Dialect{}, []string{"orders"})
 	if err != nil {
@@ -308,6 +322,15 @@ func TestRead_MySQL(t *testing.T) {
 	}
 	if want := []schema.EngineIndexRef{{Name: "orders_expr"}}; !reflect.DeepEqual(o.EngineIndexes, want) {
 		t.Errorf("mysql engine indexes: %+v", o.EngineIndexes)
+	}
+	// What only SHOW CREATE TABLE says, by the names a definition has it under.
+	if want := []schema.Setting{
+		{Name: schema.SettingEngine, Value: "INNODB", Default: true},
+		{Of: schema.SettingOfColumn, Object: "s", Name: schema.SettingInvisible, Value: "true"},
+		{Of: schema.SettingOfIndex, Object: "orders_expr", Name: schema.SettingKey + " 1", Value: "lower(`s`)"},
+		{Of: schema.SettingOfIndex, Object: "orders_expr", Name: schema.SettingComment, Value: "by name"},
+	}; !reflect.DeepEqual(o.Settings, want) || o.SettingsUnread != "" {
+		t.Errorf("mysql settings:\n%+v\nwant\n%+v (%s)", o.Settings, want, o.SettingsUnread)
 	}
 	if c := o.Columns[0]; c.Comment != "a note" || c.Collation != "utf8mb4_bin" || c.CollationVisible || o.Comment != "the orders" || o.EstimatedRows != 0 ||
 		o.Charset != "utf8mb4" || o.Collation != "utf8mb4_0900_ai_ci" {
@@ -349,6 +372,9 @@ func TestRead_MySQL(t *testing.T) {
 		"AND (k.table_schema, k.table_name) IN ((?, ?))\n", "AND (tc.table_schema, tc.table_name) IN ((?, ?))\n",
 		"WHERE (table_schema, table_name) IN ((?, ?))\n", "AND (r.referenced_table_schema, r.referenced_table_name) IN ((?, ?))\n"}
 	for _, s := range f.seen[1:] {
+		if s.sql == "SHOW CREATE TABLE `app`.`orders`" {
+			continue
+		}
 		if !slices.ContainsFunc(filters, func(w string) bool { return strings.Contains(s.sql, w) }) || !slices.Equal(s.args, []any{"app", "orders"}) {
 			t.Errorf("a question not filtered on the named table: %s %v", s.sql, s.args)
 		}
@@ -414,6 +440,7 @@ func TestRead_SQLite(t *testing.T) {
 		fakeQuery{match: ltIndexInfo, args: []any{"sqlite_autoindex_widgets_1"}, cols: []string{"name", "desc", "coll"}, rows: [][]driver.Value{{"shop", int64(0), "rtrim"}, {"sku", int64(0), "BINARY"}}},
 		fakeQuery{match: ltIndexInfo, args: []any{"sqlite_autoindex_orders_1"}, cols: []string{"name", "desc", "coll"}, rows: [][]driver.Value{{"id", int64(0), "BINARY"}}},
 		fakeQuery{match: ltIndexSQL, args: []any{"widgets_named"}, cols: []string{"sql"}, rows: [][]driver.Value{{`CREATE INDEX widgets_named ON widgets (name DESC) WHERE name <> 'unnamed'`}}},
+		fakeQuery{match: ltIndexSQL, args: []any{"widgets_lower"}, cols: []string{"sql"}, rows: [][]driver.Value{{`CREATE INDEX widgets_lower ON widgets (lower(name) DESC)`}}},
 		fakeQuery{match: ltFKs, args: []any{"widgets"}, cols: []string{"id", "table", "from", "to", "on_delete", "on_update"}},
 		fakeQuery{match: ltFKs, args: []any{"orders"}, cols: []string{"id", "table", "from", "to", "on_delete", "on_update"}, rows: [][]driver.Value{
 			{int64(1), "makers", "maker", nil, "NO ACTION", "NO ACTION"},
@@ -449,6 +476,15 @@ func TestRead_SQLite(t *testing.T) {
 	}
 	if want := []schema.EngineIndexRef{{Name: "widgets_lower"}}; !reflect.DeepEqual(w.EngineIndexes, want) || w.EstimatedRows != -1 {
 		t.Fatalf("widgets: engine indexes %+v, estimate %d", w.EngineIndexes, w.EstimatedRows)
+	}
+	if want := []schema.Setting{
+		{Of: schema.SettingOfIndex, Object: "widgets_lower", Name: schema.SettingKey + " 1", Value: "lower(name)"},
+		{Of: schema.SettingOfIndex, Object: "widgets_lower", Name: schema.SettingKeyOrder + " 1", Value: "DESC"},
+	}; !reflect.DeepEqual(w.Settings, want) {
+		t.Fatalf("widgets settings, read from its CREATE INDEX: %+v", w.Settings)
+	}
+	if want := []schema.Setting{{Name: schema.SettingStrict, Value: "true"}}; !reflect.DeepEqual(snap.Tables["main.orders"].Settings, want) {
+		t.Fatalf("orders settings, read from its CREATE TABLE: %+v", snap.Tables["main.orders"].Settings)
 	}
 	if want := []schema.Check{{Name: "widgets_named", Expr: "name <> ''"}}; !reflect.DeepEqual(w.Checks, want) {
 		t.Fatalf("widgets checks, read from its CREATE TABLE: %+v", w.Checks)
@@ -522,10 +558,12 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 	pgFK := fakeQuery{match: pgFKs, cols: []string{"s", "t", "n", "rs", "rt", "d", "u", "c", "rc", "v"}}
 	pgChk := fakeQuery{match: pgChecks, cols: []string{"s", "t", "n", "e", "v"}, rows: [][]driver.Value{{"public", "t", "t_check", "(c > 0)", true}}}
 	pgDep := fakeQuery{match: pgDependents, cols: []string{"s", "t", "a", "c", "k", "ds", "dt", "n"}, rows: [][]driver.Value{{"public", "t", int64(1), "c", "index", "public", "t", "t_c"}}}
+	pgSet := fakeQuery{match: pgSettings, cols: []string{"s", "t", "k", "o", "n", "v", "d"}, rows: [][]driver.Value{{"public", "t", "", "", "access method", "heap", true}}}
 	myDef := fakeQuery{match: myDefault, cols: []string{"d"}, rows: [][]driver.Value{{"app"}}}
-	myCol := fakeQuery{match: myColumns, cols: columnCols}
+	myCol := fakeQuery{match: myColumns, cols: columnCols, rows: colRows(colRow{schema: "app", table: "t", name: "c", typ: "text", nullable: true})}
 	myChk := fakeQuery{match: myChecks, cols: []string{"s", "t", "n", "e"}, rows: [][]driver.Value{{"app", "t", "t_check", "(`c` > 0)"}}}
 	myIdx := fakeQuery{match: myIndexes, cols: []string{"s", "t", "i", "u", "c", "o"}, rows: [][]driver.Value{{"app", "t", "t_c", true, "c", "A"}}}
+	mySet := fakeQuery{match: myCreate, cols: []string{"Table", "Create Table"}, rows: [][]driver.Value{{"t", "CREATE TABLE `t` (\n  `c` text\n) ENGINE=InnoDB"}}}
 	myView := fakeQuery{match: myViews, cols: []string{"s", "t", "vs", "v"}, rows: [][]driver.Value{{"app", "t", "app", "v"}}}
 	myRef := fakeQuery{match: myReferences, cols: []string{"s", "t", "c", "fs", "ft", "n"}, rows: [][]driver.Value{{"app", "t", "c", "app", "u", "u_fk"}}}
 	myFK := fakeQuery{match: myFKs, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}, rows: [][]driver.Value{{"app", "t", "fk", "c", "app", "p", "x", "CASCADE", "NO ACTION"}}}
@@ -575,6 +613,8 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		{"pg dependent of an unknown kind", postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, with(pgDep, func(q *fakeQuery) {
 			q.rows = [][]driver.Value{{"public", "t", int64(1), "c", "trigger", "public", "t", "t_trg"}}
 		})}},
+		{"pg settings refused", postgres.Dialect{}, []fakeQuery{refuse(pgSet), pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, pgDep}},
+		{"pg setting does not scan", postgres.Dialect{}, []fakeQuery{noScan(pgSet), pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, pgDep}},
 		{"mysql database refused", mysql.Dialect{}, []fakeQuery{refuse(myDef)}},
 		{"mysql columns refused", mysql.Dialect{}, []fakeQuery{myDef, refuse(myCol)}},
 		{"mysql indexes refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, refuse(myIdx)}},
@@ -584,10 +624,12 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		{"mysql foreign keys close fails", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, failClose(myFK)}},
 		{"mysql checks refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, refuse(myChk)}},
 		{"mysql check does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, noScan(myChk)}},
-		{"mysql views refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk, refuse(myView)}},
-		{"mysql view does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk, noScan(myView)}},
-		{"mysql references refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, refuse(myRef), myFK, myChk, myView}},
-		{"mysql reference does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, noScan(myRef), myFK, myChk, myView}},
+		{"mysql create table refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk, refuse(mySet), myView}},
+		{"mysql create table row fails", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk, failRow(mySet), myView}},
+		{"mysql views refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk, mySet, refuse(myView)}},
+		{"mysql view does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myFK, myChk, mySet, noScan(myView)}},
+		{"mysql references refused", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, refuse(myRef), myFK, myChk, mySet, myView}},
+		{"mysql reference does not scan", mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, noScan(myRef), myFK, myChk, mySet, myView}},
 		{"sqlite table refused", sqlite.Dialect{}, []fakeQuery{refuse(ltT)}},
 		{"sqlite table row fails", sqlite.Dialect{}, []fakeQuery{failRow(ltT)}},
 		{"sqlite table does not scan", sqlite.Dialect{}, []fakeQuery{noScan(ltT)}},
@@ -624,8 +666,8 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 		d  render.Dialect
 		qs []fakeQuery
 	}{
-		"postgres": {postgres.Dialect{}, []fakeQuery{pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, pgDep}},
-		"mysql":    {mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myRef, myFK, myChk, myView}},
+		"postgres": {postgres.Dialect{}, []fakeQuery{pgSet, pgDef, pgExt, pgCol, pgIdx, pgFK, pgChk, pgDep}},
+		"mysql":    {mysql.Dialect{}, []fakeQuery{myDef, myCol, myIdx, myRef, myFK, myChk, mySet, myView}},
 		"sqlite":   {sqlite.Dialect{}, []fakeQuery{ltT, ltPKI, ltTSQL, ltCol, ltIdx, ltInfo, ltSQL, ltFK, ltRefPK}},
 	} {
 		if _, err := catalog.Read(ctx, (&faultDB{queries: c.qs}).open(), c.d, []string{"t"}); err != nil {
@@ -649,6 +691,29 @@ func TestRead_FailsOnEveryDatabaseError(t *testing.T) {
 	}
 	if _, err := catalog.Read(ctx, (&faultDB{connectErr: errBoom}).open(), postgres.Dialect{}, []string{"t"}); !errors.Is(err, errBoom) {
 		t.Errorf("a refused connection: %v", err)
+	}
+}
+
+// TestRead_MySQLTableItMayNotPrint pins that a connection refused SHOW CREATE
+// TABLE still reads everything else of the table, and that the refusal is said
+// rather than read as a table that states nothing.
+func TestRead_MySQLTableItMayNotPrint(t *testing.T) {
+	f := &faultDB{queries: []fakeQuery{
+		{match: myDefault, cols: []string{"d"}, rows: [][]driver.Value{{"app"}}},
+		{match: myColumns, cols: columnCols, rows: colRows(colRow{schema: "app", table: "t", name: "c", typ: "text", nullable: true})},
+		{match: myIndexes, cols: []string{"s", "t", "i", "u", "c", "o"}},
+		{match: myReferences, cols: []string{"s", "t", "c", "fs", "ft", "n"}},
+		{match: myFKs, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}},
+		{match: myChecks, cols: []string{"s", "t", "n", "e"}},
+		{match: myViews, cols: []string{"s", "t", "vs", "v"}},
+		{match: myCreate, err: errors.New("Error 1142 (42000): SELECT command denied")},
+	}}
+	snap, err := catalog.Read(context.Background(), f.open(), mysql.Dialect{}, []string{"t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snap.Tables["t"]; got.Settings != nil || !strings.Contains(got.SettingsUnread, "1142") || len(got.Columns) != 1 {
+		t.Errorf("a table whose statement is refused: %+v", got)
 	}
 }
 

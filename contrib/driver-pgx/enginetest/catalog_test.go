@@ -39,8 +39,8 @@ var catalogTables = []string{
 // order with their defaults as Postgres prints them, the key, an index with
 // its orders and predicate, an INCLUDE column apart from the key columns, an
 // expression index named rather than described, and the cross-schema foreign
-// key. A table not named is never in the snapshot. Its dependents have a case
-// of their own.
+// key. A table not named is never in the snapshot. Its dependents and its
+// settings have cases of their own.
 func TestCatalog_PostgresReadsATableInItsOwnSchema(t *testing.T) {
 	ctx := context.Background()
 	inTx(t, func(tx *sql.Tx) {
@@ -76,7 +76,7 @@ func TestCatalog_PostgresReadsATableInItsOwnSchema(t *testing.T) {
 			EngineIndexes: []schema.EngineIndexRef{{Name: "cat_widgets_lower"}},
 		}
 		got := snap.Tables["cat_shop.cat_widgets"]
-		got.Dependents = nil
+		got.Dependents, got.Settings = nil, nil
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("cat_shop.cat_widgets:\n got %+v\nwant %+v", got, want)
 		}
