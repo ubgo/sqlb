@@ -50,8 +50,8 @@ import (
 //     (ErrNotInPhase1) or this release does not write yet.
 //   - A finding reports an object the database has and no definition
 //     declares, a comment included, or one the owner retired while
-//     Config.AllowDrop is not set, and leaves it in place. With AllowDrop a
-//     retired object is the drop phase's (drop.go), which runs after every
+//     Config.AllowDrop is not set, and leaves it in place. With AllowDrop, or
+//     retired Always, a retired object is the drop phase's (drop.go), which runs after every
 //     owner, and the diff says nothing of it.
 
 // Finding is one thing a plan found that is not a change: an object left in
@@ -252,12 +252,15 @@ func (p *planner) report(object, message string) {
 }
 
 // retiredLeft handles a retired object the database still has: without
-// Config.AllowDrop it is reported and left in place; with it the run's drop
-// phase drops it or refuses (drop.go), so the diff says nothing.
-func (p *planner) retiredLeft(object string) {
-	if !p.cfg.AllowDrop {
-		p.report(object, "retired; left in place, since Config.AllowDrop is not set")
+// Config.AllowDrop it is reported and left in place; with it, or retired
+// Always, the run's drop phase drops it or refuses (drop.go), so the diff says
+// nothing. object is the object's path, and retirements every path a
+// retirement may name it by, for what one can retire Always.
+func (p *planner) retiredLeft(object string, retirements ...string) {
+	if p.cfg.AllowDrop || slices.ContainsFunc(retirements, func(path string) bool { return p.h.always[path] }) {
+		return
 	}
+	p.report(object, "retired; left in place, since Config.AllowDrop is not set")
 }
 
 // notPlanned handles a difference of kind k the planner does not write as a
@@ -711,14 +714,15 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		for _, name := range sortedNames(retired) {
 			if u := uniqueNamed(lt, name); u != nil {
 				left[u.Index] = true
-				p.retiredLeft(tp + " index " + quote(name))
+				ip := tp + " index " + quote(name)
+				p.retiredLeft(ip, ip, tp+" constraint "+quote(name))
 			}
 		}
 	}
 	for _, name := range undeclaredNames(lt, undeclared, matched) {
 		ip := tp + " index " + quote(name)
 		if slices.Contains(retired, name) {
-			p.retiredLeft(ip)
+			p.retiredLeft(ip, ip, tp+" constraint "+quote(name))
 			continue
 		}
 		if left[name] {
@@ -977,7 +981,7 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 		}
 		fp := tp + " foreign_key " + quote(name)
 		if slices.Contains(retired, g.Name) {
-			p.retiredLeft(fp)
+			p.retiredLeft(fp, tp+" constraint "+quote(g.Name))
 			continue
 		}
 		p.report(fp, fmt.Sprintf("the database has a foreign key %s to %s and no definition declares it; left in place", cols(g.Columns), g.RefTable))
@@ -1103,7 +1107,7 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 	for _, n := range names {
 		cp := tp + " check " + quote(n)
 		if slices.Contains(retired, n) {
-			p.retiredLeft(cp)
+			p.retiredLeft(cp, tp+" constraint "+quote(n))
 			continue
 		}
 		p.report(cp, "the database has this check and no definition declares it; left in place")

@@ -83,7 +83,7 @@ type rebuildSpec struct {
 	// under Config.AllowDrop; losing any other is a failure.
 	loses []string
 	// drops are the paths of the retired foreign keys the rebuild leaves
-	// out beside its own object, under Config.AllowDrop.
+	// out beside its own object, under Config.AllowDrop or retired Always.
 	drops []string
 	// adds are the declared columns the live table lacks, set when a data
 	// check of the change reads the rows (sqliteAddedColumns).
@@ -173,20 +173,22 @@ func (p *planner) planSQLiteRebuild(t ownedTable, lt catalog.Table, changesAt, c
 	}
 	ct, whole.desc = carryLive(ct, whole.desc, lt, carry)
 	lost, retired := p.rebuildLoses(whole, lt, collations, replaced, own)
+	// kept are the retired foreign keys this run may not drop.
+	kept := slices.DeleteFunc(slices.Clone(retired), own.droppable(p.cfg.AllowDrop).goesWith)
 	switch {
-	case mayWait && (len(lost) > 0 || len(retired) > 0 && !p.cfg.AllowDrop):
+	case mayWait && (len(lost) > 0 || len(kept) > 0):
 		// The names wait, and what else changes the table is as it was
 		// planned without a rebuild.
 		p.changes, p.constraintChanges = alone, constraintsAlone
 		for _, d := range waitingNames(diffs) {
-			p.report(d.path, fmt.Sprintf("%s (%s) waits: SQLite makes it by rebuilding the table, %s", d.kind, d.what, whyWaits(lost, retired)))
+			p.report(d.path, fmt.Sprintf("%s (%s) waits: SQLite makes it by rebuilding the table, %s", d.kind, d.what, whyWaits(lost, kept)))
 		}
 		return
 	case len(lost) > 0:
 		p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt from its declaration, which would drop what no definition declares: %s; declare it, or drop it first", rebuildWhat(diffs), strings.Join(lost, ", ")), nil)
 		return
-	case len(retired) > 0 && !p.cfg.AllowDrop:
-		p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt from its declaration, which cannot keep the retired %s; run it with Config.AllowDrop, which drops that with it", rebuildWhat(diffs), lostTexts(retired)), nil)
+	case len(kept) > 0:
+		p.refuse(tp, fmt.Sprintf("%s needs the table rebuilt from its declaration, which cannot keep the retired %s; run it with Config.AllowDrop, which drops that with it, or retire that with Always", rebuildWhat(diffs), lostTexts(kept)), nil)
 		return
 	}
 	for _, l := range retired {
@@ -207,14 +209,14 @@ func waitingNames(diffs []rebuildDifference) []rebuildDifference {
 
 // whyWaits is what a rebuild that a constraint's new name alone asks for
 // waits for: lost, which no definition declares and nothing drops, and the
-// retired foreign keys, which a run that may drop takes with it.
-func whyWaits(lost []string, retired []lostObject) string {
+// foreign keys retired and kept, which a run that may drop takes with it.
+func whyWaits(lost []string, kept []lostObject) string {
 	var why []string
 	if len(lost) > 0 {
 		why = append(why, fmt.Sprintf("which would drop what no definition declares: %s; declare it, or drop it, and the next run makes the name", strings.Join(lost, ", ")))
 	}
-	if len(retired) > 0 {
-		why = append(why, fmt.Sprintf("which cannot keep the retired %s; a run with Config.AllowDrop makes the name and drops that", lostTexts(retired)))
+	if len(kept) > 0 {
+		why = append(why, fmt.Sprintf("which cannot keep the retired %s; a run with Config.AllowDrop makes the name and drops that", lostTexts(kept)))
 	}
 	return strings.Join(why, "; and ")
 }
@@ -650,6 +652,7 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 	// column, the checks on it, so none of them is carried.
 	ct, desc = carryLive(ct, desc, afterDrop(t, lt), carry)
 	var lost, with, drops []string
+	var kept []lostObject
 	for _, l := range undeclaredInRebuild(desc, lt, sqliteMainSchema) {
 		switch {
 		case t.kind == ChangeDropColumn && l.kind == lostColumn && l.name == t.name:
@@ -658,8 +661,10 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 			// it, as SQLite's own DROP COLUMN would have it go.
 		case t.kind == ChangeDropConstraint && (l.kind == lostCheck || l.kind == lostForeignKey) && l.name == t.name:
 		case (t.kind == ChangeDropConstraint || t.kind == ChangeDropIndex) && l.kind == lostUnique && l.only(t.name):
-		case t.own.goesWith(l):
+		case t.own.droppable(t.all).goesWith(l):
 			with, drops = append(with, l.text), append(drops, l.foreignKeyPath(tablePath(desc)))
+		case t.own.goesWith(l):
+			kept = append(kept, l)
 		default:
 			lost = append(lost, l.text)
 		}
@@ -667,6 +672,9 @@ func (t dropTarget) sqliteRebuild(d render.Dialect, lt catalog.Table, c change) 
 	if len(lost) > 0 {
 		slices.Sort(lost)
 		return change{}, fmt.Errorf("SQLite drops it only by rebuilding the table from its declaration, which would also drop what no definition declares: %s", strings.Join(lost, ", "))
+	}
+	if len(kept) > 0 {
+		return change{}, fmt.Errorf("SQLite drops it only by rebuilding the table from its declaration, which cannot keep the retired %s: retire that with Always too, or run with Config.AllowDrop", lostTexts(kept))
 	}
 	script, err := sqliteRebuildScript(ct, desc, lt)
 	if err != nil {

@@ -49,10 +49,10 @@ import (
 //  6. Write the owner's state row last, when its definitions or its
 //     generation moved, so a run that stops part-way leaves the previous
 //     state recorded and the next run still sees every difference.
-//  7. Under Config.AllowDrop, once every owner is done, drop what the owners
-//     retired and the database still has, planned from one snapshot again
-//     and applied a change at a time (drop.go); an owner this release is
-//     older for drops nothing.
+//  7. Once every owner is done, drop what the owners retired and the database
+//     still has, under Config.AllowDrop or where the retirement says
+//     Always, planned from one snapshot again and applied a change at a
+//     time (drop.go); an owner this release is older for drops nothing.
 //
 // An owner with old ledgers in Config.Legacy is planned with the rows they
 // would adopt counted as baseline already, and Auto adopts them, under the
@@ -150,7 +150,8 @@ type Config struct {
 	// with every drop of the run, while an object it does not drop depends
 	// on what it drops: a view, an index, a check or a foreign key, each
 	// named. Without it a retired object the database still has is reported
-	// and left in place. An object no contribution retired is never dropped,
+	// and left in place, but for an index or a constraint retired Always,
+	// which holds no data and is dropped either way. An object no contribution retired is never dropped,
 	// whatever this says.
 	AllowDrop bool
 	// Newer is what the run does at an owner for which the database is newer
@@ -260,7 +261,7 @@ var errNoDatabase error = invalid("migrate: a run needs a database, and the *sql
 // with its ledger row where the engine allows it, and the owner's state
 // recorded last; an owner with entries in Config.Legacy has their rows
 // adopted first. Under Config.AllowDrop the objects the owners retired are
-// dropped last. Two processes starting together take turns change by change,
+// dropped last, and without it the indexes and constraints retired Always. Two processes starting together take turns change by change,
 // and the second finds the work done. It returns what it applied and adopted,
 // what it left in place and reported, and every owner for which this release
 // is older than the database.
@@ -295,7 +296,7 @@ func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Resu
 // PlanDB is the plan Auto would apply, without applying it: the extensions
 // Config.Extensions declares and the database lacks, then for each owner in
 // foreign-key order, its pending hand-written migrations and then the changes
-// its definitions need, then, under Config.AllowDrop, the drops, made from the
+// its definitions need, then the drops the run may make, made from the
 // ledger and the catalogue as they are now. It takes no lock and changes nothing, so it runs beside a live
 // application and on a database that has never been migrated. A pending
 // hand-written migration is listed, and the definitions are planned against

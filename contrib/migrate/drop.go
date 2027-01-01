@@ -15,9 +15,10 @@ import (
 	"github.com/ubgo/sqlb/schema"
 )
 
-// The drop phase is the end of a run under Config.AllowDrop (spec D3:
-// "retired drops last"): every object an owner retired (Contribution.Retired)
-// that the database still has is dropped, after every owner's other changes,
+// The drop phase is the end of a run (spec D3: "retired drops last"): every
+// object an owner retired (Contribution.Retired) that the database still has
+// is dropped under Config.AllowDrop, and every index and constraint retired
+// Always without it, after every owner's other changes,
 // so a drop never runs before the change of another owner that stops using
 // what it drops. It is planned from one snapshot of the catalogue, over every
 // owner the run did not leave as a newer release made it, and is pure, as
@@ -43,8 +44,7 @@ import (
 //   - On SQLite a retired foreign key or UNIQUE constraint whose rebuild cannot
 //     be made waits instead (mayStay), reported, and the other drops run.
 //   - A retired object the database does not have is nothing to do and no
-//     finding; one it has without AllowDrop is the diff's report, and the
-//     phase does not run.
+//     finding; one it has that the run may not drop is the diff's report.
 //
 // Each drop is a change of its own, breaking, recorded under the owner that
 // retired the object. A table's or column's drop says the table's estimated
@@ -73,6 +73,10 @@ type dropTarget struct {
 	path string
 	// concurrently is an index whose drop runs CONCURRENTLY.
 	concurrently bool
+	// always is an index or a constraint every run drops, Config.AllowDrop or
+	// not (Retirement.Always), and all whether this run drops everything
+	// retired.
+	always, all bool
 	// on is the owner's declared table the object is on, for a SQLite drop
 	// that rebuilds it; zero for a retired table, and for a table the owner
 	// does not declare.
@@ -86,7 +90,8 @@ type dropTarget struct {
 	// it (plan_sqlite_carry.go).
 	pending carriedNames
 	// own is what of pending the target's own owner retired, whose foreign
-	// keys a SQLite rebuild for this drop leaves out too (goesWith).
+	// keys a SQLite rebuild for this drop leaves out too when the run drops
+	// them (goesWith, droppable).
 	own carriedNames
 	// pruned is a table Prune drops: one its owner's recorded states name
 	// and no contribution declares, rather than one an owner retired.
@@ -112,7 +117,8 @@ var (
 )
 
 // retiredTargets is every retirement of owners as a drop target, once each:
-// an object retired twice is dropped CONCURRENTLY when either says so.
+// an object retired twice is dropped CONCURRENTLY, or Always, when either says
+// so.
 func retiredTargets(owners []owned) []dropTarget {
 	var out []dropTarget
 	at := map[string]int{}
@@ -120,7 +126,7 @@ func retiredTargets(owners []owned) []dropTarget {
 		for _, r := range o.c.Retired {
 			t := dropTarget{
 				owner: o.c.Owner, generation: int64(o.c.Generation), kind: dropKinds[r.kind],
-				table: r.table, name: r.name, path: retirementPath(r), concurrently: r.concurrently,
+				table: r.table, name: r.name, path: retirementPath(r), concurrently: r.concurrently, always: r.always,
 			}
 			for _, ot := range o.tables {
 				if r.kind != kindTable && ot.desc.Schema == r.table.Schema && ot.desc.Name == r.table.Name {
@@ -129,6 +135,7 @@ func retiredTargets(owners []owned) []dropTarget {
 			}
 			if i, ok := at[t.path]; ok {
 				out[i].concurrently = out[i].concurrently || t.concurrently
+				out[i].always = out[i].always || t.always
 				continue
 			}
 			at[t.path] = len(out)
@@ -610,18 +617,21 @@ func current(plans []ownerPlan) []owned {
 }
 
 // toDrop is what the run may drop for owners: their retirements under
-// Config.AllowDrop, and nothing without it. It is the one place the
-// allowance is read, so without it the phase reads nothing and opens no
-// snapshot.
+// Config.AllowDrop, and without it the ones retired Always. With none the
+// phase reads nothing and opens no snapshot.
 func (s *session) toDrop(owners []owned) []dropTarget {
+	targets := retiredTargets(owners)
 	if !s.cfg.AllowDrop {
-		return nil
+		return slices.DeleteFunc(targets, func(t dropTarget) bool { return !t.always })
 	}
-	return retiredTargets(owners)
+	for i := range targets {
+		targets[i].all = true
+	}
+	return targets
 }
 
-// dropPlan plans the drop phase for owners from what q sees: nothing unless
-// Config.AllowDrop is set and an owner retired something.
+// dropPlan plans the drop phase for owners from what q sees: nothing unless an
+// owner retired something the run may drop (toDrop).
 func (s *session) dropPlan(ctx context.Context, src source, owners []owned) (dropPhase, error) {
 	targets := s.toDrop(owners)
 	if len(targets) == 0 {

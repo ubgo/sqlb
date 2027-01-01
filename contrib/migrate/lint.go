@@ -194,8 +194,8 @@ func (d Diagnostic) String() string {
 
 // Lint is every Diagnostic the plan PlanDB would return raises, in plan
 // order, each code at most once per object: read-only, like PlanDB, and
-// made with the same Config, so a drop is linted only under AllowDrop and a
-// narrowing only under AllowTypeChange, as they would run. It returns
+// made with the same Config, so a drop is linted only under AllowDrop, or
+// where its retirement says Always, and a narrowing only under AllowTypeChange, as they would run. It returns
 // PlanDB's error when the plan is refused.
 func Lint(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([]Diagnostic, error) {
 	s, err := open(ctx, db, cfg, cs)

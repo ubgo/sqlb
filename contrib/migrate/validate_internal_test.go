@@ -289,6 +289,8 @@ func refusalCases() []refusalCase {
 			cs[1].Tables[0] = d
 			return cs
 		}, owner: "acme/orders", object: `table "orders": a foreign key on [id] references table "catalogue", which acme/widgets retired`},
+		{name: "a column retired always", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "legacy").Always()) }), owner: "acme/widgets", object: `table "widgets" column "legacy": retires column "legacy" with Always, which only an index or a constraint can be`},
+		{name: "a table retired always", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireTable(sqlb.Table{Name: "gone"}).Always()) }), owner: "acme/widgets", object: `table "gone": retires table "gone" with Always, which only an index or a constraint can be`},
 		{name: "a column retired concurrently", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "legacy").Concurrently()) }), owner: "acme/widgets", object: `table "widgets" column "legacy": retires column "legacy" concurrently, which only an index's drop can be`},
 		{name: "retired column still declared", rule: "retired", change: set(0, func(c *Contribution) { c.Retired = append(c.Retired, RetireColumn(widgetsT, "title")) }), owner: "acme/widgets", object: `table "widgets" column "title": retires column "title", which table "widgets" still declares`},
 		{name: "retired constraint on an undeclared table", rule: "retired", change: set(1, func(c *Contribution) {

@@ -91,11 +91,12 @@ const (
 	// under Config.AllowDrop.
 	ChangeDropColumn
 	// ChangeDropIndex drops an index the owner retired (RetireIndex), under
-	// Config.AllowDrop: in the change's transaction, or CONCURRENTLY and
+	// Config.AllowDrop or retired Always: in the change's transaction, or CONCURRENTLY and
 	// alone when the retirement says Concurrently.
 	ChangeDropIndex
 	// ChangeDropConstraint drops a foreign key, check or UNIQUE constraint
-	// the owner retired (RetireConstraint), under Config.AllowDrop.
+	// the owner retired (RetireConstraint), under Config.AllowDrop or retired
+	// Always.
 	ChangeDropConstraint
 	// ChangeComment sets a table's or column's comment to the declared one.
 	// A comment the database has and no definition declares is reported,
@@ -220,7 +221,7 @@ const (
 	// from before it still uses the old name.
 	classRename
 	// classDrop runs only on an object the owner retired, with
-	// Config.AllowDrop, or on what Prune drops after an operator confirmed
+	// Config.AllowDrop or retired Always, or on what Prune drops after an operator confirmed
 	// it, and is breaking.
 	classDrop
 )

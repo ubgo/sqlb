@@ -28,7 +28,8 @@ import (
 // carrying the ones still to come. A retired foreign key is the exception,
 // since none can be carried: under Config.AllowDrop the first rebuild of the
 // table, whatever it is for, leaves out every one its owner retired
-// (goesWith, rebuildSpec.drops), and without it the rebuild is refused.
+// (goesWith, rebuildSpec.drops), and without it every one retired Always, the
+// rebuild being refused beside another.
 //
 // A rebuild that only a constraint's new name asks for (nameOnly) is never
 // refused for what it would lose, retired or undeclared: the name waits,
@@ -52,6 +53,18 @@ type carriedNames struct {
 	// relaxed are the carried columns made nullable when they refuse an
 	// insert that leaves them out (needsRelaxing).
 	relaxed []string
+	// always are the constraints of checks a run drops without
+	// Config.AllowDrop (Retirement.Always).
+	always []string
+}
+
+// droppable is what of n a run drops: everything when all, which is
+// Config.AllowDrop, and otherwise the constraints retired Always.
+func (n carriedNames) droppable(all bool) carriedNames {
+	if all {
+		return n
+	}
+	return carriedNames{checks: n.always}
 }
 
 // relaxing is n with every column it carries relaxed: what the owner whose
@@ -65,13 +78,13 @@ func (n carriedNames) relaxing() carriedNames {
 
 // and is n with more's names after its own.
 func (n carriedNames) and(more carriedNames) carriedNames {
-	return carriedNames{columns: slices.Concat(n.columns, more.columns), checks: slices.Concat(n.checks, more.checks), relaxed: slices.Concat(n.relaxed, more.relaxed)}
+	return carriedNames{columns: slices.Concat(n.columns, more.columns), checks: slices.Concat(n.checks, more.checks), relaxed: slices.Concat(n.relaxed, more.relaxed), always: slices.Concat(n.always, more.always)}
 }
 
 // goesWith reports whether l, which a rebuild cannot keep, is a foreign key n
 // retires, by its name or with a column of it. No rebuild carries one, so
-// under Config.AllowDrop the first rebuild of the table leaves it out with
-// what else it does; without, none is made. Any other object n retires is
+// the first rebuild of the table leaves out one the run may drop (droppable)
+// with what else it does; beside any other, none is made. Any other object n retires is
 // carried, or is one a rebuild refuses to lose. n is one owner's own
 // retirements: another's foreign key is that owner's to drop.
 func (n carriedNames) goesWith(l lostObject) bool {
@@ -92,6 +105,9 @@ func (o owned) retiredNames(key string) carriedNames {
 			n.columns = append(n.columns, r.name)
 		case kindConstraint:
 			n.checks = append(n.checks, r.name)
+			if r.always {
+				n.always = append(n.always, r.name)
+			}
 		}
 	}
 	return n

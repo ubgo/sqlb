@@ -106,8 +106,9 @@ type Contribution struct {
 	// and the next run finds nothing to rename.
 	Renames []Rename
 	// Retired names objects the owner declared once and no longer declares,
-	// which a run drops only under Config.AllowDrop, at the end of the run;
-	// without it one the database still has is reported and left in place,
+	// which a run drops only under Config.AllowDrop, at the end of the run,
+	// or, for an index or a constraint, when its retirement says Always;
+	// without either one the database still has is reported and left in place,
 	// and an object that is simply missing from the definitions is never
 	// dropped. Validation refuses a retired object that is still declared,
 	// and a foreign key of any owner that references a retired table. Like
@@ -280,8 +281,8 @@ func MovedFrom(t sqlb.Table, owner string) Move {
 
 // Retirement is a hint that the owner declared an object once and declares it
 // no longer, so a run may drop it when the application allows drops
-// (Config.AllowDrop); without it a missing object is reported and left in
-// place. Make it with RetireTable, RetireColumn, RetireIndex or
+// (Config.AllowDrop), or whatever it allows for an index or a constraint
+// retired Always; without either the object is reported and left in place. Make it with RetireTable, RetireColumn, RetireIndex or
 // RetireConstraint; the zero value names no object and is refused.
 type Retirement struct {
 	kind objectKind
@@ -292,6 +293,9 @@ type Retirement struct {
 	// concurrently is an index retirement whose drop runs as DROP INDEX
 	// CONCURRENTLY (Concurrently); false for every other kind.
 	concurrently bool
+	// always is an index or a constraint dropped without Config.AllowDrop
+	// (Always); false for every other kind.
+	always bool
 }
 
 // RetireTable says the owner no longer declares table t, which keeps its
@@ -323,6 +327,24 @@ func RetireIndex(t sqlb.Table, name string) Retirement {
 // refuses it on a retirement of anything but an index.
 func (r Retirement) Concurrently() Retirement {
 	r.concurrently = true
+	return r
+}
+
+// Always lets every run drop the retired index or constraint, without
+// Config.AllowDrop: neither holds data, so its drop loses none, and one left
+// behind goes on refusing rows the release may write, a check over the old
+// values of an enum, a foreign key the release no longer keeps. What
+// Config.AllowDrop guards besides, a retired column or table with its rows,
+// stays guarded, and validation refuses Always on one. The drop is otherwise
+// as under Config.AllowDrop: at the end of the run, recorded as breaking,
+// never cascading, refused while something it does not drop depends on it,
+// and on SQLite a constraint's by rebuilding the table. That rebuild cannot
+// keep a foreign key the owner retired without Always, so beside one it is
+// not made. It says when the drop runs, not what the schema is, so it is not
+// part of the owner's state, and a release may add it to a retirement an
+// earlier one made.
+func (r Retirement) Always() Retirement {
+	r.always = true
 	return r
 }
 
