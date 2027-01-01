@@ -298,9 +298,12 @@ const (
 	// finds it, and every other key empty. After it comes whether a unique
 	// index is NULLS NOT DISTINCT, read through to_jsonb because the column
 	// is Postgres 15's and a missing one must read false on an older server,
-	// not fail the whole read. The very last is whether it is a UNIQUE
+	// not fail the whole read. After it comes whether it is a UNIQUE
 	// constraint's, by contype 'u': conindid alone also names the index a
-	// foreign key references.
+	// foreign key references. Then the access method, the INCLUDE columns in
+	// order, and each key's operator class with whether it is the one a key of
+	// the column's type has when it names none: opcdefault, unless the type
+	// has a default class of its own, since text takes bpchar's too.
 	pgIndexQuery = `SELECT n.nspname, c.relname, i.indisprimary, i.indisunique,
 			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
 				FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
@@ -321,10 +324,24 @@ const (
 				LEFT JOIN pg_namespace kn ON kn.oid = ko.collnamespace
 				WHERE k.ord <= i.indnkeyatts),
 			COALESCE((to_jsonb(i) ->> 'indnullsnotdistinct')::boolean, false),
-			EXISTS (SELECT 1 FROM pg_constraint u WHERE u.conindid = i.indexrelid AND u.contype = 'u')
+			EXISTS (SELECT 1 FROM pg_constraint u WHERE u.conindid = i.indexrelid AND u.contype = 'u'),
+			am.amname,
+			(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord)
+				FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+				JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+				WHERE k.ord > i.indnkeyatts),
+			(SELECT string_agg(oc.opcname || chr(30) || CASE WHEN oc.opcdefault AND NOT EXISTS (
+						SELECT 1 FROM pg_opclass own
+						WHERE own.opcmethod = oc.opcmethod AND own.opcdefault AND own.opcintype = a.atttypid AND own.oid <> oc.oid)
+					THEN 't' ELSE 'f' END, chr(31) ORDER BY k.ord)
+				FROM unnest(i.indkey::int2[], i.indclass::oid[]) WITH ORDINALITY AS k(attnum, opc, ord)
+				JOIN pg_opclass oc ON oc.oid = k.opc
+				LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+				WHERE k.ord <= i.indnkeyatts)
 		FROM pg_index i
 		JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_class x ON x.oid = i.indexrelid
+		JOIN pg_am am ON am.oid = x.relam
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_' AND %s
 		ORDER BY n.nspname, c.relname, x.relname`
@@ -450,10 +467,10 @@ func readPostgresObjects(ctx context.Context, q Querier, d render.Dialect, ts []
 
 func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []any, b *snapshotBuilder) error {
 	return eachRow(ctx, q, fmt.Sprintf(pgIndexQuery, filter), args, func(rows *sql.Rows) error {
-		var sch, table, name string
+		var sch, table, name, method string
 		var primary, unique, expr, valid, ready, nullsNotDistinct, constraint bool
-		var cols, opts, pred, colls sql.NullString
-		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred, &expr, &valid, &ready, &colls, &nullsNotDistinct, &constraint); err != nil {
+		var cols, opts, pred, colls, include, classes sql.NullString
+		if err := rows.Scan(&sch, &table, &primary, &unique, &cols, &name, &opts, &pred, &expr, &valid, &ready, &colls, &nullsNotDistinct, &constraint, &method, &include, &classes); err != nil {
 			return err
 		}
 		t := b.table(sch, table)
@@ -479,9 +496,20 @@ func readPostgresIndexes(ctx context.Context, q Querier, filter string, args []a
 			return fmt.Errorf("sqlb/catalog: index %s: %w", name, err)
 		}
 		t.Indexes = append(t.Indexes, schema.Index{Name: name, Columns: splitCols(cols), Unique: unique, Orders: orders, Collations: collations, Where: pred.String,
-			NullsNotDistinct: unique && nullsNotDistinct})
+			NullsNotDistinct: unique && nullsNotDistinct, Method: method, Include: splitCols(include), OpClasses: pgOpClasses(classes)})
 		return nil
 	})
+}
+
+// pgOpClasses reads the index query's operator classes: one entry per key,
+// its name and whether it is the default for the key's type.
+func pgOpClasses(s sql.NullString) []schema.OpClass {
+	var out []schema.OpClass
+	for _, e := range splitCols(s) {
+		name, def, _ := strings.Cut(e, pgFlagSep)
+		out = append(out, schema.OpClass{Name: name, Default: def == "t"})
+	}
+	return out
 }
 
 // pgKeyCollations reads the index query's key collations: one entry per key,
@@ -493,7 +521,7 @@ func pgKeyCollations(s sql.NullString, t *Table) []string {
 	entries := splitCols(s)
 	var out []string
 	for i, e := range entries {
-		name, visible, ok := strings.Cut(e, pgVisibleSep)
+		name, visible, ok := strings.Cut(e, pgFlagSep)
 		if !ok {
 			continue
 		}
@@ -511,9 +539,9 @@ func pgKeyCollations(s sql.NullString, t *Table) []string {
 	return out
 }
 
-// pgVisibleSep separates a key collation from its visibility flag in the
-// index query's output: chr(30), which no identifier holds.
-const pgVisibleSep = "\x1e"
+// pgFlagSep separates a key's collation or operator class from its flag in
+// the index query's output: chr(30), which no identifier holds.
+const pgFlagSep = "\x1e"
 
 func readPostgresForeignKeys(ctx context.Context, q Querier, filter string, args []any, b *snapshotBuilder) error {
 	return eachRow(ctx, q, fmt.Sprintf(pgForeignKeyQuery, filter), args, func(rows *sql.Rows) error {

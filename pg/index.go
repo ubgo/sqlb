@@ -553,6 +553,31 @@ func keyCollations(keys []IndexElement) []string {
 	return out
 }
 
+// keyOpClass is the operator class the key names, empty for none.
+func (k IndexKeyElem[T]) keyOpClass() string { return k.opclass }
+
+// keyOpClasser is an index key that may name an operator class.
+type keyOpClasser interface {
+	keyOpClass() string
+}
+
+// keyOpClasses is the operator class each of keys names, or nil when none
+// names one, as Describe reports them.
+func keyOpClasses(keys []IndexElement) []schema.OpClass {
+	var out []schema.OpClass
+	for i, k := range keys {
+		c, ok := k.(keyOpClasser)
+		if !ok || c.keyOpClass() == "" {
+			continue
+		}
+		if out == nil {
+			out = make([]schema.OpClass, len(keys))
+		}
+		out[i].Name = c.keyOpClass()
+	}
+	return out
+}
+
 func (k IndexKeyElem[T]) describeKey() (string, schema.KeyOrder, bool) {
 	if k.isExpr {
 		return "", schema.KeyOrder{}, false
@@ -568,16 +593,24 @@ func (k IndexKeyElem[T]) describeKey() (string, schema.KeyOrder, bool) {
 //
 // Orders is set for every key, a key given no direction stating none,
 // Collations when a key states a collation of its own (Collate), and
-// NullsNotDistinct when the index is (NullsNotDistinct). The access method,
-// INCLUDE columns, operator classes and storage parameters are not
-// described, because schema.Index has no place for them. An expression key is ddl.ErrNotDescribable. A statement Build refuses
-// is not described: the error is Build's.
+// NullsNotDistinct when the index is (NullsNotDistinct). Method is always set,
+// btree for an index that names none, with the INCLUDE columns and the
+// operator class of each key that names one. Storage parameters and an
+// operator class's own are not described, because schema.Index has no place
+// for them. An expression key is ddl.ErrNotDescribable. A statement Build
+// refuses is not described: the error is Build's.
 func (x *CreateIndexReady) Describe() (schema.Index, error) {
 	if _, err := x.Build(); err != nil {
 		return schema.Index{}, err
 	}
 	c := x.core
-	ix := schema.Index{Name: c.ix.Name, Unique: c.unique, NullsNotDistinct: c.nullsND}
+	ix := schema.Index{Name: c.ix.Name, Unique: c.unique, NullsNotDistinct: c.nullsND, Method: string(c.method), OpClasses: keyOpClasses(c.keys)}
+	if ix.Method == "" {
+		ix.Method = string(BTree)
+	}
+	if len(c.include) > 0 {
+		ix.Include = names(c.include)
+	}
 	for _, k := range c.keys {
 		d, ok := k.(keyDescriber)
 		if !ok {

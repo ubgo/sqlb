@@ -37,7 +37,7 @@ var catalogTables = []string{
 // table by schema.name, a same-named table by its bare name, and a table that
 // references the first across schemas, and pins what each holds: columns in
 // order with their defaults as Postgres prints them, the key, an index with
-// its orders and predicate, an INCLUDE column that is not a key column, an
+// its orders and predicate, an INCLUDE column apart from the key columns, an
 // expression index named rather than described, and the cross-schema foreign
 // key. A table not named is never in the snapshot. Its dependents have a case
 // of their own.
@@ -68,8 +68,10 @@ func TestCatalog_PostgresReadsATableInItsOwnSchema(t *testing.T) {
 					Name: "cat_widgets_named", Columns: []string{"name", "price"},
 					Orders: []schema.KeyOrder{{Direction: schema.Descending, Nulls: schema.NullsLast}, {Direction: schema.Ascending, Nulls: schema.NullsLast}},
 					Where:  "(name <> 'unnamed'::text)",
+					Method: "btree", OpClasses: []schema.OpClass{{Name: "text_ops", Default: true}, {Name: "int8_ops", Default: true}},
 				},
-				{Name: "cat_widgets_sku", Columns: []string{"sku"}, Unique: true, Orders: []schema.KeyOrder{{Direction: schema.Ascending, Nulls: schema.NullsLast}}},
+				{Name: "cat_widgets_sku", Columns: []string{"sku"}, Unique: true, Orders: []schema.KeyOrder{{Direction: schema.Ascending, Nulls: schema.NullsLast}},
+					Method: "btree", Include: []string{"price"}, OpClasses: []schema.OpClass{{Name: "text_ops", Default: true}}},
 			},
 			EngineIndexes: []schema.EngineIndexRef{{Name: "cat_widgets_lower"}},
 		}

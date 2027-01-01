@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [0.1.23] - 2027-01-01
+
+### Added
+
+- **`schema.Index` holds an index's access method, its `INCLUDE` columns and its operator classes.** Use case: a release makes an index a covering one, a `btree` a `hash`, or gives a key `text_pattern_ops`, and keeps the index's name. A tool comparing the definition with the database saw one index in both, because neither the description nor `catalog` said anything of the three. `Method`, `Include` and `OpClasses` (`schema.OpClass`, with the class's name and whether it is the default for the key's type) are described by `pg.CreateIndex` and `pg.Unique` and read by `catalog` on Postgres. An empty `Method` states none of the three, which is what a description written before means, and MySQL's and SQLite's. Storage parameters are not described. `Describe` on a Postgres index now sets `Method`, `btree` for one that names none, so a test that compares a whole description gains it. `TestDescribe_PostgresIndexFacts`, `TestIndex_ValidateChecksItsFacts`, `TestCatalog_PostgresReadsIndexFacts`. (#33)
+
 ## [contrib/vet/cmd/sqlb 0.1.11] - 2026-12-30
 
 ### Changed
