@@ -218,7 +218,9 @@ type LedgerConfig struct {
 // safely (a NOT NULL column with no default, an object adopted with another
 // shape), or one this release or this engine does not make. The error names
 // the owner and every refusal with what to do; nothing of that owner's plan
-// ran, and every owner before it is applied and recorded. A refusal of a
+// ran, and every owner before it is applied and recorded. Its pending
+// hand-written migrations run first and the refusals are judged after them,
+// so those may have run. A refusal of a
 // change the engine does not make in phase 1 is also ErrNotInPhase1.
 var ErrRefused = errors.New("migrate: the plan was refused")
 
@@ -301,7 +303,8 @@ func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Resu
 // application and on a database that has never been migrated. A pending
 // hand-written migration is listed, and the definitions are planned against
 // the database as it is before the migration runs, which Auto does not do:
-// Auto plans them again after the migration, so its plan may be shorter.
+// Auto plans them again after the migration, so its plan may be shorter, and
+// what it would refuse now stops neither, since the migration may clear it.
 // An owner's renames are listed first, and its other changes are planned
 // against the catalogue as it will read once they ran; Auto runs the renames
 // and plans the owner again, so a check or predicate that names a renamed
@@ -403,6 +406,7 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 		if err != nil {
 			return err
 		}
+		drops = drops.beside(plans)
 		for i := range out {
 			drops.into(&out[i])
 		}
@@ -746,6 +750,7 @@ func (s *session) planAll(ctx context.Context, src source) (rp runPlan, err erro
 	if rp.drops, err = s.dropPlan(ctx, src, current(rp.owners)); err != nil {
 		return rp, err
 	}
+	rp.drops = rp.drops.beside(rp.owners)
 	return rp, rp.drops.stop
 }
 
@@ -1041,6 +1046,9 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 	stmts, changed, stmtFindings := statementChanges(o, p.rows, madeByMigration(recorded), p.migrations, knownOf(s.legacy(o))[owner])
 	changes = append(changes, stmts...)
 	p.changed = append(p.changed, changed...)
+	if len(p.migrations) > 0 {
+		findings = afterMigrations(findings)
+	}
 	findings = append(findings, stmtFindings...)
 	findings = append(findings, s.withoutDirect(changes)...)
 	p.findings = append(p.findings, findings...)
@@ -1069,6 +1077,21 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 		p.changes = append(p.changes, state)
 	}
 	return p, nil
+}
+
+// afterMigrations is the findings of a plan made while hand-written migrations
+// are pending: a refusal is a report, since a migration may take away what
+// stands in its way, a view on a column whose type changes, and the owner is
+// planned again once they ran. One that says the run itself lacks something
+// (ErrPoolerNeedsDirect) stays a refusal, which no migration clears.
+func afterMigrations(findings []Finding) []Finding {
+	out := slices.Clone(findings)
+	for i, f := range out {
+		if f.Refused && !errors.Is(f.Err, ErrPoolerNeedsDirect) {
+			out[i] = Finding{Owner: f.Owner, Object: f.Object, Message: "judged again once the pending hand-written migrations ran, and refused if they leave it so: " + f.Message}
+		}
+	}
+	return out
 }
 
 // withoutDirect refuses every planned change that runs alone, a CREATE or

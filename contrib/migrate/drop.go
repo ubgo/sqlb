@@ -604,6 +604,20 @@ type dropPhase struct {
 	stop error
 }
 
+// beside is p as a read-only call reports it while an owner of plans has
+// hand-written migrations pending: its refusals are judged again once they ran
+// (afterMigrations), as Auto plans the drops after them.
+func (p dropPhase) beside(plans []ownerPlan) dropPhase {
+	if !slices.ContainsFunc(plans, func(o ownerPlan) bool { return len(o.migrations) > 0 }) {
+		return p
+	}
+	p.findings, p.stop = afterMigrations(p.findings), nil
+	if refused := onlyRefused(p.findings); len(refused) > 0 {
+		p.stop = refusedDrops(refused)
+	}
+	return p
+}
+
 // current is the owners of plans this release is not older for: the ones
 // whose retirements the drop phase drops.
 func current(plans []ownerPlan) []owned {
