@@ -44,6 +44,8 @@ type State struct {
 	// uniques is every unique key the files made as a UNIQUE constraint
 	// (fold_uniques.go).
 	uniques map[string]bool
+	// built is foldedSource.built.
+	built map[string]schema.Index
 }
 
 // FoldedOwner is one owner as the files leave it.
@@ -72,7 +74,7 @@ type FoldedOwner struct {
 func Fold(dir Directory) (State, error) {
 	f := &foldedSource{
 		engine: string(dir.Engine), defaultSchema: defaultSchemas[string(dir.Engine)],
-		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: map[string]foldedTable{}, uniques: map[string]bool{},
+		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: map[string]foldedTable{}, uniques: map[string]bool{}, built: map[string]schema.Index{},
 	}
 	for _, file := range dir.Files {
 		for i, op := range file.Ops {
@@ -81,7 +83,7 @@ func Fold(dir Directory) (State, error) {
 			}
 		}
 	}
-	st := State{Files: len(dir.Files), rows: f.rows, history: f.history, tables: f.tables, uniques: f.uniques}
+	st := State{Files: len(dir.Files), rows: f.rows, history: f.history, tables: f.tables, uniques: f.uniques, built: f.built}
 	for _, owner := range sortedKeys(f.states) {
 		s, o := f.states[owner], f.owned[owner]
 		st.Owners = append(st.Owners, FoldedOwner{Owner: owner, Generation: int(s.generation), Tables: o.tables, Extends: o.extends, Encoding: s.text, enums: o.enums, hints: o.hints})
@@ -154,6 +156,9 @@ type foldedSource struct {
 	// uniques is every unique key the files made as a UNIQUE constraint, by
 	// schema and name (fold_uniques.go).
 	uniques map[string]bool
+	// built is what the statements since an index's last state op made it
+	// beside its keys, by schema and name (fold_index_facts.go).
+	built map[string]schema.Index
 	// claims is what the run's contributions say of each path, which decides
 	// whether an object nobody declares any more counts as there.
 	claims foldedClaims
@@ -201,7 +206,7 @@ func newFoldedSource(cfg Config, st State, owners []owned) *foldedSource {
 	engine := render.DialectName(cfg.Dialect)
 	f := &foldedSource{
 		engine: engine, defaultSchema: defaultSchemas[engine], rows: slices.Clone(st.rows),
-		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: maps.Clone(st.tables), uniques: maps.Clone(st.uniques),
+		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: maps.Clone(st.tables), uniques: maps.Clone(st.uniques), built: maps.Clone(st.built),
 		claims: foldedClaimsOf(owners), extensions: map[string]catalog.Extension{},
 	}
 	for owner, h := range st.history {
@@ -524,6 +529,7 @@ func namedIndexes(engine string, t schema.Table) []schema.Index {
 	}
 	for i, ix := range t.Indexes {
 		ix.Columns, ix.Orders, ix.Collations = slices.Clone(ix.Columns), slices.Clone(ix.Orders), slices.Clone(ix.Collations)
+		ix.Include = slices.Clone(ix.Include)
 		if ix.Name == "" && engine == render.DialectMySQL && len(ix.Columns) > 0 {
 			name := ix.Columns[0]
 			for n := 2; taken[name]; n++ {
@@ -548,7 +554,7 @@ func addDependents(engine string, tables map[string]catalog.Table) {
 				// A constraint's, which goes with its column there.
 				continue
 			}
-			for _, c := range ix.Columns {
+			for _, c := range slices.Concat(ix.Columns, ix.Include) {
 				deps = append(deps, catalog.Dependent{Column: c, Kind: catalog.DependentIndex, Table: k, Name: ix.Name})
 			}
 		}

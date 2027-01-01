@@ -220,7 +220,8 @@ func sameObject(a, b schema.Table) bool {
 func usesColumn(one schema.Table, name string) bool {
 	switch {
 	case len(one.Indexes) > 0:
-		return slices.Contains(one.Indexes[0].Columns, name) || checkNames(one.Indexes[0].Where, name)
+		ix := one.Indexes[0]
+		return slices.Contains(ix.Columns, name) || slices.Contains(ix.Include, name) || checkNames(ix.Where, name)
 	case len(one.ForeignKeys) > 0:
 		return slices.Contains(one.ForeignKeys[0].Columns, name)
 	case len(one.Checks) > 0:
@@ -285,7 +286,7 @@ func (f *foldedSource) settle(owner string, next ownedState, h stateHints, doubt
 		now := foldedTable{base: t, owner: owner}
 		now.base.Columns, now.base.Indexes, now.base.EngineIndexes, now.base.ForeignKeys, now.base.Checks = nil, nil, nil, nil, nil
 		for _, one := range splitObjects(t) {
-			now.objects = append(now.objects, foldedObject{one: one, owner: owner})
+			now.objects = append(now.objects, foldedObject{one: f.withFacts(one), owner: owner})
 		}
 		declared := len(now.objects)
 		for _, o := range f.tables[key].objects {
@@ -302,7 +303,7 @@ func (f *foldedSource) settle(owner string, next ownedState, h stateHints, doubt
 			continue
 		}
 		for _, one := range splitObjects(t) {
-			o := foldedObject{one: one, owner: owner}
+			o := foldedObject{one: f.withFacts(one), owner: owner}
 			if i := slices.IndexFunc(ft.objects, func(have foldedObject) bool { return sameObject(have.one, one) }); i >= 0 {
 				ft.objects[i] = o
 				continue
@@ -545,6 +546,8 @@ func columnRenamedIn(one schema.Table, from, to, quoted string) schema.Table {
 		ix := one.Indexes[0]
 		ix.Columns = slices.Clone(ix.Columns)
 		renamed(ix.Columns, from, to)
+		ix.Include = slices.Clone(ix.Include)
+		renamed(ix.Include, from, to)
 		ix.Where = renameInCheck(ix.Where, from, quoted)
 		one.Indexes = []schema.Index{ix}
 	case len(one.ForeignKeys) > 0:

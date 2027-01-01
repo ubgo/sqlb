@@ -8,6 +8,7 @@ import (
 
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/render"
+	"github.com/ubgo/sqlb/schema"
 )
 
 // TestFoldedUniques_ReadsWhatTheStatementsMade folds statements in the
@@ -27,7 +28,7 @@ func TestFoldedUniques_ReadsWhatTheStatementsMade(t *testing.T) {
 		{"a column's, on SQLite, without case", render.DialectSQLite, []string{"create table [t] (a TEXT constraint `K` unique, b TEXT)"}, []string{"main.k"}},
 		{"MySQL knows no difference", render.DialectMySQL, []string{"CREATE TABLE t (a INT, CONSTRAINT k UNIQUE (a))"}, nil},
 	} {
-		f := &foldedSource{engine: c.engine, defaultSchema: defaultSchemas[c.engine], uniques: map[string]bool{}}
+		f := &foldedSource{engine: c.engine, defaultSchema: defaultSchemas[c.engine], uniques: map[string]bool{}, built: map[string]schema.Index{}}
 		for _, s := range c.sql {
 			f.noteUniques(ddl.Script{{SQL: s}})
 		}

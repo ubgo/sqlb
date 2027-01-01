@@ -36,7 +36,7 @@ import (
 // The pinned checksums. checksumFrozen may never change.
 const (
 	checksumFrozen  = "d1:d5cf583559b290991f3b46f09c7519567e5d55b1799eb46a97f80bdf4a813e4c"
-	checksumFull    = "d1:f7ce44a69b8091885f9e3e1693ecc65ce2e4fc9d5c419e461ef69887bc59089c"
+	checksumFull    = "d1:c4cb56349c143c744b518a066afee6e74cae2f4eddf10fb8fadd7b955dbedb99"
 	checksumMinimal = "d1:a21c07a4ede6042b99395977c501cf7cbc2e43d0dd0569bc258ec0e821edf4a0"
 )
 
@@ -108,7 +108,8 @@ func frozenDefinition() []schema.Table {
 // the collations an index key and a primary key's part state of their own;
 // then a unique index that counts NULL as a value (NULLS NOT DISTINCT);
 // then a collation qualified by its schema, which the state records so a
-// versioned plan can tell a respelling from a change.
+// versioned plan can tell a respelling from a change; then an index's method,
+// included columns and operator classes.
 func fullDefinition() []schema.Table {
 	tables := frozenDefinition()
 	for i := range tables {
@@ -122,6 +123,8 @@ func fullDefinition() []schema.Table {
 			t.EngineIndexes = []schema.EngineIndexRef{{Name: "widgets_name_trgm"}}
 			t.PrimaryKeyCollations = []string{"BINARY"}
 			t.Indexes[0].Collations = []string{"", "NOCASE"}
+			t.Indexes[0].Method, t.Indexes[0].Include = "gist", []string{"flags"}
+			t.Indexes[0].OpClasses = []schema.OpClass{{}, {Name: "gist_trgm_ops"}}
 		case "audit":
 			setColumn(t, "n", func(c *schema.Column) { c.Identity = schema.IdentityByDefault })
 			setColumn(t, "score", func(c *schema.Column) { c.Generated = schema.Generated{Expr: `("n" * 2)`, Stored: true} })
@@ -281,6 +284,13 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 		"Collations":       {how: "line", wire: "collations"},
 		"Where":            {how: "line", wire: "where"},
 		"NullsNotDistinct": {how: "line", wire: "nulls_not_distinct"},
+		"Method":           {how: "line", wire: "method"},
+		"Include":          {how: "line", wire: "include"},
+		"OpClasses":        {how: "line", wire: "operator_classes"},
+	},
+	reflect.TypeFor[schema.OpClass](): {
+		"Name":    {how: "value"},
+		"Default": {how: "skipped", reason: "the catalogue alone sets it, of the class a database's index has"},
 	},
 	reflect.TypeFor[schema.KeyOrder](): {
 		"Direction": {how: "value"},
@@ -593,6 +603,8 @@ func setProbe(t *testing.T) func(reflect.Value) {
 		switch v.Kind() {
 		case reflect.String:
 			v.SetString("probe")
+		case reflect.Bool:
+			v.SetBool(true)
 		case reflect.Slice:
 			if v.Type().Elem().Kind() != reflect.String {
 				t.Fatalf("no probe value for a slice of %s field; add one", v.Type().Elem().Kind())

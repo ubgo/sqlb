@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"strconv"
@@ -324,7 +325,8 @@ func columnField(c *schema.Column, field, value string) error {
 	return err
 }
 
-// indexField reads one of an index's fields.
+// indexField reads one of an index's fields. A method is written only when it
+// is not the default one, before the two that say there is one.
 func indexField(ix *schema.Index, field, value string) error {
 	var err error
 	switch field {
@@ -340,6 +342,18 @@ func indexField(ix *schema.Index, field, value string) error {
 		ix.Where, err = strconv.Unquote(value)
 	case "nulls_not_distinct":
 		ix.NullsNotDistinct = value == "true"
+	case "method":
+		ix.Method, err = strconv.Unquote(value)
+	case "include":
+		ix.Method = cmp.Or(ix.Method, defaultMethod)
+		ix.Include, err = decodeList(value)
+	case "operator_classes":
+		ix.Method = cmp.Or(ix.Method, defaultMethod)
+		var names []string
+		names, err = decodeList(value)
+		for _, n := range names {
+			ix.OpClasses = append(ix.OpClasses, schema.OpClass{Name: n})
+		}
 	default:
 		err = fmt.Errorf("an index field %q", field)
 	}

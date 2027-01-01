@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
 )
@@ -332,8 +333,11 @@ func writeEngineIndex(e *encoder, path string, _ schema.EngineIndexRef) {
 // because a stated order is judged by a comparison and an unstated one is not.
 // Collations is written only when a key states one (collations), so an index
 // that states none encodes as it did before key collations were encoded, and
-// NullsNotDistinct only when it is set (nulls_not_distinct), last, for the
-// same reason.
+// NullsNotDistinct only when it is set (nulls_not_distinct), for the same
+// reason. Last come the method, the included columns and the operator classes,
+// each only when it is not what an index that names none has, so an index
+// without them encodes as it did before they were; that a state says nothing of
+// them is therefore no word on what the index is (fold_index_facts.go).
 func writeIndex(e *encoder, path string, ix schema.Index) {
 	e.list(path, "columns", ix.Columns)
 	e.flag(path, "unique", ix.Unique)
@@ -347,7 +351,19 @@ func writeIndex(e *encoder, path string, ix schema.Index) {
 	e.collations(path, "collations", ix.Collations)
 	e.text(path, "where", ix.Where)
 	e.flag(path, "nulls_not_distinct", ix.NullsNotDistinct)
+	if ix.Method != defaultMethod {
+		e.text(path, "method", ix.Method)
+	}
+	e.list(path, "include", ix.Include)
+	classes := make([]string, len(ix.OpClasses))
+	for i, c := range ix.OpClasses {
+		classes[i] = c.Name
+	}
+	e.collations(path, "operator_classes", classes)
 }
+
+// defaultMethod is the access method of a Postgres index that names none.
+const defaultMethod = string(pg.BTree)
 
 // keyOrderValue is one index key's order as a braced value, its zero fields
 // left out, so the default order is `{}`.

@@ -873,8 +873,11 @@ func undeclaredNames(lt catalog.Table, undeclared []schema.Index, matched map[st
 // sameShape is the name of the first of undeclared, live indexes, with the shape of
 // the declared ix, its columns, uniqueness, key orders and predicate, and
 // whether there is one: building ix would make a second copy of it (decision
-// A12). A predicate the engine could not compare is not the same shape.
+// A12). A predicate the engine could not compare is not the same shape. What
+// the index is beside its keys (factsDifference) is not looked at: another
+// method or another INCLUDE still reads as the index under its old name.
 func (p *planner) sameShape(t schema.Table, lt catalog.Table, ix schema.Index, undeclared []schema.Index) (string, bool) {
+	ix.Method = ""
 	for _, li := range undeclared {
 		if _, differ := p.indexDifference(t, lt, ix, li, ""); !differ {
 			return li.Name, true
@@ -886,8 +889,8 @@ func (p *planner) sameShape(t schema.Table, lt catalog.Table, ix schema.Index, u
 // indexDifference says how a declared index differs from a live one of lt,
 // and whether it does: its columns, its uniqueness and whether a unique one
 // counts NULL as a value (NULLS NOT DISTINCT), the key orders it states,
-// the collations its keys state of their own (catalog.KeyCollationDifference)
-// and its predicate. Two predicates whose texts differ are judged by the
+// the collations its keys state of their own (catalog.KeyCollationDifference),
+// what it is beside its keys (factsDifference) and its predicate. Two predicates whose texts differ are judged by the
 // engine's answer canonicalise gathered; one it could not give is reported
 // once, when the owner adopts the index (path not empty and not declared
 // before), and otherwise not judged.
@@ -906,6 +909,7 @@ func (p *planner) indexDifference(t schema.Table, lt catalog.Table, ix, li schem
 	if d, l := catalog.OrderDifference(ix, li); d != nil {
 		what = append(what, fmt.Sprintf("order: live %s, declared %s", strings.Join(l, ", "), strings.Join(d, ", ")))
 	}
+	what = append(what, factsDifference(ix, li)...)
 	switch {
 	case (ix.Where == "") != (li.Where == ""):
 		what = append(what, fmt.Sprintf("predicate: live %s, declared %s", whereText(li.Where), whereText(ix.Where)))
@@ -924,6 +928,44 @@ func (p *planner) indexDifference(t schema.Table, lt catalog.Table, ix, li schem
 		}
 	}
 	return strings.Join(what, "; "), len(what) > 0
+}
+
+// factsDifference says how a declared index differs from a live one in its
+// access method, its INCLUDE columns and its keys' operator classes, when both
+// state them (schema.Index.Method): MySQL and SQLite never do, nor a
+// description written by hand before there was a place for them. A key that
+// names no class has the default one for its type, which the catalogue names
+// and marks. The classes of another method or of other keys are not compared.
+func factsDifference(ix, li schema.Index) []string {
+	if ix.Method == "" || li.Method == "" {
+		return nil
+	}
+	var what []string
+	if ix.Method != li.Method {
+		what = append(what, fmt.Sprintf("method: live %s, declared %s", li.Method, ix.Method))
+	}
+	if !slices.Equal(ix.Include, li.Include) {
+		what = append(what, fmt.Sprintf("included columns: live %s, declared %s", cols(li.Include), cols(ix.Include)))
+	}
+	if ix.Method != li.Method || !slices.Equal(ix.Columns, li.Columns) {
+		return what
+	}
+	for i, c := range ix.Columns {
+		d, l := opClassAt(ix, i), opClassAt(li, i)
+		if d.Name != l.Name && (d.Name != "" || !l.Default) {
+			what = append(what, fmt.Sprintf("operator class of %s: live %s, declared %s", c, cmp.Or(l.Name, "the default"), cmp.Or(d.Name, "the default")))
+		}
+	}
+	return what
+}
+
+// opClassAt is the operator class of key i of ix, the zero value, the default
+// one, when it states none.
+func opClassAt(ix schema.Index, i int) schema.OpClass {
+	if i < len(ix.OpClasses) {
+		return ix.OpClasses[i]
+	}
+	return schema.OpClass{}
 }
 
 // keyCollationDrift reports whether the declared index ix differs from the
