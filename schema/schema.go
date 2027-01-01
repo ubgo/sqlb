@@ -154,10 +154,9 @@ type Generated struct {
 // Check is a named CHECK constraint of the table.
 //
 // Expr is the predicate inside CHECK ( ), written as the engine's SQL with
-// columns bare, a string for the reason Index.Where is one. It says which
-// rule is declared under which name and nothing else: whether the engine
+// columns bare, a string for the reason Index.Where is one. Whether the engine
 // enforces it (Postgres 18 and MySQL can declare a check NOT ENFORCED) and
-// whether a Postgres child table inherits it are not described.
+// whether a Postgres child table inherits it are in Table.Settings.
 type Check struct {
 	Name string
 	Expr string
@@ -166,11 +165,11 @@ type Check struct {
 // EngineIndexRef names an index of the table that schema.Index cannot
 // describe, one with an expression key or of a MySQL FULLTEXT kind.
 //
-// It holds the name only, on purpose. The index's definition is the engine's,
-// and describing it partly would be describing something it is not; but a
-// tool comparing a declaration with a live database must still know the
-// index was declared, or it would judge every such index undeclared. A tool
-// matches it by name and does not compare its definition.
+// It holds the name only, on purpose: the index's definition is the engine's,
+// and describing it partly would be describing something it is not. A tool
+// comparing a declaration with a live database matches it by name, or it would
+// judge every such index undeclared, and finds what its statement says, its
+// keys, method, included columns and the rest, in Table.Settings.
 type EngineIndexRef struct {
 	Name string
 }
@@ -325,6 +324,11 @@ type Table struct {
 	// EngineIndexes is the table's indexes Indexes cannot describe, by name.
 	// Nil is a table that declares none.
 	EngineIndexes []EngineIndexRef
+	// Settings is everything else the definition says of the table and its
+	// objects, each a Setting. A description made by an engine's CREATE TABLE
+	// builder has every one its statement states; nil is a table that states
+	// none, or one described by hand before the field existed.
+	Settings []Setting
 }
 
 // Ref returns the expr.Table for this declaration, so a schema and the queries

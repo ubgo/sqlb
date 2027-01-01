@@ -128,7 +128,7 @@ var mysqlQueries = engineQueries{
 		WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
 		ORDER BY 1, 2`,
 	columns: `SELECT c.table_schema, c.table_name, c.column_name, lower(c.data_type), c.is_nullable = 'YES', c.column_default,
-			CONCAT(c.extra, CASE WHEN c.srs_id IS NULL THEN '' ELSE CONCAT(' SRID ', c.srs_id) END), lower(c.column_type),
+			CONCAT(c.extra, CASE WHEN c.srs_id IS NULL THEN '' ELSE CONCAT(' SRID ', c.srs_id) END), c.column_type,
 			c.column_comment,
 			CASE WHEN LOCATE('auto_increment', c.extra) > 0 THEN 'd' ELSE '' END,
 			CASE WHEN LOCATE('STORED GENERATED', c.extra) > 0 THEN 's' WHEN LOCATE('VIRTUAL GENERATED', c.extra) > 0 THEN 'v' ELSE '' END,
@@ -456,7 +456,7 @@ func splitCols(s sql.NullString) []string {
 func readPostgresObjects(ctx context.Context, q Querier, d render.Dialect, ts []target, b *snapshotBuilder) error {
 	filter, args := pairsIn(d, pgTableFilter, ts)
 	for _, read := range []func(context.Context, Querier, string, []any, *snapshotBuilder) error{
-		readPostgresIndexes, readPostgresForeignKeys, readPostgresChecks, readPostgresDependents,
+		readPostgresIndexes, readPostgresForeignKeys, readPostgresChecks, readPostgresDependents, readPostgresSettings,
 	} {
 		if err := read(ctx, q, filter, args, b); err != nil {
 			return err
@@ -687,6 +687,9 @@ func readMySQLObjects(ctx context.Context, q Querier, d render.Dialect, ts []tar
 		return nil
 	})
 	if err != nil {
+		return err
+	}
+	if err := readMySQLSettings(ctx, q, d, ts, b); err != nil {
 		return err
 	}
 	return readMySQLDependents(ctx, q, d, ts, b)

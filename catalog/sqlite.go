@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
 )
 
@@ -61,8 +62,8 @@ const (
 	// wrote it, BINARY for neither); key = 0 rows are the rowid and other
 	// auxiliary columns, not keys.
 	sqliteIndexInfoQuery = `SELECT name, "desc", coll FROM pragma_index_xinfo(?) WHERE key = 1 ORDER BY seqno`
-	// sqliteIndexSQLQuery reads a partial index's CREATE INDEX as written,
-	// which is the only place SQLite keeps its predicate.
+	// sqliteIndexSQLQuery reads a CREATE INDEX as written, which is the only
+	// place SQLite keeps a partial index's predicate and an expression key.
 	sqliteIndexSQLQuery   = `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`
 	sqliteForeignKeyQuery = `SELECT id, "table", "from", "to", on_delete, on_update FROM pragma_foreign_key_list(?) ORDER BY id, seq`
 	// sqliteTableSQLQuery reads a table's CREATE TABLE as written, the only
@@ -143,6 +144,7 @@ func readSQLiteTable(ctx context.Context, q Querier, name string, b *snapshotBui
 	collations, generated := sqliteCollations(create.String), sqliteGenerated(create.String)
 	t := b.table(sqliteMainSchema, name)
 	t.EstimatedRows = sqliteNoEstimate
+	t.Settings = statedSettings(render.DialectSQLite, create.String)
 	t.Collation = SQLiteDefaultCollation
 	type keyed struct {
 		pos  int
@@ -565,7 +567,12 @@ func readSQLiteIndexes(ctx context.Context, q Querier, t *Table, pkIndex string)
 			return err
 		}
 		if k.expr {
+			var create sql.NullString
+			if err := queryOne(ctx, q, sqliteIndexSQLQuery, []any{l.name}, &create); err != nil {
+				return err
+			}
 			t.EngineIndexes = append(t.EngineIndexes, schema.EngineIndexRef{Name: l.name})
+			t.Settings = append(t.Settings, statedSettings(render.DialectSQLite, create.String)...)
 			continue
 		}
 		ix := schema.Index{Name: l.name, Columns: k.cols, Unique: l.unique, Orders: k.orders, Collations: k.collations}

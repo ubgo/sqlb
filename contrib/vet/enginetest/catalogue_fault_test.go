@@ -53,6 +53,8 @@ var (
 	pgExtensions = fakeQuery{match: "FROM pg_extension", cols: []string{"n", "s", "v"}}
 	pgChecks     = fakeQuery{match: "pg_get_expr(con.conbin", cols: []string{"s", "t", "n", "e", "v"}}
 	pgDependents = fakeQuery{match: "FROM pg_depend", cols: []string{"s", "t", "a", "c", "k", "ds", "dt", "n"}}
+	pgSettings   = fakeQuery{match: "s.kind, s.object", cols: []string{"s", "t", "k", "o", "n", "v", "d"}}
+	myCreate     = fakeQuery{match: "SHOW CREATE TABLE", cols: []string{"Table", "Create Table"}}
 	myChecks     = fakeQuery{match: "check_constraints", cols: []string{"s", "t", "n", "e"}}
 	myViews      = fakeQuery{match: "view_table_usage", cols: []string{"s", "t", "vs", "v"}}
 	myReferences = fakeQuery{match: "key_column_usage r", cols: []string{"s", "t", "c", "fs", "ft", "n"}}
@@ -96,6 +98,7 @@ func listing(names ...[2]string) fakeQuery {
 func TestReadCatalogue_ParsesEachEngine(t *testing.T) {
 	ctx := context.Background()
 	pg := (&faultDB{queries: []fakeQuery{
+		pgSettings,
 		listing([2]string{"auth", "users"}, [2]string{"public", "users"}),
 		{match: pgDefault, cols: []string{"s"}, rows: [][]driver.Value{{"public"}}},
 		{match: columnsOf, cols: catalogueCols, rows: [][]driver.Value{
@@ -128,7 +131,7 @@ func TestReadCatalogue_ParsesEachEngine(t *testing.T) {
 		{match: myIndexes, cols: []string{"s", "t", "i", "u", "c", "o"}},
 		myReferences,
 		{match: myForeignKeys, cols: []string{"s", "t", "n", "c", "rs", "rt", "rc", "d", "u"}},
-		myChecks, myViews,
+		myChecks, myViews, myCreate,
 	}}).open()
 	cat, err = vet.ReadCatalogue(ctx, my, render.DialectMySQL)
 	if err != nil {
@@ -192,7 +195,7 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 	pgFK := fakeQuery{match: pgForeignKeys, cols: pgForeignKeyCols, rows: [][]driver.Value{
 		{"public", "orders", "orders_user_fk", "auth", "users", "c", "a", "user_id", "id", true},
 	}}
-	keys, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgExtensions, pgCols, pgIdx, pgFK, pgChecks, pgDependents}}).open(), render.DialectPostgres)
+	keys, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgSettings, pgList, pgDef, pgExtensions, pgCols, pgIdx, pgFK, pgChecks, pgDependents}}).open(), render.DialectPostgres)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,12 +223,12 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 	}
 	badOption := pgIdx
 	badOption.rows = [][]driver.Value{{"public", "runs", false, false, "a", "runs_a", "x", nil, false, true, true, nil}}
-	if _, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgExtensions, pgCols, badOption, pgFK, pgChecks, pgDependents}}).open(), render.DialectPostgres); err == nil {
+	if _, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgSettings, pgList, pgDef, pgExtensions, pgCols, badOption, pgFK, pgChecks, pgDependents}}).open(), render.DialectPostgres); err == nil {
 		t.Error("an indoption word that is not a number read cleanly")
 	}
 	badAction := pgFK
 	badAction.rows = [][]driver.Value{{"public", "orders", "fk", "public", "users", "z", "a", "user_id", "id", true}}
-	if _, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgList, pgDef, pgExtensions, pgCols, pgIdx, badAction, pgChecks, pgDependents}}).open(), render.DialectPostgres); !errors.Is(err, vet.ErrUnknownAction) {
+	if _, err := vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{pgSettings, pgList, pgDef, pgExtensions, pgCols, pgIdx, badAction, pgChecks, pgDependents}}).open(), render.DialectPostgres); !errors.Is(err, vet.ErrUnknownAction) {
 		t.Errorf("an unknown action letter: %v", err)
 	}
 
@@ -243,7 +246,7 @@ func TestReadKeys_ParsesAndFails(t *testing.T) {
 		{"app", "orders", "fk", "a", "app", "p", "x", "CASCADE", "NO ACTION"},
 		{"app", "orders", "fk", "b", "app", "p", "y", "CASCADE", "NO ACTION"},
 	}}
-	keys, err = vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{myList, myDef, myCols, myIdx, myReferences, myFK, myChecks, myViews}}).open(), render.DialectMySQL)
+	keys, err = vet.ReadKeys(ctx, (&faultDB{queries: []fakeQuery{myList, myDef, myCols, myIdx, myReferences, myFK, myChecks, myViews, myCreate}}).open(), render.DialectMySQL)
 	if err != nil {
 		t.Fatal(err)
 	}

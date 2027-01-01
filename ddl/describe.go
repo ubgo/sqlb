@@ -17,8 +17,8 @@ var ErrNotDescribable = errors.New("sqlb/ddl: the index has a part schema.Index 
 // Describer is implemented by an engine clause that adds to a table's
 // description: a primary key sets schema.Table.PrimaryKey, a unique key adds a
 // unique schema.Index, a foreign key a schema.ForeignKey, an auto-increment key
-// its column as the key. A clause that describes nothing, UNLOGGED or STRICT,
-// does not implement it, and Describe leaves it out.
+// its column as the key. A clause schema.Table has no field for, UNLOGGED or
+// STRICT, does not implement it: Describe has it in Settings.
 type Describer interface {
 	DescribeInto(t *schema.Table)
 }
@@ -101,17 +101,18 @@ func (c ColumnDef[T]) DescribeColumn(d render.Dialect) (schema.Column, error) {
 // RenderingDescriber; and the indexes from the keys written inside the
 // statement followed by each index it carries through Index, in that order. A
 // carried index whose own Describe reports ErrNotDescribable, an expression
-// key or a MySQL FULLTEXT index, is named in EngineIndexes and nothing more,
-// because schema.Index has no place for its definition. An engine clause that
-// describes nothing, UNLOGGED or a storage parameter, is not in the
-// description.
+// key or a MySQL FULLTEXT index, is named in EngineIndexes, because schema.Index
+// has no place for its definition. Whatever else the statement says, that index's
+// keys, UNLOGGED, a storage parameter, is in Settings, read from the statement
+// itself, so a clause that describes nothing is in the description all the same.
 //
 // A statement Build refuses is not described: the error is Build's. Without
 // that, a key on a column the table does not define, or a column declared on
 // another table, described cleanly and was ordered by migrate.Install and
 // compared by the vet as if the DDL existed.
 func (c *CreateTableReady[D]) Describe() (schema.Table, error) {
-	if _, err := c.Build(); err != nil {
+	script, err := c.Build()
+	if err != nil {
 		return schema.Table{}, err
 	}
 	t, err := c.core.describe()
@@ -121,7 +122,23 @@ func (c *CreateTableReady[D]) Describe() (schema.Table, error) {
 	if err := c.core.describeIndexes(&t); err != nil {
 		return schema.Table{}, err
 	}
+	t.Settings = ScriptSettings(c.core.dialect, script)
 	return t, nil
+}
+
+// ScriptSettings is every schema.Setting the statements of script state, in
+// order: what a CREATE TABLE and the CREATE INDEXes it carries say that no
+// field of schema.Table holds. Describe fills Table.Settings with it, and a
+// tool that describes an index apart from its table gives it that index's own
+// script.
+func ScriptSettings(d render.Dialect, script Script) []schema.Setting {
+	var out []schema.Setting
+	for _, st := range script {
+		if s, ok := schema.ReadStatement(render.DialectName(d), st.SQL); ok {
+			out = append(out, s.Settings()...)
+		}
+	}
+	return out
 }
 
 // TableChecker is a table clause whose validity depends on the rest of the

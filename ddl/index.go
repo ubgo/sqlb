@@ -127,8 +127,9 @@ func (c createCore[D]) buildIndexes() (Script, error) {
 // rather than described: the index's own Describe reports ErrNotDescribable
 // for it, and a description that called it something it is not would be
 // wrong, while one that left it out entirely would let a tool comparing the
-// table with a live database judge the index undeclared. Any other error is
-// the index's and fails the description.
+// table with a live database judge the index undeclared. What the index is
+// Describe has in Settings. Any other error is the index's and fails the
+// description.
 func (c createCore[D]) describeIndexes(t *schema.Table) error {
 	for _, ix := range c.indexes {
 		if ix == nil {
