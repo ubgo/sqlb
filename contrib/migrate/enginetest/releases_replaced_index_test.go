@@ -2,6 +2,7 @@ package enginetest
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 
 	"github.com/ubgo/sqlb"
@@ -9,6 +10,7 @@ import (
 	"github.com/ubgo/sqlb/ddl"
 	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
+	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
 // A release that gives an index another definition under another name retires
@@ -66,4 +68,43 @@ func TestKeys_RetiredCoveringIndex_Postgres(t *testing.T) {
 		return migrate.Contribution{Owner: "acme/widgets", Generation: gen, Tables: []migrate.Table{widgetsWith(e, "krc", size, ix)}}
 	}
 	takeReleases(t, e, "krc", releasesConfig{}, []migrate.Contribution{at(1, covering)}, []migrate.Contribution{retire(at(2, plain), migrate.RetireIndex(w, "krc_covering"))})
+}
+
+// TestKeys_AColumnAsAnExpression declares indexes whose keys are columns
+// written as expressions, which Postgres and SQLite keep as the columns they
+// are: every start found the expression missing and built the index again. A
+// plain index whose key is an expression from now on is still replaced.
+func TestKeys_AColumnAsAnExpression(t *testing.T) {
+	eachAutoEngine(t, "kce", func(t *testing.T, e autoEngine, _ *sql.DB) {
+		if e.name == render.DialectMySQL {
+			t.Skip("MySQL refuses a column written as an expression")
+		}
+		w := widgetsT("kce")
+		name, size := sqlb.Col[string](w, "name"), sqlb.Col[string](w, "size")
+		at := func(gen int, expr ...sqlb.Expr[string]) []migrate.Contribution {
+			var ix migrate.ExtensionIndex
+			if e.name == render.DialectPostgres {
+				var keys []pg.IndexElement
+				for _, x := range expr {
+					keys = append(keys, pg.IndexExpr(x))
+				}
+				ix = pg.CreateIndex(pg.Index{Name: "kce_key"}, w).On(keys[0], keys[1:]...)
+			} else {
+				var keys []sqliteddl.IndexElement
+				for _, x := range expr {
+					keys = append(keys, sqliteddl.IndexExpr(x))
+				}
+				ix = sqliteddl.CreateIndex(sqliteddl.Index{Name: "kce_key"}, w).On(keys[0], keys[1:]...)
+			}
+			return []migrate.Contribution{{Owner: "acme/widgets", Generation: gen, Tables: []migrate.Table{widgetsWith(e, "kce", shortText(e, ddl.Column(size)).Nullable(), ix)}}}
+		}
+		takeReleases(t, e, "kce", releasesConfig{}, at(1, name), at(2, name))
+		takeReleases(t, e, "kce", releasesConfig{}, at(1, name, size), at(2, name, size))
+		plain := []migrate.Contribution{{Owner: "acme/widgets", Generation: 1, Tables: []migrate.Table{widgetsWith(e, "kce", shortText(e, ddl.Column(size)).Nullable(), releaseIndex(e, "kce", releaseKey{name: "kce_key", kind: plainIndex, cols: []string{"name"}}))}}}
+		takeReleases(t, e, "kce", releasesConfig{}, plain, at(2, name))
+		db := takeReleases(t, e, "kce", releasesConfig{}, plain, at(2, sqlb.Lower(name)))
+		if text := tableText(t, e, db, "kce_widgets"); !strings.Contains(text, `"EngineIndexes": [`) {
+			t.Errorf("the index is not over the expression:\n%s", text)
+		}
+	})
 }

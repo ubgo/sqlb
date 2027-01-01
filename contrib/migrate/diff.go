@@ -3,13 +3,17 @@ package migrate
 import (
 	"cmp"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
+	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
 // The diff compares one owner's table definitions with what the catalogue read
@@ -684,6 +688,9 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 			li = keyOf(lt, *held)
 			matched[li.Name] = true
 		}
+		if held == nil && p.keysAreColumns(t, ix.Name, li.Columns) {
+			continue
+		}
 		what := "the database's index is on " + cols(li.Columns) + ", with no expression among its keys"
 		if !p.declaresIndex(tp, ix.Name, ip) {
 			p.adopting(ip, what)
@@ -734,6 +741,40 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.report(ip, "the database has this index and no definition declares it; left in place")
 	}
+}
+
+// keysAreColumns reports whether the CREATE INDEX t's builder carries for name
+// has the columns given for its keys, in their order, though it writes them as
+// expressions: Postgres and SQLite keep ("name") as the column it is, with a
+// COLLATE inside the parentheses too, so the index the database has is the one
+// declared. False when a key is more than a column, and true, nothing being
+// known against the index, when no builder carries it.
+func (p *planner) keysAreColumns(t ownedTable, name string, columns []string) bool {
+	var build func() (ddl.Script, error)
+	var err error
+	switch p.engine {
+	case render.DialectPostgres:
+		build, _, err = carriedIndex[pg.Dialect](t.def, name, false)
+	case render.DialectSQLite:
+		build, _, err = carriedIndex[sqliteddl.Dialect](t.def, name, false)
+	default:
+		// MySQL refuses a column written as an expression.
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	script, err := build()
+	if err != nil || len(script) != 1 {
+		return false
+	}
+	keys := make([]string, len(columns))
+	for i, c := range columns {
+		keys[i] = `\(*(?:` + regexp.QuoteMeta(p.cfg.Dialect.QuoteIdent(c)) + `|` + regexp.QuoteMeta(c) + `)(?: COLLATE [^,()]+)?\)*(?: [^,()]*)?`
+	}
+	on := regexp.QuoteMeta(" ON ") + `(?:\S+\.)?` + regexp.QuoteMeta(p.cfg.Dialect.QuoteIdent(t.desc.Name)) + `(?: USING \S+)? \(`
+	is, err := regexp.MatchString(on+strings.Join(keys, ", ")+`\)(?: |$)`, script[0].SQL)
+	return err == nil && is
 }
 
 // keyPath is the path an unnamed key, which only MySQL declares, has in a
