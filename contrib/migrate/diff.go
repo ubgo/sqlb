@@ -691,9 +691,16 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.planIndex(indexChange{kind: ChangeReplaceIndex, t: t, name: ix.Name, path: ip, why: what, leftover: leftover(ix.Name), held: held})
 	}
+	// A UNIQUE constraint is listed as its index, so one retired with
+	// RetireConstraint is found here too.
+	retired := slices.Concat(p.h.retired[tp+" index"], p.h.retired[tp+" constraint"])
 	undeclared := p.undeclaredIndexes(lt, matched)
+	// One its owner retires is spoken for: what is declared beside it takes
+	// its place, or has more to it than the catalogue says, as a retired
+	// index's INCLUDE.
+	nobodys := slices.DeleteFunc(slices.Clone(undeclared), func(li schema.Index) bool { return slices.Contains(retired, li.Name) })
 	for _, c := range missing {
-		dup, ok := p.sameShape(t.desc, lt, *c.desc, undeclared)
+		dup, ok := p.sameShape(t.desc, lt, *c.desc, nobodys)
 		switch {
 		case ok && c.name == "":
 			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; declaring this key would make a second copy. Declare that index by its name instead", dup), nil)
@@ -704,9 +711,6 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.planIndex(c)
 	}
-	// A UNIQUE constraint is listed as its index, so one retired with
-	// RetireConstraint is found here too.
-	retired := slices.Concat(p.h.retired[tp+" index"], p.h.retired[tp+" constraint"])
 	left := map[string]bool{}
 	if p.engine == render.DialectSQLite {
 		// Its index has a name of SQLite's own, and may be another
@@ -825,7 +829,7 @@ func undeclaredNames(lt catalog.Table, undeclared []schema.Index, matched map[st
 	return slices.Compact(names)
 }
 
-// sameShape is the name of the first undeclared live index with the shape of
+// sameShape is the name of the first of undeclared, live indexes, with the shape of
 // the declared ix, its columns, uniqueness, key orders and predicate, and
 // whether there is one: building ix would make a second copy of it (decision
 // A12). A predicate the engine could not compare is not the same shape.
