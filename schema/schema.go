@@ -164,8 +164,7 @@ type Check struct {
 }
 
 // EngineIndexRef names an index of the table that schema.Index cannot
-// describe, one with an expression key, an operator class or a MySQL
-// FULLTEXT kind.
+// describe, one with an expression key or of a MySQL FULLTEXT kind.
 //
 // It holds the name only, on purpose. The index's definition is the engine's,
 // and describing it partly would be describing something it is not; but a
@@ -179,8 +178,8 @@ type EngineIndexRef struct {
 // Index is a secondary index declaration. The primary key is on Table, because
 // every engine treats it specially.
 //
-// Orders and Where are optional, and an index that sets neither means what it
-// always meant: its columns, in order, and whether it is unique.
+// Every field after Unique is optional, and an index that sets none means what
+// it always meant: its columns, in order, and whether it is unique.
 type Index struct {
 	Name    string
 	Columns []string
@@ -218,6 +217,36 @@ type Index struct {
 	// back; a duplicate check counts NULL keys for such an index, since the
 	// build refuses them.
 	NullsNotDistinct bool
+	// Method is the index's access method as Postgres names it: btree, gin,
+	// or an extension's. Empty means that neither it nor Include nor
+	// OpClasses was stated, and a comparison judges none of the three, which
+	// is how an index described before these fields existed keeps its
+	// meaning. Set, it states all three, so an empty Include is an index
+	// with no included column. Postgres's builders describe it, btree for an
+	// index that names none, and catalog reads it back; MySQL and SQLite
+	// never set it.
+	Method string
+	// Include is the columns the index holds beside its key, Postgres's
+	// INCLUDE, in order.
+	Include []string
+	// OpClasses is the operator class of each key, one per entry of Columns.
+	// Nil beside a Method is the default one for every key, which is what an
+	// index that names none has; catalog reads the class of every key.
+	OpClasses []OpClass
+}
+
+// OpClass is the operator class of one index key: which operators the index
+// serves the key for. The zero value is a key that names none and so has the
+// default for its column's type.
+type OpClass struct {
+	// Name is the class's name without its schema. A description has it as
+	// the definition names it, and catalog as the database has it.
+	Name string
+	// Default is set by catalog alone: the class is the one a key of this
+	// type has when it names none. A definition may name the default one too,
+	// so the two are the same when the names are, or when the definition
+	// names none and the database's is the default.
+	Default bool
 }
 
 // Direction is the sort order of one index key.
@@ -531,6 +560,17 @@ func (t Table) checkRefs(cols map[string]bool) []error {
 		}
 		if ix.Orders != nil && len(ix.Orders) != len(ix.Columns) {
 			errs = append(errs, fmt.Errorf("index %q on %q has %d columns but %d key orders", ix.Name, t.Name, len(ix.Columns), len(ix.Orders)))
+		}
+		for _, c := range ix.Include {
+			if !cols[c] {
+				errs = append(errs, fmt.Errorf("index %q on %q includes column %q that the table does not declare", ix.Name, t.Name, c))
+			}
+		}
+		if ix.OpClasses != nil && len(ix.OpClasses) != len(ix.Columns) {
+			errs = append(errs, fmt.Errorf("index %q on %q has %d columns but %d operator classes", ix.Name, t.Name, len(ix.Columns), len(ix.OpClasses)))
+		}
+		if ix.Method == "" && (ix.Include != nil || ix.OpClasses != nil) {
+			errs = append(errs, fmt.Errorf("index %q on %q states included columns or operator classes but no method, so they would not be compared", ix.Name, t.Name))
 		}
 		for _, o := range ix.Orders {
 			switch o.Direction {

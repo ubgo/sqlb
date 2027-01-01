@@ -175,6 +175,30 @@ func TestIndex_ValidateChecksOrders(t *testing.T) {
 	}
 }
 
+// TestIndex_ValidateChecksItsFacts pins the checks on what an index states
+// beside its keys: included columns the table has, one operator class per
+// key, and neither without the method that says they are stated.
+func TestIndex_ValidateChecksItsFacts(t *testing.T) {
+	base := schema.Table{Name: "runs", Columns: []schema.Column{{Name: "a", Type: schema.TypeInt}, {Name: "b", Type: schema.TypeInt}}}
+	ok := base
+	ok.Indexes = []schema.Index{{Name: "covering", Columns: []string{"a"}, Method: "btree", Include: []string{"b"}, OpClasses: []schema.OpClass{{Name: "int4_ops"}}}}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("valid facts refused: %v", err)
+	}
+	bad := base
+	bad.Indexes = []schema.Index{
+		{Name: "short", Columns: []string{"a", "b"}, Method: "btree", OpClasses: []schema.OpClass{{}}},
+		{Name: "stray", Columns: []string{"a"}, Method: "btree", Include: []string{"c"}},
+		{Name: "silent", Columns: []string{"a"}, Include: []string{"b"}},
+	}
+	err := bad.Validate()
+	for _, want := range []string{`index "short" on "runs" has 2 columns but 1 operator classes`, `index "stray" on "runs" includes column "c"`, `index "silent" on "runs" states included columns or operator classes but no method`} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("the report does not mention %q: %v", want, err)
+		}
+	}
+}
+
 // TestTable_ValidateChecksTheValueSourcesAndChecks pins what Validate says
 // about the fields a CREATE TABLE's description gained for checks, identity,
 // generated columns and engine indexes: every problem in one pass, each in its

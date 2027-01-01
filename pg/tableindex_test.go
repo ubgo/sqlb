@@ -103,8 +103,8 @@ func TestCreateTable_CarriesPostgresIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantIx := []schema.Index{
-		{Name: "widgets_org_made", Columns: []string{"org", "made_at"}, Orders: []schema.KeyOrder{{}, {}}},
-		{Name: "widgets_recent", Columns: []string{"made_at"}, Orders: []schema.KeyOrder{{Direction: schema.Descending}}, Where: `"made_at" > 0`},
+		{Name: "widgets_org_made", Columns: []string{"org", "made_at"}, Orders: []schema.KeyOrder{{}, {}}, Method: "btree"},
+		{Name: "widgets_recent", Columns: []string{"made_at"}, Orders: []schema.KeyOrder{{Direction: schema.Descending}}, Where: `"made_at" > 0`, Method: "btree"},
 	}
 	if !reflect.DeepEqual(d.Indexes, wantIx) || !reflect.DeepEqual(d.PrimaryKey, []string{"id"}) {
 		t.Fatalf("described %+v", d)
