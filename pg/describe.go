@@ -29,9 +29,17 @@ func schemaAction(r RefAction) schema.Action {
 // DescribeInto sets the table's primary key.
 func (k PrimaryKeyClause) DescribeInto(t *schema.Table) { t.PrimaryKey = names(k.cols) }
 
-// DescribeInto adds the constraint as a unique index.
+// DescribeInto adds the constraint as a unique index, with its included
+// columns; a key WITHOUT OVERLAPS is held by a GiST index.
 func (u UniqueClause) DescribeInto(t *schema.Table) {
-	t.Indexes = append(t.Indexes, schema.Index{Name: u.con.Name, Columns: names(u.cols), Unique: true, NullsNotDistinct: u.nullsNot})
+	ix := schema.Index{Name: u.con.Name, Columns: names(u.cols), Unique: true, NullsNotDistinct: u.nullsNot, Method: string(BTree)}
+	if u.overlaps {
+		ix.Method = string(GiST)
+	}
+	if len(u.include) > 0 {
+		ix.Include = names(u.include)
+	}
+	t.Indexes = append(t.Indexes, ix)
 }
 
 // DescribeInto adds the foreign key.

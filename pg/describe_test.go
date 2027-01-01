@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ubgo/sqlb"
 	"github.com/ubgo/sqlb/ddl"
@@ -22,7 +23,7 @@ func TestDescribe_PostgresKeysAndReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(users.PrimaryKey, []string{"id"}) ||
-		!reflect.DeepEqual(users.Indexes, []schema.Index{{Name: "users_email", Columns: []string{"email"}, Unique: true}}) {
+		!reflect.DeepEqual(users.Indexes, []schema.Index{{Name: "users_email", Columns: []string{"email"}, Unique: true, Method: "btree"}}) {
 		t.Fatalf("users: %+v", users)
 	}
 	sessions, err := pg.CreateTable(tSessions).Column(ddl.Column(tSessID), ddl.Column(tSessUser)).
@@ -67,6 +68,7 @@ func TestDescribe_PostgresCreateIndex(t *testing.T) {
 		Name: "users_recent", Columns: []string{"tenant_id", "id", "email"}, Unique: true,
 		Orders: []schema.KeyOrder{{}, {Direction: schema.Descending, Nulls: schema.NullsLast}, {Direction: schema.Ascending}},
 		Where:  `"email" IS NULL`,
+		Method: "btree",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v\nwant %+v", got, want)
@@ -85,7 +87,7 @@ func TestDescribe_PostgresCreateIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(plain, schema.Index{Name: "users_email", Columns: []string{"email"}, Orders: []schema.KeyOrder{{}}}) {
+	if !reflect.DeepEqual(plain, schema.Index{Name: "users_email", Columns: []string{"email"}, Orders: []schema.KeyOrder{{}}, Method: "btree"}) {
 		t.Fatalf("plain: %+v", plain)
 	}
 	nnd, err := pg.CreateIndex(pg.Index{Name: "users_email_key"}, tUsers).Unique().On(pg.IndexKey(tEmail)).NullsNotDistinct().Describe()
@@ -107,6 +109,35 @@ func TestDescribe_PostgresCreateIndex(t *testing.T) {
 	}
 	if _, err := pg.CreateIndex(pg.Index{Name: "x"}, tUsers).On(pg.IndexKey(sqlb.Col[int64](tSessions, "id"))).Describe(); !errors.Is(err, ddl.ErrForeignColumn) {
 		t.Fatalf("a statement Build refuses: %v", err)
+	}
+}
+
+// TestDescribe_PostgresIndexFacts pins what an index says beside its keys: its
+// method, btree when none is named, its INCLUDE columns and the operator class
+// of each key that names one; a UNIQUE constraint's index says the same of
+// itself, and one WITHOUT OVERLAPS that it is a GiST index.
+func TestDescribe_PostgresIndexFacts(t *testing.T) {
+	ix, err := pg.CreateIndex(pg.Index{Name: "users_email"}, tUsers).Using(pg.GiST).
+		On(pg.IndexKey(tTenantID), pg.IndexKey(tEmail).Opclass(pg.NewOpClass[string]("gist_trgm_ops"))).Include(tUserID, tNick).Describe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ix.Method != "gist" || !reflect.DeepEqual(ix.Include, []string{"id", "nick"}) || !reflect.DeepEqual(ix.OpClasses, []schema.OpClass{{}, {Name: "gist_trgm_ops"}}) {
+		t.Errorf("described %+v", ix)
+	}
+	during := sqlb.Col[pg.Range[time.Time]](tUsers, "during")
+	table, err := pg.CreateTable(tUsers).Column(ddl.Column(tUserID), ddl.Column(tEmail), ddl.Column(tNick), ddl.Column(during).As(ddl.RawType[pg.Range[time.Time]]("tstzrange"))).Clause(
+		pg.Unique(pg.TableConstraint{Table: tUsers, Name: "users_email_u"}, tEmail).Include(tNick),
+		pg.Unique(pg.TableConstraint{Table: tUsers, Name: "users_during_u"}, tUserID).WithoutOverlaps(pg.Period(during)),
+	).Describe()
+	if err != nil || len(table.Indexes) != 2 {
+		t.Fatalf("described %+v (%v)", table.Indexes, err)
+	}
+	if u := table.Indexes[0]; u.Method != "btree" || !reflect.DeepEqual(u.Include, []string{"nick"}) || u.OpClasses != nil {
+		t.Errorf("the constraint describes %+v", u)
+	}
+	if u := table.Indexes[1]; u.Method != "gist" || u.Include != nil {
+		t.Errorf("the constraint WITHOUT OVERLAPS describes %+v", u)
 	}
 }
 

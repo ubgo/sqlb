@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.42] - 2027-01-01
+
+### Changed
+
+- **`contrib/migrate` requires the root v0.1.23**, whose `schema.Index` holds what an index is beside its keys.
+
 ### Added
 
 - **`contrib/migrate`: a retired index or constraint can be dropped without `AllowDrop`.** Use case: a release stops declaring the check over the values of an enum, on SQLite, where no statement drops a constraint. The retired check was left in place and refused the first new value, and the one switch that let it go, `Config.AllowDrop`, also drops every retired column and table with its rows. `migrate.RetireConstraint(c).Always()` and `migrate.RetireIndex(t, name).Always()` say that the drop of this one is allowed by itself, since it holds no data: every run makes it, on SQLite by the table's rebuild, `Diff` writes it into the file, and everything else retired stays. Validation refuses `Always` on a column or a table. `TestRetired_Always`, `TestRetired_AlwaysBesideAForeignKeyThatStays`. (#28)
@@ -22,7 +28,7 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 - **`contrib/migrate` on SQLite: the drop of a retired `UNIQUE` constraint another table's foreign key refers to waits.** Use case: an application that always runs with `AllowDrop` retired a key, and a table still refers to its columns. Since contrib/migrate 0.1.41 every start failed on the drop with `foreign key mismatch`, naming neither the key nor what to do, and a file with the drop failed in `Up`. The key now stays, each start says which foreign key of which table refers to it, and the run in which that goes, with its constraint, its column or its table, drops it, by `Auto` and by files. Another unique key on the same columns serves the reference, so the drop is made. `TestKeys_SQLiteReferencedKeyStays`, `TestKeys_SQLiteReferencedKeyStaysByFiles`.
 - **`contrib/migrate` on SQLite: the drop of a retired unique index a foreign key refers to waits the same way.** Use case: a release retires a unique `CREATE INDEX` whose columns another table still refers to. `Auto` dropped it under `AllowDrop`, after which every write of that table failed with `foreign key mismatch`, and `Diff` refused the release. A partial index, or one with a collation of its own, serves no foreign key and is dropped as before. The same two tests.
 
-- **`contrib/migrate` on Postgres: an index whose `INCLUDE` columns, method or operator class changed under its name is replaced.** Use case: a release makes an index a covering one, a `btree` a `hash`, or gives its key `text_pattern_ops`, and keeps its name. `Auto` and `Diff` read the two as one index, left the old and said nothing. The index is now replaced as one with other columns is, also where an earlier release passed the change over, and an index the database has as declared stays as it is, whichever release made it. An index's storage parameters, and everything of one with an expression key, are still not compared. An owner's state holds the three when an index is not a plain `btree`, so the state checksum of such an owner changes once: `migratetest.Generations` asks for a higher generation, and `Diff` writes one file that holds the state alone. It needs the root v0.1.23. `TestKeys_IndexFactsChange_Postgres`, `TestKeys_IndexFactsAtRest_Postgres`. (#33)
+- **`contrib/migrate` on Postgres: an index whose `INCLUDE` columns, method or operator class changed under its name is replaced.** Use case: a release makes an index a covering one, a `btree` a `hash`, or gives its key `text_pattern_ops`, and keeps its name. `Auto` and `Diff` read the two as one index, left the old and said nothing. The index is now replaced as one with other columns is, also where an earlier release passed the change over, and an index the database has as declared stays as it is, whichever release made it. An index's storage parameters, and everything of one with an expression key, are still not compared. An owner's state holds the three when an index is not a plain `btree`, so the state checksum of such an owner changes once: `migratetest.Generations` asks for a higher generation, and `Diff` writes one file that holds the state alone. `TestKeys_IndexFactsChange_Postgres`, `TestKeys_IndexFactsAtRest_Postgres`. (#33)
 
 ### Upgrading from contrib/migrate 0.1.41 or earlier on Postgres
 
@@ -37,6 +43,11 @@ These were passed over in silence, the database left other than declared, and ar
 - **A generated column added as stored, or one whose expression or storage changed,** is refused while the table holds something no definition declares, or a retired foreign key without `AllowDrop`: declare or drop the first, run with `AllowDrop` for the second.
 - **An index changed to one over an expression, `lower(email)`, under its own name** is refused while two rows hold the same key (`ErrDuplicateKeys` names them): change or remove one of them.
 - **A `UNIQUE` constraint changed to an index under its own name,** in the release that also upgrades the library, is refused as the generated column is, and fails while another table's foreign key refers to it: keep it a constraint, or take the reference away first.
+## [0.1.23] - 2027-01-01
+
+### Added
+
+- **`schema.Index` holds an index's access method, its `INCLUDE` columns and its operator classes.** Use case: a release makes an index a covering one, a `btree` a `hash`, or gives a key `text_pattern_ops`, and keeps the index's name. A tool comparing the definition with the database saw one index in both, because neither the description nor `catalog` said anything of the three. `Method`, `Include` and `OpClasses` (`schema.OpClass`, with the class's name and whether it is the default for the key's type) are described by `pg.CreateIndex` and `pg.Unique` and read by `catalog` on Postgres. An empty `Method` states none of the three, which is what a description written before means, and MySQL's and SQLite's. Storage parameters are not described. `Describe` on a Postgres index now sets `Method`, `btree` for one that names none, so a test that compares a whole description gains it. `TestDescribe_PostgresIndexFacts`, `TestIndex_ValidateChecksItsFacts`, `TestCatalog_PostgresReadsIndexFacts`. (#33)
 
 ## [contrib/vet/cmd/sqlb 0.1.11] - 2026-12-30
 
