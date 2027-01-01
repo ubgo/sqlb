@@ -108,6 +108,10 @@ import (
 // migration it names is written as is_migration, and only when set, which is
 // why adding it moved no encoding either.
 //
+// What a definition says of a table or an object of it that no field of schema's
+// types holds, a storage parameter or UNLOGGED, is a setting line of the table
+// (writeSettings), written only when there is one.
+//
 // An index or foreign key may be unnamed, because an unnamed constraint is
 // legal SQL and Describe reports one with an empty name. Unnamed objects of
 // one kind are sorted by their own lines and written as `index #1`, `index
@@ -173,7 +177,7 @@ func canonicalEncoding(d render.Dialect, tables []schema.Table, h hints, extends
 	slices.SortStableFunc(sorted, func(a, b entry) int {
 		return cmp.Or(strings.Compare(a.t.Schema, b.t.Schema), strings.Compare(a.t.Name, b.t.Name))
 	})
-	var e encoder
+	e := encoder{engine: engine}
 	e.raw(canonicalHeader)
 	e.raw("engine " + quote(engine))
 	for i, en := range sorted {
@@ -212,6 +216,7 @@ func (e *encoder) table(t schema.Table, h hints) error {
 	e.text(path, "collation", t.Collation)
 	e.list(path, "primary_key", t.PrimaryKey)
 	e.collations(path, "primary_key_collations", t.PrimaryKeyCollations)
+	writeSettings(e, path, e.engine, t)
 	e.list(path, "renamed_from", h.renamedFrom[path])
 	if err := writeObjects(e, h, path, "column", false, t.Columns, func(c schema.Column) string { return c.Name }, writeColumn); err != nil {
 		return err
@@ -322,8 +327,9 @@ func writeCheck(e *encoder, path string, c schema.Check) {
 }
 
 // writeEngineIndex writes the one line an engine index has. It is described
-// by its name alone, which is in its path, so the line says only that it is
-// declared; without it the index would leave no trace in the encoding.
+// by its name, which is in its path, and its settings, which writeSettings
+// writes, so the line says only that it is declared; without it an index no
+// setting says more of would leave no trace in the encoding.
 func writeEngineIndex(e *encoder, path string, _ schema.EngineIndexRef) {
 	e.line(path, "declared", "true")
 }
@@ -390,7 +396,11 @@ func writeForeignKey(e *encoder, path string, fk schema.ForeignKey) {
 // encoder accumulates an encoding's lines. Each writer leaves out a zero
 // value, which is the rule that keeps a field schema adds later out of every
 // existing encoding.
-type encoder struct{ b strings.Builder }
+type encoder struct {
+	b strings.Builder
+	// engine is the one the definitions are for.
+	engine string
+}
 
 // raw writes one line as given.
 func (e *encoder) raw(s string) {

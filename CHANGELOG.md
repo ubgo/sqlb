@@ -4,6 +4,39 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.43] - 2027-01-01
+
+### Changed
+
+- **`contrib/migrate` needs the root v0.1.24**, whose `schema.Table.Settings` and `catalog.Table.Settings` hold what an object is beside what `schema`'s types have a field for.
+
+### Added
+
+- **`contrib/migrate`: `ChangeAlterSetting`, the change of a setting in place,** and `DataCheck.Settings`, the names of the column settings a MySQL `MODIFY COLUMN` states or takes away on purpose, which `CheckUnmodelled` lets pass. A change stream or a `switch` over `ChangeKind` sees the new kind. (#37)
+
+### Fixed
+
+- **`contrib/migrate`: every property of an index, a column, a constraint and a table that a definition states is compared, or the release is told it is not.** Use case: a release changes an index's `fillfactor`, the predicate of an index over an expression, a column's `STORAGE`, a foreign key to `DEFERRABLE` or a SQLite table to `STRICT`, under the same name. `Auto` and `Diff` said nothing and changed nothing, and `Check` passed, so a database made before the release and one made after it were not the same. Each is now changed by `Auto`, `Diff`, `Up`, `Check` and `Lint` alike: in place where the engine can, by building the index again, by replacing the check, or by SQLite's table rebuild. What no plan changes (a table made `UNLOGGED`, a partitioning, a foreign key's `MATCH`) is refused, naming it. One walk per engine reads the properties from the running server's own catalogue, and fails on one that is neither changed there and back by a case nor named with why it is not compared, so the next one cannot be passed over in silence. What the database has that no definition ever stated is reported and left, as an undeclared index is. `TestWalk_Postgres`, `TestWalk_MySQL`, `TestWalk_SQLite`, `TestWalk_OldRelease_*`, `TestWalk_Operator_Postgres`, `TestChangeAlterSetting_*`, `TestSettings_*`. (#37)
+- **`contrib/migrate` on Postgres and MySQL: a table or column comment the definition no longer states is taken away.** It was reported and left, whoever had set it. One no definition ever stated is reported and left. (#37)
+- **`contrib/migrate` on MySQL: a column's new `ENUM` or `SET` labels, `DATETIME(3)` made `DATETIME`, and any other type written as a `RawType` are changed when the definition changed them,** under `AllowTypeChange` unless it is a widening. They were reported as not compared on each start, or not at all for two labels that differ in case. (#37)
+- **`contrib/migrate` on MySQL: a `FULLTEXT` or `SPATIAL` key written inside `CREATE TABLE` no longer refuses the second start,** which said the key's columns differed. (#37)
+- **`contrib/migrate` on MySQL: a unique key over an expression keeps its uniqueness in the comparison,** and a default charset or collation the definition no longer states is refused, as another one is. (#37)
+
+### Upgrading from contrib/migrate 0.1.42 or earlier
+
+An object that is as its definition says is left alone, whichever release made it. An owner whose definitions state a setting has its state written once with the new lines: `Auto` does it by itself under the same generation, `migratetest.Generations` asks for a higher one, and `Diff` writes one file that holds the state alone. A definition that states none has the state it had.
+
+A property an earlier release changed under the same name was passed over, so the database still has the old one. At the first start, or in the first file, each is:
+
+- **Altered in place, rows and indexes untouched.** Postgres: an index's `fastupdate`, `gin_pending_list_limit` and `autosummarize`; the storage parameters of a table, and of a `UNIQUE` constraint's or the primary key's index; a column's `STORAGE` and `COMPRESSION`, for values written from then on; a foreign key's `DEFERRABLE` and `INITIALLY DEFERRED`. MySQL: an index's `INVISIBLE`; a check's `NOT ENFORCED`.
+- **Altered by the column's `MODIFY COLUMN`** (MySQL): `INVISIBLE` and `SRID`.
+- **Replaced by an index built anew.** Postgres: any other storage parameter (`fillfactor`, `deduplicate_items`, `buffering`, `pages_per_range`), an operator class's parameter, and the keys, uniqueness, method, `INCLUDE` and predicate of an index over an expression. MySQL: a key's prefix length, `COMMENT` with its `MERGE_THRESHOLD`, `KEY_BLOCK_SIZE` in a compressed table, and the uniqueness of an index over an expression. SQLite: an index over an expression. Plan the time of the build; on Postgres it is `CONCURRENTLY` when the index says so. A replaced index loses its `CLUSTER` mark, its tablespace, its statistics targets and its being the `REPLICA IDENTITY`. A unique one is refused while two rows hold one key.
+- **Replaced by a check built anew** (Postgres): `NO INHERIT` and `NOT ENFORCED`. One enforced from then on is refused while a row breaks it, on MySQL too.
+- **Made by the table's rebuild** (SQLite): `STRICT`, `WITHOUT ROWID`, `AUTOINCREMENT`, `ON CONFLICT` of a column, a key or a check, a foreign key's `DEFERRABLE`, and the order of a primary key's columns. `STRICT` fails while a row holds a value of another type, and the table stays as it was; any of them is refused while the table holds something no definition declares, as every rebuild is.
+- **Reported on each start and left, and refused by files and where a later release changes it.** Postgres: a foreign key's `MATCH`, `NOT ENFORCED`, `PERIOD` and the columns of `ON DELETE SET NULL`; the deferral of a `UNIQUE` constraint or a primary key and the `INCLUDE` of a primary key; an exclusion constraint's operators and predicate; a table's `UNLOGGED`, access method, `PARTITION BY` and `INHERITS`. MySQL: the comment or parser of a key written inside `CREATE TABLE` or of the primary key; a key made `FULLTEXT` or `SPATIAL`; the expression an index is over, which MySQL prints in its own words; a raw type in another spelling, an `ENUM` with other labels among them; a table's engine, `ROW_FORMAT`, other options and partitions. Change the database by hand or in a hand-written migration, or declare what it has.
+- **Not known to an older state, so reported and left:** a setting or a comment an earlier release stopped stating. Nothing recorded says a definition ever stated it. Take it away by hand, or state it again.
+- **Something set by hand** that no definition states (`ALTER INDEX … SET`, `ON UPDATE`, a comment) is reported on each start and left; one a definition states otherwise is set back to the definition's.
+
 ## [0.1.24] - 2027-01-01
 
 ### Added

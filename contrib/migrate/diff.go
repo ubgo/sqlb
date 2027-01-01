@@ -317,13 +317,38 @@ func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 	if !catalog.SameTableCollation(t.desc.Collation, lt) {
 		p.refuse(tp, fmt.Sprintf("default collation: live %s, declared %s; a table's default collation is not changed by a plan", lt.Collation, t.desc.Collation), nil)
 	}
+	for _, d := range []struct {
+		field, declared, live, usual string
+		same                         func(string, catalog.Table) bool
+	}{
+		{"charset", t.desc.Charset, lt.Charset, "utf8mb4", catalog.SameCharset},
+		{"collation", t.desc.Collation, lt.Collation, "utf8mb4_0900_ai_ci", catalog.SameTableCollation},
+	} {
+		// One the definition stated before and no longer does is its change
+		// too, but for the one MySQL gives a table that states none.
+		was := p.prev.tableDefaults[tp+" "+d.field]
+		if d.declared == "" && was != "" && d.live != "" && d.same(was, lt) && !strings.EqualFold(was, d.usual) {
+			p.refuse(tp, fmt.Sprintf("default %s: live %s, declared none, which the definition stated before; a table's default %s is not changed by a plan: state it, or change the table by hand", d.field, d.live, d.field), nil)
+		}
+	}
 	p.compareColumns(t, lt)
 	p.compareIndexes(t, lt)
 	p.compareForeignKeys(t, lt)
 	if p.reads.checks {
 		p.compareChecks(t, p.withoutNotNullLeftovers(t.desc, lt))
 	}
+	p.compareTableSettings(t, lt)
 	p.compareComment(t.desc, "", tp, t.desc.Comment, lt.Comment)
+}
+
+// bareType is a raw type without its spaces and in one case, but for a label in
+// quotes.
+func bareType(raw string) string {
+	parts := strings.Split(raw, "'")
+	for i := 0; i < len(parts); i += 2 {
+		parts[i] = bareText(parts[i])
+	}
+	return strings.Join(parts, "'")
 }
 
 // compareComment compares the declared comment of table t, or of its column
@@ -332,7 +357,8 @@ func (p *planner) compareTable(t ownedTable, lt catalog.Table) {
 // the first time: a comment holds no data and changes no behaviour, so the
 // rule that refuses adopting an object of another shape has nothing to
 // protect, and setting it is what declaring it means. A comment the database
-// has and no definition declares is reported and left in place, as every
+// has that the definition declared before and no longer does is taken away;
+// one no definition ever declared is reported and left in place, as every
 // undeclared object is. An engine whose catalogue reads no comments, SQLite,
 // which has none, judges nothing, so a description carrying one is never
 // drift there.
@@ -340,7 +366,7 @@ func (p *planner) compareComment(t schema.Table, column, path, declared, live st
 	switch {
 	case !p.reads.comments || declared == live:
 		return
-	case declared == "":
+	case declared == "" && p.prev.comments[path] == "":
 		p.report(path, fmt.Sprintf("the database has the comment %q and no definition declares one; left in place", live))
 		return
 	}
@@ -461,7 +487,14 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 	if p.engine == render.DialectMySQL {
 		defer p.planMySQLColumn(t, lt, c, lc, cp)
 	}
-	switch catalog.CompareType(p.engine, c, lc) {
+	planned := len(p.changes)
+	verdict := catalog.CompareType(p.engine, c, lc)
+	if verdict == catalog.TypeNotCompared && c.Raw != "" && p.prev.declares(cp) && bareType(p.prev.raws[cp]) != bareType(c.Raw) {
+		// An ENUM spelled otherwise than column_type prints it, or a type
+		// without the length it then has: the definition changed it.
+		verdict = catalog.TypeDiffers
+	}
+	switch verdict {
 	case catalog.TypeDiffers:
 		what := fmt.Sprintf("type: live %s, declared %s", liveType(lc), declaredType(p.engine, c))
 		if p.prev.declares(cp) && changeEngines[ChangeAlterType].on(p.engine) == supportRuns {
@@ -471,8 +504,8 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 		}
 	case catalog.TypeNotCompared:
 		// Only a MySQL raw spelling column_type prints otherwise reaches
-		// here. It is reported on every run, not only on adoption, so a
-		// later change of the spelling is never passed in silence.
+		// here, with the spelling its recorded state has. It is reported on
+		// every run.
 		if c.Raw != "" {
 			p.report(cp, fmt.Sprintf("its type is not compared (%s compares this raw type only as the catalogue prints it): live %s, declared %s; declare it as the database prints it to have it compared", p.engine, liveType(lc), c.Raw))
 		}
@@ -496,6 +529,8 @@ func (p *planner) compareColumn(t ownedTable, lt catalog.Table, c schema.Column,
 			p.planCollation(t, lt, c, cp, coll.change)
 		}
 	}
+	retyped := slices.ContainsFunc(p.changes[planned:], func(ch change) bool { return ch.changeKind == ChangeAlterType })
+	p.compareColumnSettings(t, lt, c, cp, retyped)
 	p.compareComment(t.desc, c.Name, cp, c.Comment, lc.Comment)
 }
 
@@ -658,6 +693,15 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		switch {
 		case !differs:
+			of, live := ix.Name, name
+			if held != nil {
+				live = held.Name
+			}
+			if of == "" {
+				of = unnamedKeyName(p.engine, t.desc, ix)
+			}
+			p.compareIndexSettings(t, indexChange{t: t, name: ix.Name, desc: &ix, path: ip, leftover: leftover(ix.Name), held: held, live: live}, tp,
+				p.objectSettings(t.desc, lt, schema.SettingOfIndex, of, live, ip))
 		case !p.declaresIndex(tp, ix.Name, ip):
 			p.adopting(ip, what)
 		case plain && keyCollationDrift(ix, li, lt, p.prev.keyCollationsOf(ip)):
@@ -678,9 +722,9 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 			p.planIndex(indexChange{kind: ChangeRebuildIndex, t: t, name: ix.Name, path: ip, why: "the database holds it invalid, left by a failed concurrent build", leftover: leftover(ix.Name)})
 			continue
 		}
+		c := indexChange{t: t, name: ix.Name, path: ip, leftover: leftover(ix.Name), held: held, live: ix.Name}
 		if engineNames[ix.Name] {
-			// Which expression its key holds is not described, so not
-			// compared.
+			p.compareIndexSettings(t, c, tp, p.objectSettings(t.desc, lt, schema.SettingOfIndex, ix.Name, ix.Name, ip))
 			continue
 		}
 		li := liveByName[ix.Name]
@@ -688,7 +732,13 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 			li = keyOf(lt, *held)
 			matched[li.Name] = true
 		}
+		if _, kind := settingsOf(lt.Settings, schema.SettingOfIndex, ix.Name)[schema.SettingKind]; kind && held == nil {
+			// A FULLTEXT or SPATIAL index, whose keys are columns too.
+			p.compareIndexSettings(t, c, tp, p.objectSettings(t.desc, lt, schema.SettingOfIndex, ix.Name, ix.Name, ip))
+			continue
+		}
 		if held == nil && p.keysAreColumns(t, ix.Name, li.Columns) {
+			p.compareColumnKeys(t, lt, li, c, tp)
 			continue
 		}
 		what := "the database's index is on " + cols(li.Columns) + ", with no expression among its keys"
@@ -697,6 +747,11 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 			continue
 		}
 		p.planIndex(indexChange{kind: ChangeReplaceIndex, t: t, name: ix.Name, path: ip, why: what, leftover: leftover(ix.Name), held: held})
+	}
+	for _, name := range exclusions(t.desc) {
+		// The index of an exclusion constraint, which the table's settings
+		// declare (compareExclusions).
+		matched[name] = true
 	}
 	// A UNIQUE constraint is listed as its index, so one retired with
 	// RetireConstraint is found here too.
@@ -791,6 +846,13 @@ func indexPath(table string, ix schema.Index) string {
 		return keyPath(table, ix.Columns)
 	}
 	return table + " index " + quote(ix.Name)
+}
+
+// unnamedKeyName is the name MySQL gives the unnamed key ix of t, which is the
+// one its settings are under.
+func unnamedKeyName(engine string, t schema.Table, ix schema.Index) string {
+	i := slices.IndexFunc(t.Indexes, func(d schema.Index) bool { return d.Name == "" && slices.Equal(d.Columns, ix.Columns) })
+	return namedIndexes(engine, t)[i].Name
 }
 
 // isMySQLKeyName reports whether name is one MySQL gives an unnamed key whose
@@ -936,6 +998,7 @@ func (p *planner) indexDifference(t schema.Table, lt catalog.Table, ix, li schem
 // description written by hand before there was a place for them. A key that
 // names no class has the default one for its type, which the catalogue names
 // and marks. The classes of another method or of other keys are not compared.
+// What else an index is, its storage parameters among them, is settings.go's.
 func factsDifference(ix, li schema.Index) []string {
 	if ix.Method == "" || li.Method == "" {
 		return nil
@@ -1049,6 +1112,7 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 			}
 			continue
 		}
+		p.compareConstraintSettings(ot, lt, constraintChange{t: ot, name: fk.Name, path: fp, fk: &fk}, g.Name)
 		if p.engine == render.DialectSQLite && g.Name != fk.Name && slices.Contains(p.h.renamedFrom[fp], g.Name) {
 			p.needRename(fp, g.Name, nil)
 			continue
@@ -1179,7 +1243,9 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 			}
 		case catalog.PredicateSame:
 		}
-		if notValid[c.Name] {
+		planned := len(p.constraintChanges)
+		p.compareConstraintSettings(ot, lt, constraintChange{t: ot, name: c.Name, path: cp, check: &c}, lc.Name)
+		if notValid[c.Name] && len(p.constraintChanges) == planned {
 			p.planConstraint(constraintChange{kind: ChangeValidateConstraint, t: ot, name: c.Name, path: cp, why: "the database holds it NOT VALID", check: &c})
 		}
 	}

@@ -281,6 +281,10 @@ func (dt *decodedTable) tableField(field, value string) error {
 		dt.t.PrimaryKey, err = decodeList(value)
 	case "primary_key_collations":
 		dt.t.PrimaryKeyCollations, err = decodeList(value)
+	case "setting":
+		var s schema.Setting
+		s, err = decodeSetting(value)
+		dt.t.Settings = append(dt.t.Settings, s)
 	case "renamed_from":
 	default:
 		err = fmt.Errorf("a table field %q", field)

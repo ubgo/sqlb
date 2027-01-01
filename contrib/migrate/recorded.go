@@ -44,6 +44,21 @@ type recordedState struct {
 	// definition wrote it, by the column's path; a column that is not
 	// generated is absent.
 	generated map[string]string
+	// raws is each recorded column's raw type as its definition spelled it,
+	// by the column's path; a column of a portable type is absent.
+	raws map[string]string
+	// comments is each recorded table's and column's comment, by its path;
+	// one that declared none is absent.
+	comments map[string]string
+	// tableDefaults is each recorded table's default charset and collation as
+	// its definition stated them, by its path and the field's word.
+	tableDefaults map[string]string
+	// settings is what each recorded object's definition said of it that has
+	// no field of its own, by the object's path (settingsPath) and the
+	// setting's name, and settingTables the same as the state has it
+	// (settings_state.go).
+	settings      map[string]map[string]string
+	settingTables []recordedSetting
 }
 
 // declares reports whether the recorded state declared the object at path.
@@ -109,7 +124,7 @@ func (r recordedState) renamed(h hints) recordedState {
 		}
 		return path
 	}
-	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults)), checks: make(map[string]string, len(r.checks)), collations: make(map[string]string, len(r.collations)), keyCollations: make(map[string]string, len(r.keyCollations)), generated: make(map[string]string, len(r.generated))}
+	out := recordedState{declared: make(map[string]bool, len(r.declared)), defaults: make(map[string]string, len(r.defaults)), checks: make(map[string]string, len(r.checks)), collations: make(map[string]string, len(r.collations)), keyCollations: make(map[string]string, len(r.keyCollations)), generated: make(map[string]string, len(r.generated)), raws: make(map[string]string, len(r.raws)), comments: make(map[string]string, len(r.comments)), tableDefaults: make(map[string]string, len(r.tableDefaults))}
 	for p := range r.declared {
 		out.declared[move(p)] = true
 	}
@@ -125,6 +140,17 @@ func (r recordedState) renamed(h hints) recordedState {
 	for p, c := range r.keyCollations {
 		out.keyCollations[move(p)] = c
 	}
+	for p, raw := range r.raws {
+		out.raws[move(p)] = raw
+	}
+	for p, c := range r.comments {
+		out.comments[move(p)] = c
+	}
+	for p, d := range r.tableDefaults {
+		i := strings.LastIndexByte(p, ' ')
+		out.tableDefaults[move(p[:i])+p[i:]] = d
+	}
+	r.moveSettings(&out, h, move)
 	for p, expr := range r.generated {
 		p = move(p)
 		table, _, _ := strings.Cut(p, " column ")
@@ -165,7 +191,7 @@ var pathWords = map[string]bool{
 // line: a retired object is one the owner no longer declared. An empty text
 // is no state recorded.
 func parseState(text string) (recordedState, error) {
-	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}, keyCollations: map[string]string{}, generated: map[string]string{}}
+	r := recordedState{declared: map[string]bool{}, defaults: map[string]string{}, checks: map[string]string{}, collations: map[string]string{}, keyCollations: map[string]string{}, generated: map[string]string{}, raws: map[string]string{}, comments: map[string]string{}, tableDefaults: map[string]string{}}
 	if text == "" {
 		return r, nil
 	}
@@ -207,6 +233,30 @@ func parseState(text string) (recordedState, error) {
 			// An index writes its keys' own collations on its collations
 			// line (writeIndex), only when one states one.
 			r.keyCollations[prefixes[len(prefixes)-1]] = value
+		}
+		if path := prefixes[len(prefixes)-1]; field == "raw" || field == "comment" || field == "charset" || field == "collation" && !strings.Contains(path, " column ") {
+			// A column writes its raw type, a table its defaults, and both
+			// a comment (writeColumn, writeTable).
+			text, err := strconv.Unquote(value)
+			if err != nil {
+				return recordedState{}, fmt.Errorf("%w: line %d: a %s that is not quoted: %q", errBadState, i+3, field, value)
+			}
+			switch field {
+			case "raw":
+				r.raws[path] = text
+			case "comment":
+				r.comments[path] = text
+			default:
+				r.tableDefaults[path+" "+field] = text
+			}
+		}
+		if field == "setting" {
+			// Only a table writes setting lines (writeSettings).
+			s, err := decodeSetting(value)
+			if err != nil {
+				return recordedState{}, fmt.Errorf("%w: line %d: %w", errBadState, i+3, err)
+			}
+			r.addSetting(prefixes[len(prefixes)-1], s)
 		}
 		if field == "generated" {
 			// Only a column writes a generated line (writeColumn).

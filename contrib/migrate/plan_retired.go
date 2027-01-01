@@ -61,19 +61,19 @@ func (p *planner) relaxRetired(t ownedTable, lt catalog.Table, lc catalog.Column
 		}
 		p.needRebuild(ChangeDropNotNull, cp, relaxedRetiredWhat, EffectAdditive, nil)
 	case render.DialectMySQL:
-		p.relaxMySQLRetired(t, lc, cp)
+		p.relaxMySQLRetired(t, lt, lc, cp)
 	}
 }
 
 // relaxMySQLRetired makes the retired column lc nullable with MODIFY COLUMN,
 // restating it as the catalogue reads it: its full type, its collation and
-// its comment. MODIFY drops what no definition models, so a column holding
-// any of it (Unmodelled) is reported and left as it is; the restatement
+// its comment. MODIFY drops a setting it does not state, so a column holding
+// one (settings.go) is reported and left as it is; the restatement
 // carries CheckCollation and CheckUnmodelled, which read the column again
 // before the statement, as every restating change does.
-func (p *planner) relaxMySQLRetired(t ownedTable, lc catalog.Column, cp string) {
-	if lc.Unmodelled != "" || lc.ColumnType == "" {
-		p.report(cp, fmt.Sprintf("retired and kept NOT NULL with no default, so an insert that leaves it out fails; not made nullable: MODIFY COLUMN would drop what the catalogue reads of it (%s)", lc.Unmodelled))
+func (p *planner) relaxMySQLRetired(t ownedTable, lt catalog.Table, lc catalog.Column, cp string) {
+	if others := otherColumnSettings(lt, lc, nil); others != "" || lc.ColumnType == "" {
+		p.report(cp, fmt.Sprintf("retired and kept NOT NULL with no default, so an insert that leaves it out fails; not made nullable: MODIFY COLUMN would drop what the catalogue reads of it (%s)", others))
 		return
 	}
 	table := tableRef(t.desc)
@@ -95,6 +95,6 @@ func (p *planner) relaxMySQLRetired(t ownedTable, lc catalog.Column, cp string) 
 	p.changes = append(p.changes, change{
 		owner: p.o.c.Owner, kind: RowChange, changeKind: ChangeDropNotNull, path: cp, table: table.Qualified(p.cfg.Dialect),
 		effect: EffectAdditive, generation: int64(p.o.c.Generation), detail: ChangeDropNotNull.String() + "; " + relaxedRetiredWhat,
-		script: script, rewrites: true, check: checks{collationCheck(key, lc.Name, lc.Collation), unmodelledCheck(key, lc.Name)},
+		script: script, rewrites: true, check: checks{collationCheck(key, lc.Name, lc.Collation), unmodelledCheck(key, lc.Name, nil)},
 	})
 }

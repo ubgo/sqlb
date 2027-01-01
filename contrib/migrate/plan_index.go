@@ -75,6 +75,9 @@ type indexChange struct {
 	// held is the UNIQUE constraint the live object is, nil when it is an
 	// index (plan_keys.go).
 	held *catalog.UniqueConstraint
+	// live is the live index's name, which MySQL gives an unnamed key, for a
+	// change of its settings (settings.go).
+	live string
 }
 
 // planIndex plans one index change, or refuses it: with the reason

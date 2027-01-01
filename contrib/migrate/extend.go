@@ -152,13 +152,15 @@ func describeExtension[D render.Dialect](d D, x TableExtension) (ownedTable, err
 		if len(cd.PrimaryKey) > 0 || len(cd.ForeignKeys) > 0 || len(cd.Checks) > 0 || len(cd.Indexes) > 0 || len(cd.EngineIndexes) > 0 {
 			return ownedTable{}, fmt.Errorf("%w: a column spec declares a key, a foreign key, a check or an index; an extension adds columns and indexes, and its columns' checks through Checks", errExtension)
 		}
-		desc.Columns = cd.Columns
+		desc.Columns, desc.Settings = cd.Columns, extensionSettings(cd)
 	}
 	if len(x.Checks) > 0 {
 		var err error
-		if ct, desc.Checks, err = extensionChecks(d, ct, x); err != nil {
+		var cd schema.Table
+		if ct, cd, err = extensionChecks(d, ct, x); err != nil {
 			return ownedTable{}, err
 		}
+		desc.Checks, desc.Settings = cd.Checks, extensionSettings(cd)
 	}
 	carried := make([]ddl.CarriedIndex[D], 0, len(x.Indexes))
 	for i, ix := range x.Indexes {
@@ -181,6 +183,11 @@ func describeExtension[D render.Dialect](d D, x TableExtension) (ownedTable, err
 		default:
 			desc.Indexes = append(desc.Indexes, id)
 		}
+		script, err := ix.BuildIndex(false)
+		if err != nil {
+			return ownedTable{}, fmt.Errorf("%w: index %q: %w", errExtension, ix.IndexName(), err)
+		}
+		desc.Settings = append(desc.Settings, ddl.ScriptSettings(d, script)...)
 		carried = append(carried, ci)
 	}
 	return ownedTable{def: ct.Index(carried...), desc: desc}, nil
@@ -188,17 +195,17 @@ func describeExtension[D render.Dialect](d D, x TableExtension) (ownedTable, err
 
 // extensionChecks adds x's checks to ct, the extension's CREATE TABLE
 // builder, as the column clauses they are, so the column's ADD COLUMN writes
-// each, and describes them. A nil check, one written for another engine, and
+// each, and describes the table with them. A nil check, one written for another engine, and
 // one on a column the extension does not declare are refused.
-func extensionChecks[D render.Dialect](d D, ct *ddl.CreateTableReady[D], x TableExtension) (*ddl.CreateTableReady[D], []schema.Check, error) {
+func extensionChecks[D render.Dialect](d D, ct *ddl.CreateTableReady[D], x TableExtension) (*ddl.CreateTableReady[D], schema.Table, error) {
 	clauses := make([]ddl.TableClause[D], 0, len(x.Checks))
 	for i, ck := range x.Checks {
 		if isNil(ck) {
-			return nil, nil, fmt.Errorf("%w: check %d is nil", errExtension, i+1)
+			return nil, schema.Table{}, fmt.Errorf("%w: check %d is nil", errExtension, i+1)
 		}
 		cc, ok := ck.(ddl.ColumnClause[D])
 		if !ok {
-			return nil, nil, fmt.Errorf("%w: check %d is a %T, not a check written for %s", errExtension, i+1, ck, render.DialectName(d))
+			return nil, schema.Table{}, fmt.Errorf("%w: check %d is a %T, not a check written for %s", errExtension, i+1, ck, render.DialectName(d))
 		}
 		t := ck.Target()
 		if t == nil || !slices.ContainsFunc(x.Columns, func(c ddl.ColumnSpec) bool { return c.ColumnName() == t.Name() }) {
@@ -206,16 +213,24 @@ func extensionChecks[D render.Dialect](d D, ct *ddl.CreateTableReady[D], x Table
 			if t != nil {
 				name = t.Name()
 			}
-			return nil, nil, fmt.Errorf("%w: check %d is on column %q, which the extension does not declare; an extension checks its own columns", errExtension, i+1, name)
+			return nil, schema.Table{}, fmt.Errorf("%w: check %d is on column %q, which the extension does not declare; an extension checks its own columns", errExtension, i+1, name)
 		}
 		clauses = append(clauses, cc)
 	}
 	ct = ct.Clause(clauses...)
 	cd, err := ct.Describe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", errExtension, err)
+		return nil, schema.Table{}, fmt.Errorf("%w: %w", errExtension, err)
 	}
-	return ct, cd.Checks, nil
+	return ct, cd, nil
+}
+
+// extensionSettings is the settings cd, the extension's columns as a table of
+// their own, has of its objects: the table's are its owner's.
+func extensionSettings(cd schema.Table) []schema.Setting {
+	return slices.DeleteFunc(cd.Settings, func(s schema.Setting) bool {
+		return s.Of == schema.SettingOfTable || s.Of == schema.SettingOfPrimaryKey
+	})
 }
 
 // extensionDescriptions describes every extension of c for d's engine, in
@@ -380,7 +395,7 @@ func (cl claims) view(o owned, live catalog.Snapshot) catalog.Snapshot {
 			mine, _ := tc.ownedBy(kind, name, o.label)
 			return mine
 		})
-		lt.Comment, lt.PrimaryKey, lt.PrimaryKeyName = "", nil, ""
+		lt.Comment, lt.PrimaryKey, lt.PrimaryKeyName, lt.SettingsUnread = "", nil, "", ""
 		lt.ForeignKeys, lt.Dependents = nil, nil
 		out.Tables[key] = lt
 	}
@@ -397,6 +412,7 @@ func keepObjects(lt catalog.Table, keep func(kind, name string) bool) catalog.Ta
 	lt.UniqueConstraints = slices.DeleteFunc(slices.Clone(lt.UniqueConstraints), func(u catalog.UniqueConstraint) bool { return !keep("index", u.Name) })
 	lt.EngineIndexes = slices.DeleteFunc(slices.Clone(lt.EngineIndexes), func(ix schema.EngineIndexRef) bool { return !keep("index", ix.Name) })
 	lt.InvalidIndexes = slices.DeleteFunc(slices.Clone(lt.InvalidIndexes), func(ix catalog.InvalidIndex) bool { return !keep("index", ix.Name) })
+	lt.Settings = keepSettings(lt, keep)
 	return lt
 }
 

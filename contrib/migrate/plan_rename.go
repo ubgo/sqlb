@@ -184,6 +184,7 @@ func (p *planner) renameTable(t ownedTable, after map[string]catalog.Table) {
 			})
 			renameColumnIn(&lt, from, c)
 			renameColumnInTexts(&lt, from, p.cfg.Dialect.QuoteIdent(c))
+			renameColumnInSettings(lt.Settings, from, c, p.cfg.Dialect.QuoteIdent(c))
 		}
 	}
 	hasIndex := func(n string) bool {
@@ -411,6 +412,7 @@ func cloneTable(lt catalog.Table) catalog.Table {
 	}
 	lt.Checks = slices.Clone(lt.Checks)
 	lt.NotValid = slices.Clone(lt.NotValid)
+	lt.Settings = slices.Clone(lt.Settings)
 	return lt
 }
 
@@ -465,6 +467,7 @@ func renameColumnInTexts(lt *catalog.Table, from, to string) {
 // renameIndexIn renames index from to to in lt, a clone, in whichever list
 // holds it, with the Postgres UNIQUE constraint it is of, whose name it has.
 func renameIndexIn(lt *catalog.Table, from, to string) {
+	renameObjectInSettings(lt.Settings, from, to, schema.SettingOfIndex)
 	for i := range lt.Indexes {
 		if lt.Indexes[i].Name == from {
 			lt.Indexes[i].Name = to
@@ -490,6 +493,7 @@ func renameIndexIn(lt *catalog.Table, from, to string) {
 // renameConstraintIn renames constraint from to to in lt, a clone: a
 // foreign key or a check, and its NotValid entry.
 func renameConstraintIn(lt *catalog.Table, from, to string) {
+	renameObjectInSettings(lt.Settings, from, to, schema.SettingOfConstraint)
 	for i := range lt.ForeignKeys {
 		if lt.ForeignKeys[i].Name == from {
 			lt.ForeignKeys[i].Name = to

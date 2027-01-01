@@ -469,10 +469,7 @@ func (f *foldedSource) rename(op Op) {
 	}
 	ft.objects = slices.Clone(ft.objects)
 	if word == "column" {
-		quoted := `"` + strings.ReplaceAll(to, `"`, `""`) + `"`
-		if f.engine == render.DialectMySQL {
-			quoted = "`" + strings.ReplaceAll(to, "`", "``") + "`"
-		}
+		quoted := quotedIn(f.engine, to)
 		ft.base.PrimaryKey = slices.Clone(ft.base.PrimaryKey)
 		renamed(ft.base.PrimaryKey, from, to)
 		for i := range ft.objects {
@@ -645,6 +642,7 @@ func (f *foldedSource) catalogue() map[string]catalog.Table {
 		}))
 	}
 	for key, lt := range out {
+		lt.Settings = f.settingsOf(key, lt)
 		out[key] = f.withConstraints(lt)
 	}
 	addDependents(f.engine, out)

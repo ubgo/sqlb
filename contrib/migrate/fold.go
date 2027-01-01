@@ -46,6 +46,8 @@ type State struct {
 	uniques map[string]bool
 	// built is foldedSource.built.
 	built map[string]schema.Index
+	// said and byHand are foldedSource's.
+	said, byHand saidSettings
 }
 
 // FoldedOwner is one owner as the files leave it.
@@ -74,7 +76,7 @@ type FoldedOwner struct {
 func Fold(dir Directory) (State, error) {
 	f := &foldedSource{
 		engine: string(dir.Engine), defaultSchema: defaultSchemas[string(dir.Engine)],
-		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: map[string]foldedTable{}, uniques: map[string]bool{}, built: map[string]schema.Index{},
+		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: map[string]foldedTable{}, uniques: map[string]bool{}, built: map[string]schema.Index{}, said: saidSettings{}, byHand: saidSettings{},
 	}
 	for _, file := range dir.Files {
 		for i, op := range file.Ops {
@@ -83,7 +85,7 @@ func Fold(dir Directory) (State, error) {
 			}
 		}
 	}
-	st := State{Files: len(dir.Files), rows: f.rows, history: f.history, tables: f.tables, uniques: f.uniques, built: f.built}
+	st := State{Files: len(dir.Files), rows: f.rows, history: f.history, tables: f.tables, uniques: f.uniques, built: f.built, said: f.said, byHand: f.byHand}
 	for _, owner := range sortedKeys(f.states) {
 		s, o := f.states[owner], f.owned[owner]
 		st.Owners = append(st.Owners, FoldedOwner{Owner: owner, Generation: int(s.generation), Tables: o.tables, Extends: o.extends, Encoding: s.text, enums: o.enums, hints: o.hints})
@@ -159,6 +161,10 @@ type foldedSource struct {
 	// built is what the statements since an index's last state op made it
 	// beside its keys, by schema and name (fold_index_facts.go).
 	built map[string]schema.Index
+	// said is what the files say of every table's objects that no field of
+	// schema's types holds, and byHand the part of it a hand-written
+	// migration said (fold_settings.go).
+	said, byHand saidSettings
 	// claims is what the run's contributions say of each path, which decides
 	// whether an object nobody declares any more counts as there.
 	claims foldedClaims
@@ -206,7 +212,7 @@ func newFoldedSource(cfg Config, st State, owners []owned) *foldedSource {
 	engine := render.DialectName(cfg.Dialect)
 	f := &foldedSource{
 		engine: engine, defaultSchema: defaultSchemas[engine], rows: slices.Clone(st.rows),
-		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: maps.Clone(st.tables), uniques: maps.Clone(st.uniques), built: maps.Clone(st.built),
+		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: maps.Clone(st.tables), uniques: maps.Clone(st.uniques), built: maps.Clone(st.built), said: st.said.clone(), byHand: st.byHand.clone(),
 		claims: foldedClaimsOf(owners), extensions: map[string]catalog.Extension{},
 	}
 	for owner, h := range st.history {
@@ -246,6 +252,7 @@ func (f *foldedSource) add(op Op) error {
 	f.seq++
 	f.rows = recordRow(f.rows, rowOf(op, f.seq))
 	f.noteUniques(op.SQL)
+	f.noteSettings(op.SQL, op.Row != RowChange)
 	if op.Rebuild != nil {
 		for _, path := range op.Rebuild.Drops {
 			f.drop(path)
@@ -270,6 +277,7 @@ func (f *foldedSource) add(op Op) error {
 			doubt = doubtMigrated
 		}
 		f.settle(op.Owner, next, h, doubt)
+		f.settleSettings(o, next, false)
 		f.owned[op.Owner] = next
 		for _, r := range o.relaxing {
 			f.relax(r, h.retired)
@@ -353,8 +361,10 @@ func (f *foldedSource) readLegacy(context.Context, []LegacyLedger) ([]legacySour
 // what an engine reprinted, so two that differ are two definitions. A
 // default's rewrite is not measured (V10).
 func (f *foldedSource) canonicalise(_ context.Context, o owned, live catalog.Snapshot) (canonical, error) {
-	out := canonical{predicates: map[predicatePair]predicateVerdict{}}
-	comparePredicates(out, func(t schema.Table, declared, folded string) (catalog.PredicateMatch, string) {
+	out := canonical{predicates: map[predicatePair]predicateVerdict{}, folded: true, byHand: func(t schema.Table, s schema.Setting) bool {
+		return f.setByHand(f.key(t.Schema, t.Name), saidObject{s.Of, s.Object}, s.Name)
+	}}
+	comparePredicates(out, f.engine, func(t schema.Table, declared, folded string) (catalog.PredicateMatch, string) {
 		if m, _ := catalog.PredicatesByText(t, declared, folded); m == catalog.PredicateSame {
 			return m, ""
 		}

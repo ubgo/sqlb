@@ -36,7 +36,7 @@ import (
 // The pinned checksums. checksumFrozen may never change.
 const (
 	checksumFrozen  = "d1:d5cf583559b290991f3b46f09c7519567e5d55b1799eb46a97f80bdf4a813e4c"
-	checksumFull    = "d1:c4cb56349c143c744b518a066afee6e74cae2f4eddf10fb8fadd7b955dbedb99"
+	checksumFull    = "d1:168ab577f167be9d714ef61552e2e5fdf63778585fffcf5674de7dae760f56bd"
 	checksumMinimal = "d1:a21c07a4ede6042b99395977c501cf7cbc2e43d0dd0569bc258ec0e821edf4a0"
 )
 
@@ -109,7 +109,8 @@ func frozenDefinition() []schema.Table {
 // then a unique index that counts NULL as a value (NULLS NOT DISTINCT);
 // then a collation qualified by its schema, which the state records so a
 // versioned plan can tell a respelling from a change; then an index's method,
-// included columns and operator classes.
+// included columns and operator classes; then the settings of a table and its
+// objects.
 func fullDefinition() []schema.Table {
 	tables := frozenDefinition()
 	for i := range tables {
@@ -125,6 +126,14 @@ func fullDefinition() []schema.Table {
 			t.Indexes[0].Collations = []string{"", "NOCASE"}
 			t.Indexes[0].Method, t.Indexes[0].Include = "gist", []string{"flags"}
 			t.Indexes[0].OpClasses = []schema.OpClass{{}, {Name: "gist_trgm_ops"}}
+			t.Settings = []schema.Setting{
+				{Of: schema.SettingOfIndex, Object: "widgets_name_trgm", Name: schema.SettingKey + " 1", Value: `lower("name")`},
+				{Of: schema.SettingOfColumn, Object: "flags", Name: schema.SettingStorage, Value: "EXTERNAL"},
+				{Name: schema.SettingPersistence, Value: "UNLOGGED"},
+				{Of: schema.SettingOfPrimaryKey, Name: schema.SettingStorageParameter + " fillfactor", Value: "70"},
+				// What an object that states none has is written by none.
+				{Name: schema.SettingAccessMethod, Value: "heap", Default: true},
+			}
 		case "audit":
 			setColumn(t, "n", func(c *schema.Column) { c.Identity = schema.IdentityByDefault })
 			setColumn(t, "score", func(c *schema.Column) { c.Generated = schema.Generated{Expr: `("n" * 2)`, Stored: true} })
@@ -214,6 +223,7 @@ func TestCanonicalEncoding_IsTheSameInAnyDeclarationOrder(t *testing.T) {
 			shuffle(r, tables[i].ForeignKeys)
 			shuffle(r, tables[i].Checks)
 			shuffle(r, tables[i].EngineIndexes)
+			shuffle(r, tables[i].Settings)
 		}
 		if got := mustEncode(t, postgres.Dialect{}, tables); got != want {
 			t.Fatalf("run %d: the encoding depends on declaration order\n--- got\n%s--- want\n%s", run, got, want)
@@ -252,7 +262,14 @@ var canonicalFields = map[reflect.Type]map[string]canonicalField{
 		"Collation":            {how: "line", wire: "collation"},
 		"Checks":               {how: "line", wire: "check"},
 		"EngineIndexes":        {how: "line", wire: "engine_index"},
-		"Settings":             {how: "skipped", reason: "contrib/migrate compares no setting yet"},
+		"Settings":             {how: "line", wire: "setting"},
+	},
+	reflect.TypeFor[schema.Setting](): {
+		"Of":      {how: "value"},
+		"Object":  {how: "value"},
+		"Name":    {how: "value"},
+		"Value":   {how: "value"},
+		"Default": {how: "value"},
 	},
 	reflect.TypeFor[schema.Column](): {
 		"Name":            {how: "path"},
@@ -607,10 +624,6 @@ func setProbe(t *testing.T) func(reflect.Value) {
 		case reflect.Bool:
 			v.SetBool(true)
 		case reflect.Slice:
-			if v.Type().Elem().Kind() == reflect.Struct {
-				v.Set(reflect.MakeSlice(v.Type(), 1, 1))
-				return
-			}
 			if v.Type().Elem().Kind() != reflect.String {
 				t.Fatalf("no probe value for a slice of %s field; add one", v.Type().Elem().Kind())
 			}

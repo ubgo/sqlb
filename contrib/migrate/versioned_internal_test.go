@@ -103,7 +103,7 @@ func everyFieldFile() File {
 			Checks: []DataCheck{{
 				Kind: CheckOrphans, Table: `"w"`, Name: "fk", Column: `"c"`, Columns: []string{"a"}, Where: "a > 0", Expr: "a <> b",
 				RefTable: "public.v", RefColumns: []string{"id"}, Key: []string{"id"}, Spelling: "integer", Affinity: "INTEGER", Collation: "C", From: "POSIX",
-				Collations: []string{"und-ci"}, Exprs: []string{"lower(a)"}, NullsNotDistinct: true,
+				Collations: []string{"und-ci"}, Exprs: []string{"lower(a)"}, NullsNotDistinct: true, Settings: []string{"on update"},
 			}},
 			Rebuild: &Rebuild{Table: "w", DeclaredIndexes: []string{"w_by_a"}, Loses: []string{"old"}, Drops: []string{`table "w" foreign_key "w_v"`},
 				Adds: []RebuildColumn{{Name: "stage", Definition: "text", Default: "'draft'"}}},
@@ -180,7 +180,7 @@ func TestFileHash_CoversEveryField(t *testing.T) {
 
 // TestFileHash_UnchangedWithoutACollation pins the hash of the every-field
 // file with no DataCheck.Collation, DataCheck.From, DataCheck.Collations,
-// DataCheck.NullsNotDistinct or DataCheck.Exprs, no Rebuild.Adds or Rebuild.Drops
+// DataCheck.NullsNotDistinct, DataCheck.Exprs or DataCheck.Settings, no Rebuild.Adds or Rebuild.Drops
 // and no Op.LeavesTables or Op.Drops to the one it had
 // before any of them existed, so every file written by an earlier release still matches
 // the hash its ledger row was recorded under (V6: a changed hash is
@@ -188,7 +188,7 @@ func TestFileHash_CoversEveryField(t *testing.T) {
 func TestFileHash_UnchangedWithoutACollation(t *testing.T) {
 	f := everyFieldFile()
 	f.Ops[0].Checks[0].Collation, f.Ops[0].Checks[0].From, f.Ops[0].Checks[0].Collations = "", "", nil
-	f.Ops[0].Checks[0].NullsNotDistinct, f.Ops[0].Checks[0].Exprs = false, nil
+	f.Ops[0].Checks[0].NullsNotDistinct, f.Ops[0].Checks[0].Exprs, f.Ops[0].Checks[0].Settings = false, nil, nil
 	f.Ops[0].Rebuild.Adds, f.Ops[0].Rebuild.Drops = nil, nil
 	f.Ops[0].LeavesTables, f.Ops[0].Drops = false, nil
 	const before = "h1:2bd53bff924fdc6f80fbc4f435e04225f53af95b88a5044bfcb98addb41ab625"

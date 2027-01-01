@@ -146,6 +146,17 @@ const (
 	// reads values it does not expect; no value is lost, each is computed
 	// again.
 	ChangeAlterGenerated
+	// ChangeAlterSetting changes what a table, a column, an index or a
+	// constraint is beside its definition's own fields (schema.Setting), to
+	// what the definition states now: on Postgres ALTER TABLE and ALTER INDEX
+	// ... SET and RESET of a storage parameter, ALTER COLUMN ... SET STORAGE
+	// and SET COMPRESSION, ALTER CONSTRAINT of a foreign key's deferral; on
+	// MySQL MODIFY COLUMN, ALTER INDEX ... INVISIBLE and ALTER CHECK ...
+	// ENFORCED; on SQLite the rebuild, for STRICT, WITHOUT ROWID,
+	// AUTOINCREMENT, ON CONFLICT and a foreign key's deferral. An index whose
+	// setting no statement changes in place is a ChangeReplaceIndex, and what
+	// no plan changes is refused or reported, never passed over.
+	ChangeAlterSetting
 )
 
 // changeKindNames is each kind's name as a plan, a refusal and a ledger row's
@@ -181,6 +192,7 @@ var changeKindNames = map[ChangeKind]string{
 	ChangeMoveTable:          "move table",
 	ChangeAlterCollation:     "alter collation",
 	ChangeAlterGenerated:     "alter generated",
+	ChangeAlterSetting:       "alter setting",
 }
 
 // String is the kind's name, "add column". The zero value is "authored": it is
@@ -258,6 +270,7 @@ var changeClasses = map[ChangeKind]changeClass{
 	ChangeMoveTable:          classSafe,
 	ChangeAlterCollation:     classDataChecked,
 	ChangeAlterGenerated:     classSafe,
+	ChangeAlterSetting:       classSafe,
 }
 
 // support is what one engine does with one kind of change.
@@ -338,6 +351,7 @@ var changeEngines = map[ChangeKind]engineSupport{
 	ChangeMoveTable:          {supportRuns, supportRuns, supportRuns},
 	ChangeAlterCollation:     {supportRuns, supportRuns, supportRuns},
 	ChangeAlterGenerated:     {supportRuns, supportRuns, supportRuns},
+	ChangeAlterSetting:       {supportRuns, supportRuns, supportRuns},
 }
 
 // ErrNotInPhase1 is something a run on SQLite or MySQL does not make there:
