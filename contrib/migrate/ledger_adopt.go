@@ -129,6 +129,12 @@ func (l Ledger) AdoptPreparedDB(ctx context.Context, db *sql.DB, prepare Prepare
 
 // adopt is Adopt and AdoptPrepared: Adopt's ran is a prepare that returns it.
 func (l Ledger) adopt(ctx context.Context, conn *sql.Conn, prepare PrepareRan, ms []Migration) (adopted []string, err error) {
+	if err := validate(ms); err != nil {
+		return nil, err
+	}
+	if l, err = l.at(ctx, conn); err != nil {
+		return nil, err
+	}
 	if tl, ok := l.lock.(TxLocker); ok {
 		return l.adoptTx(ctx, conn, tl, prepare, ms)
 	}

@@ -293,7 +293,7 @@ func (l Ledger) lastState(ctx context.Context, q execQuerier, owner string) (tex
 	}
 	d := l.dialect
 	query := "SELECT " + d.QuoteIdent(colGeneration) + ", " + d.QuoteIdent(colState) +
-		" FROM " + l.table.Qualified(d) +
+		" FROM " + l.relation().Qualified(d) +
 		" WHERE " + d.QuoteIdent(colOwner) + " = " + d.Placeholder(1) + " AND " + d.QuoteIdent(colKind) + " = " + d.Placeholder(2) +
 		" ORDER BY " + d.QuoteIdent(colSeq) + " DESC LIMIT 1"
 	var gen sql.NullInt64
@@ -334,7 +334,7 @@ func (l Ledger) ownerStates(ctx context.Context, q execQuerier, owner string) ([
 	}
 	d := l.dialect
 	query := "SELECT " + d.QuoteIdent(colGeneration) + ", " + d.QuoteIdent(colState) +
-		" FROM " + l.table.Qualified(d) +
+		" FROM " + l.relation().Qualified(d) +
 		" WHERE " + d.QuoteIdent(colOwner) + " = " + d.Placeholder(1) + " AND " + d.QuoteIdent(colKind) + " = " + d.Placeholder(2) +
 		" ORDER BY " + d.QuoteIdent(colSeq)
 	rows, err := q.QueryContext(ctx, query, owner, string(RowState))

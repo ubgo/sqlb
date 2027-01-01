@@ -260,7 +260,7 @@ func (l Ledger) recordMadeBaseline(ctx context.Context, tx txn, c completing, at
 		quoted[i] = d.QuoteIdent(col)
 		marks[i] = d.Placeholder(i + 1)
 	}
-	_, err := tx.ExecContext(ctx, "INSERT INTO "+l.table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
+	_, err := tx.ExecContext(ctx, "INSERT INTO "+l.relation().Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
 		c.f.Owner, c.m.Name, Checksum(c.m.Script), at.UTC().Format(appliedAtLayout), seq, string(RowBaseline), madeByDefinitions, nullable(appliedBy))
 	if err != nil {
 		return fmt.Errorf("migrate: recording %s/%s in the ledger %s: %w", c.f.Owner, c.m.Name, l.label(), err)

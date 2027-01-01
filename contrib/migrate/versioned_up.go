@@ -98,7 +98,7 @@ func (r runner) recordFile(ctx context.Context, q execQuerier, p fileProgress, s
 		marks[i] = d.Placeholder(i + 1)
 	}
 	_, err := q.ExecContext(ctx,
-		"INSERT INTO "+r.ledger.table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
+		"INSERT INTO "+r.ledger.relation().Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
 		appOwner, name, p.hash, r.ledger.now().UTC().Format(appliedAtLayout), seq, string(RowFile), p.detail(), nullable(r.appliedBy))
 	if err != nil {
 		return fmt.Errorf("recording %s in the ledger: %w", name, err)
@@ -372,6 +372,7 @@ func (s *session) up(ctx context.Context, dir Directory, opt UpOptions, res *UpR
 		return err
 	}
 	seen := map[string]bool{}
+	again := s.runner.replans()
 	for {
 		rows, err := s.ledger.applied(ctx, s.conn)
 		if err != nil {
@@ -404,6 +405,9 @@ func (s *session) up(ctx context.Context, dir Directory, opt UpOptions, res *UpR
 			return fmt.Errorf("migrate: %s operation %d: %w", f.base(), p.from+1, err)
 		}
 		if out == replan {
+			if err := again.count(fingerprintOf(rows), c); err != nil {
+				return err
+			}
 			continue
 		}
 		if !seen[f.Version] {

@@ -17,6 +17,9 @@ table "widgets" column "parent_id" nullable true
 table "widgets" index "widgets_parent_name_key" columns ["parent_id" "name"]
 table "widgets" index "widgets_parent_name_key" unique true
 table "widgets" index "widgets_parent_name_key" collations ["" "NOCASE"]
+table "widgets" index "widgets_parent_name_key" method "gist"
+table "widgets" index "widgets_parent_name_key" include ["flags"]
+table "widgets" index "widgets_parent_name_key" operator_classes ["" "gist_trgm_ops"]
 table "widgets" foreign_key #1 columns ["id" "name"]
 table "widgets" foreign_key #1 ref_table "app.catalogue"
 table "widgets" foreign_key #1 ref_columns ["widget_id" "label"]

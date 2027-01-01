@@ -52,7 +52,8 @@ func sqlUnquoted(name string) string {
 }
 
 // noteUniques records what the statements of script make of every unique key
-// they name: a constraint or an index.
+// they name, a constraint or an index, and on Postgres of every index, what it
+// is beside its keys (noteFacts).
 func (f *foldedSource) noteUniques(script ddl.Script) {
 	if !sharesNamespace(f.engine) {
 		return
@@ -68,23 +69,39 @@ func (f *foldedSource) noteUniques(script ddl.Script) {
 		if m := sqlOnTable.FindStringSubmatch(text); m != nil {
 			on = sqlUnquoted(m[1])
 		}
-		for _, m := range sqlConstraint.FindAllStringSubmatch(text, -1) {
-			f.setUnique(on, sqlUnquoted(m[1]), true)
+		for _, at := range sqlConstraint.FindAllStringSubmatchIndex(text, -1) {
+			name := sqlUnquoted(text[at[2]:at[3]])
+			f.setUnique(on, name, true)
+			f.noteFacts(on, name, text[at[1]:])
 		}
 		for _, m := range sqlRenamed.FindAllStringSubmatch(text, -1) {
 			f.renameUnique(on, sqlUnquoted(m[1]), sqlUnquoted(m[2]))
 		}
-		for _, m := range sqlIndex.FindAllStringSubmatch(text, -1) {
+		for _, at := range sqlIndex.FindAllStringSubmatchIndex(text, -1) {
+			m := submatches(text, at)
 			sch := sqlUnquoted(m[3])
 			if m[1] != "" {
 				sch = sqlUnquoted(m[1])
 			}
 			f.setUnique(sch, sqlUnquoted(m[2]), false)
+			f.noteFacts(sch, sqlUnquoted(m[2]), text[at[1]:])
 		}
 		for _, m := range sqlIndexRenamed.FindAllStringSubmatch(text, -1) {
 			f.renameUnique(sqlUnquoted(m[1]), sqlUnquoted(m[2]), sqlUnquoted(m[3]))
 		}
 	}
+}
+
+// submatches is the groups of a match in text, empty for one it has none of,
+// from where FindAllStringSubmatchIndex found them.
+func submatches(text string, at []int) []string {
+	out := make([]string, len(at)/2)
+	for i := range out {
+		if at[2*i] >= 0 {
+			out[i] = text[at[2*i]:at[2*i+1]]
+		}
+	}
+	return out
 }
 
 // setUnique records that the key named name in schema sch is a UNIQUE
@@ -103,6 +120,10 @@ func (f *foldedSource) renameUnique(sch, from, to string) {
 	was := f.uniques[f.uniqueKey(sch, from)]
 	f.setUnique(sch, from, false)
 	f.setUnique(sch, to, was)
+	if ix, ok := f.built[f.uniqueKey(sch, from)]; ok {
+		delete(f.built, f.uniqueKey(sch, from))
+		f.built[f.uniqueKey(sch, to)] = ix
+	}
 }
 
 // uniqueKey is where uniques holds the key named name of schema sch.

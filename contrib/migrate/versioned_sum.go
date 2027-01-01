@@ -54,6 +54,14 @@ func (f File) Hash() string {
 		line(" detail", quote(op.Detail))
 		line(" rewrites", strconv.FormatBool(op.Rewrites))
 		line(" name", quote(op.Name))
+		// LeavesTables and Drops came after the first files were written, so
+		// an operation with neither keeps the hash it was recorded under.
+		if op.LeavesTables {
+			line(" leaves_tables", "true")
+		}
+		if len(op.Drops) > 0 {
+			line(" drops", listText(op.Drops))
+		}
 		line(" version", strconv.Itoa(op.Version))
 		line(" replaces", strconv.FormatBool(op.Replaces))
 		line(" done_by", quote(op.DoneBy))
@@ -101,8 +109,11 @@ func (f File) Hash() string {
 			line(" rebuild", quote(r.Table))
 			line("  declared_indexes", listText(r.DeclaredIndexes))
 			line("  loses", listText(r.Loses))
-			// Adds came after the first files were written, so a file with
+			// Drops and Adds came after the first files were written, so a file with
 			// none keeps the hash it was recorded under.
+			if len(r.Drops) > 0 {
+				line("  drops", listText(r.Drops))
+			}
 			for _, c := range r.Adds {
 				line("  adds", listText([]string{c.Name, c.Definition, c.Default}))
 			}

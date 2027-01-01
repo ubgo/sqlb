@@ -86,6 +86,14 @@ type Op struct {
 	Rewrites bool
 	// Name is a migration's, statement's, step's or extension's own name.
 	Name string
+	// LeavesTables is true for a hand-written migration that says it makes
+	// and changes nothing the definitions declare (Migration.OnlyDrops) but
+	// for dropping the constraints in Drops, by path. The folded directory
+	// then reads those as gone and the rest as it was, where it takes any
+	// other migration to have made its owner's definitions. Running the
+	// operation reads neither.
+	LeavesTables bool
+	Drops        []string
 	// Version is a step's version.
 	Version int
 	// Replaces is true for a row that exists and is updated, never inserted:
@@ -127,6 +135,11 @@ type Rebuild struct {
 	// Loses are the columns the rebuild drops on purpose; losing any other
 	// rolls it back.
 	Loses []string
+	// Drops are the paths of the retired foreign keys the rebuild leaves
+	// out beside the operation's own Object: no rebuild can keep one, so the
+	// first of its table drops them. The folded directory reads them as
+	// gone, and Lint reports each.
+	Drops []string
 	// Adds are the columns the rebuild adds, set when one of the
 	// operation's Checks reads the table's rows, which it then reads with
 	// these columns in place. Empty in a file written before the field
@@ -223,11 +236,11 @@ func (dir Directory) valid(d render.Dialect) error {
 func opOf(c change) Op {
 	op := Op{
 		Owner: c.owner, Row: c.kind, Kind: c.changeKind, Object: c.path, Table: c.table, Effect: c.effect,
-		Generation: int(c.generation), Detail: c.detail, Rewrites: c.rewrites, Name: c.name, Version: c.version,
+		Generation: int(c.generation), Detail: c.detail, Rewrites: c.rewrites, Name: c.name, LeavesTables: c.leavesTables, Drops: c.drops, Version: c.version,
 		Replaces: c.replaces, DoneBy: c.doneBy, Text: c.text, Rows: c.rows, CheckViews: c.checkViews, SQL: c.script, Checks: c.check, State: c.state,
 	}
 	if c.rebuild != nil {
-		op.Rebuild = &Rebuild{Table: c.rebuild.table, DeclaredIndexes: c.rebuild.declaredIndexes, Loses: c.rebuild.loses, Adds: c.rebuild.adds}
+		op.Rebuild = &Rebuild{Table: c.rebuild.table, DeclaredIndexes: c.rebuild.declaredIndexes, Loses: c.rebuild.loses, Drops: c.rebuild.drops, Adds: c.rebuild.adds}
 	}
 	return op
 }
@@ -277,11 +290,11 @@ func (op Op) change(cfg Config, owners []owned) (change, error) {
 func (op Op) planned() change {
 	c := change{
 		owner: op.Owner, kind: op.Row, changeKind: op.Kind, path: op.Object, table: op.Table, effect: op.Effect,
-		generation: int64(op.Generation), detail: op.Detail, rewrites: op.Rewrites, name: op.Name, version: op.Version,
+		generation: int64(op.Generation), detail: op.Detail, rewrites: op.Rewrites, name: op.Name, leavesTables: op.LeavesTables, drops: op.Drops, version: op.Version,
 		replaces: op.Replaces, doneBy: op.DoneBy, text: op.Text, rows: op.Rows, checkViews: op.CheckViews, script: op.SQL, check: op.Checks, state: op.State,
 	}
 	if op.Rebuild != nil {
-		c.rebuild = &rebuildSpec{table: op.Rebuild.Table, declaredIndexes: op.Rebuild.DeclaredIndexes, loses: op.Rebuild.Loses, adds: op.Rebuild.Adds}
+		c.rebuild = &rebuildSpec{table: op.Rebuild.Table, declaredIndexes: op.Rebuild.DeclaredIndexes, loses: op.Rebuild.Loses, drops: op.Rebuild.Drops, adds: op.Rebuild.Adds}
 	}
 	return c
 }

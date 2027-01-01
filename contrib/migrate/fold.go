@@ -44,6 +44,8 @@ type State struct {
 	// uniques is every unique key the files made as a UNIQUE constraint
 	// (fold_uniques.go).
 	uniques map[string]bool
+	// built is foldedSource.built.
+	built map[string]schema.Index
 }
 
 // FoldedOwner is one owner as the files leave it.
@@ -72,7 +74,7 @@ type FoldedOwner struct {
 func Fold(dir Directory) (State, error) {
 	f := &foldedSource{
 		engine: string(dir.Engine), defaultSchema: defaultSchemas[string(dir.Engine)],
-		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: map[string]foldedTable{}, uniques: map[string]bool{},
+		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: map[string]foldedTable{}, uniques: map[string]bool{}, built: map[string]schema.Index{},
 	}
 	for _, file := range dir.Files {
 		for i, op := range file.Ops {
@@ -81,7 +83,7 @@ func Fold(dir Directory) (State, error) {
 			}
 		}
 	}
-	st := State{Files: len(dir.Files), rows: f.rows, history: f.history, tables: f.tables, uniques: f.uniques}
+	st := State{Files: len(dir.Files), rows: f.rows, history: f.history, tables: f.tables, uniques: f.uniques, built: f.built}
 	for _, owner := range sortedKeys(f.states) {
 		s, o := f.states[owner], f.owned[owner]
 		st.Owners = append(st.Owners, FoldedOwner{Owner: owner, Generation: int(s.generation), Tables: o.tables, Extends: o.extends, Encoding: s.text, enums: o.enums, hints: o.hints})
@@ -154,6 +156,9 @@ type foldedSource struct {
 	// uniques is every unique key the files made as a UNIQUE constraint, by
 	// schema and name (fold_uniques.go).
 	uniques map[string]bool
+	// built is what the statements since an index's last state op made it
+	// beside its keys, by schema and name (fold_index_facts.go).
+	built map[string]schema.Index
 	// claims is what the run's contributions say of each path, which decides
 	// whether an object nobody declares any more counts as there.
 	claims foldedClaims
@@ -175,7 +180,8 @@ type ownedState struct {
 	enums           []schema.Enum
 	hints           stateHints
 	// migrated is true once a hand-written migration of the owner ran since
-	// its last state op, whose effect is the definitions of the next (V4).
+	// its last state op, whose effect is the definitions of the next (V4);
+	// one that leaves the tables (Op.LeavesTables) is not counted.
 	migrated bool
 	// relaxing are the changes since the last state op that make a column
 	// nullable or rebuild a table (relax): a column the next state op
@@ -200,7 +206,7 @@ func newFoldedSource(cfg Config, st State, owners []owned) *foldedSource {
 	engine := render.DialectName(cfg.Dialect)
 	f := &foldedSource{
 		engine: engine, defaultSchema: defaultSchemas[engine], rows: slices.Clone(st.rows),
-		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: maps.Clone(st.tables), uniques: maps.Clone(st.uniques),
+		states: map[string]foldedState{}, history: map[string][]stateRecord{}, owned: map[string]ownedState{}, tables: maps.Clone(st.tables), uniques: maps.Clone(st.uniques), built: maps.Clone(st.built),
 		claims: foldedClaimsOf(owners), extensions: map[string]catalog.Extension{},
 	}
 	for owner, h := range st.history {
@@ -240,6 +246,11 @@ func (f *foldedSource) add(op Op) error {
 	f.seq++
 	f.rows = recordRow(f.rows, rowOf(op, f.seq))
 	f.noteUniques(op.SQL)
+	if op.Rebuild != nil {
+		for _, path := range op.Rebuild.Drops {
+			f.drop(path)
+		}
+	}
 	o := f.owned[op.Owner]
 	switch {
 	case op.Row == RowState:
@@ -263,12 +274,16 @@ func (f *foldedSource) add(op Op) error {
 		for _, r := range o.relaxing {
 			f.relax(r, h.retired)
 		}
+	case op.Row == RowMigration && op.LeavesTables:
+		for _, path := range op.Drops {
+			f.drop(path)
+		}
 	case op.Row == RowMigration:
 		o.migrated = true
 		f.owned[op.Owner] = o
 	case op.Row != RowChange:
 	case dropChangeKinds[op.Kind]:
-		f.drop(op)
+		f.drop(op.Object)
 	case renameKinds[op.Kind] && op.Rebuild == nil:
 		f.rename(op)
 	case op.Kind == ChangeDropNotNull || op.Rebuild != nil:
@@ -370,6 +385,18 @@ func (f *foldedSource) read(_ context.Context, names []string) (catalog.Snapshot
 		}
 	}
 	return snap, nil
+}
+
+// referencing is every other table the files hold a foreign key of to table.
+func (f *foldedSource) referencing(_ context.Context, table string) ([]string, error) {
+	var out []string
+	for _, t := range f.catalogue() {
+		if !strings.EqualFold(t.Name, table) && slices.ContainsFunc(t.ForeignKeys, func(fk schema.ForeignKey) bool { return refersTo(fk, table) }) {
+			out = append(out, t.Name)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // relations is who holds each of names in the folded catalogue, keyed as
@@ -502,6 +529,7 @@ func namedIndexes(engine string, t schema.Table) []schema.Index {
 	}
 	for i, ix := range t.Indexes {
 		ix.Columns, ix.Orders, ix.Collations = slices.Clone(ix.Columns), slices.Clone(ix.Orders), slices.Clone(ix.Collations)
+		ix.Include = slices.Clone(ix.Include)
 		if ix.Name == "" && engine == render.DialectMySQL && len(ix.Columns) > 0 {
 			name := ix.Columns[0]
 			for n := 2; taken[name]; n++ {
@@ -526,7 +554,7 @@ func addDependents(engine string, tables map[string]catalog.Table) {
 				// A constraint's, which goes with its column there.
 				continue
 			}
-			for _, c := range ix.Columns {
+			for _, c := range slices.Concat(ix.Columns, ix.Include) {
 				deps = append(deps, catalog.Dependent{Column: c, Kind: catalog.DependentIndex, Table: k, Name: ix.Name})
 			}
 		}
@@ -551,6 +579,10 @@ func addDependents(engine string, tables map[string]catalog.Table) {
 			}
 		}
 		for _, fk := range t.ForeignKeys {
+			if engine == render.DialectSQLite {
+				// As a check does.
+				break
+			}
 			for _, c := range fk.Columns {
 				deps = append(deps, catalog.Dependent{Column: c, Kind: catalog.DependentForeignKey, Table: k, Name: fk.Name})
 			}

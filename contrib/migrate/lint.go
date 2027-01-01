@@ -168,7 +168,9 @@ var lintKinds = map[ChangeKind][]LintCode{
 }
 
 // lintAnyKind is the codes any change may raise whatever its kind, from its
-// effect, its Rewrites flag or, for SB207, a collation change it carries.
+// effect, its Rewrites flag or, for SB207, a collation change it carries. A
+// SQLite rebuild of any kind that leaves out a retired foreign key raises
+// SB104 for that key too, under the key's own object.
 var lintAnyKind = []LintCode{LintCollationChange, LintOlderRefused, LintGenerationNotRaised, LintOlderBreaks, LintRewrite}
 
 // Diagnostic is one thing Lint reports about one change.
@@ -192,8 +194,8 @@ func (d Diagnostic) String() string {
 
 // Lint is every Diagnostic the plan PlanDB would return raises, in plan
 // order, each code at most once per object: read-only, like PlanDB, and
-// made with the same Config, so a drop is linted only under AllowDrop and a
-// narrowing only under AllowTypeChange, as they would run. It returns
+// made with the same Config, so a drop is linted only under AllowDrop, or
+// where its retirement says Always, and a narrowing only under AllowTypeChange, as they would run. It returns
 // PlanDB's error when the plan is refused.
 func Lint(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([]Diagnostic, error) {
 	s, err := open(ctx, db, cfg, cs)
@@ -361,6 +363,11 @@ func lintChange(c change, engine string, policy NewerPolicy, f lintFloor, rows m
 			if k, ok := plainIndexTable(c); ok && engine == render.DialectPostgres && rows[k] >= LongLockRows {
 				add(code, "builds the index without CONCURRENTLY on a table of about %d rows, estimated; writes wait for the whole build. Declare it Concurrently()", rows[k])
 			}
+		}
+	}
+	if c.rebuild != nil {
+		for _, path := range c.rebuild.drops {
+			out = append(out, Diagnostic{Code: LintDropConstraint, Owner: c.owner, Object: path, Kind: c.changeKind, Message: "drops the foreign key, which is retired and which the rebuild of its table cannot keep; the rule it held no longer holds"})
 		}
 	}
 	if c.check.has(CheckCollationChange) {

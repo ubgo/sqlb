@@ -124,6 +124,37 @@ func (r runner) hold(ctx context.Context, fn func() error) (err error) {
 	return fn()
 }
 
+// maxReplans is how many times in a row one change may be planned and found
+// moved with the ledger where it was: another process that got in between
+// leaves a row, and a change somebody else made is not planned again.
+const maxReplans = 10
+
+// replans counts a phase's plans that did not hold, so that one which never
+// will ends the run.
+type replans struct {
+	ledger string
+	at     fingerprint
+	owner  string
+	path   string
+	n      int
+}
+
+// replans is a count for one phase of the run.
+func (r runner) replans() *replans { return &replans{ledger: r.ledger.label()} }
+
+// count notes that c, planned with the ledger at at, was to be planned again,
+// and fails with ErrLedgerUnsettled when that has led nowhere maxReplans
+// times.
+func (p *replans) count(at fingerprint, c change) error {
+	if p.at != at || p.owner != c.owner || p.path != c.path {
+		p.at, p.owner, p.path, p.n = at, c.owner, c.path, 0
+	}
+	if p.n++; p.n < maxReplans {
+		return nil
+	}
+	return fmt.Errorf("%w: %s: %s: planned %d times from the ledger %s at sequence %d with %d rows, which stood elsewhere each time the change was to run", ErrLedgerUnsettled, c.owner, c.path, p.n, p.ledger, at.seq, at.count)
+}
+
 // apply applies c when the ledger still stands at planned, and reports
 // replan, having changed nothing, when it does not. It runs inside hold.
 func (r runner) apply(ctx context.Context, c change, planned fingerprint) (outcome, error) {
@@ -371,7 +402,7 @@ func (r runner) needsDirect() bool {
 // fingerprint reads where the ledger stands.
 func (r runner) fingerprint(ctx context.Context, q execQuerier) (fingerprint, error) {
 	d := r.ledger.dialect
-	rows, err := q.QueryContext(ctx, "SELECT coalesce(max("+d.QuoteIdent(colSeq)+"), 0), count(*) FROM "+r.ledger.table.Qualified(d))
+	rows, err := q.QueryContext(ctx, "SELECT coalesce(max("+d.QuoteIdent(colSeq)+"), 0), count(*) FROM "+r.ledger.relation().Qualified(d))
 	if err != nil {
 		return fingerprint{}, fmt.Errorf("reading the ledger %s: %w", r.ledger.label(), err)
 	}
@@ -451,7 +482,7 @@ func (r runner) record(ctx context.Context, q execQuerier, c change, seq int64) 
 		marks[i] = d.Placeholder(i + 1)
 	}
 	_, err := q.ExecContext(ctx,
-		"INSERT INTO "+r.ledger.table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
+		"INSERT INTO "+r.ledger.relation().Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
 		c.owner, name, sum, r.ledger.now().UTC().Format(appliedAtLayout),
 		seq, string(c.kind), nullGeneration(c.kind, c.generation), nullable(string(c.effect)), nullable(detail), nullable(r.appliedBy), nullable(c.state))
 	if err != nil {
@@ -476,7 +507,7 @@ func (r runner) rerecord(ctx context.Context, q execQuerier, c change, name, sum
 	}
 	n := len(set)
 	res, err := q.ExecContext(ctx,
-		"UPDATE "+r.ledger.table.Qualified(d)+" SET "+strings.Join(set, ", ")+
+		"UPDATE "+r.ledger.relation().Qualified(d)+" SET "+strings.Join(set, ", ")+
 			" WHERE "+d.QuoteIdent(colOwner)+" = "+d.Placeholder(n+1)+" AND "+d.QuoteIdent(colName)+" = "+d.Placeholder(n+2),
 		sum, r.ledger.now().UTC().Format(appliedAtLayout), seq, nullGeneration(c.kind, c.generation), nullable(detail), nullable(r.appliedBy),
 		c.owner, name)

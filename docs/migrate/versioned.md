@@ -165,6 +165,16 @@ When the two branches changed different owners, the merged directory already fol
 
 A library moving off numbered migrations may still list `Contribution.Migrations`. `diff` copies every one the folded rows lack into the application's next file, with its owner, name and checksum, so its row matches the one `Auto` writes. What such a migration makes cannot be known without running it, so `diff` takes it to make the owner's definitions, which is the premise of a library's move. `up` checks it once every file has run: if the migration made other tables than the definitions declare, `up` fails with exit 1 and names the difference. Run `migrate apply` once to make it, then `diff`.
 
+A migration that makes none of the definitions' tables says so with `Migration.OnlyDrops`, and `diff` then plans the rest of the owner's release beside it: a column added in the release that drops a foreign key by hand, or the tables of a first release whose migration makes a schema or a type. It names the constraints the script drops, or none when it touches no table of theirs:
+
+```go
+c.Migrations = []migrate.Migration{
+	migrate.Migration{Name: "0004_drop_boss_fk", Script: dropBossFK}.OnlyDrops(ddl.TableConstraint{Table: members, Name: "members_boss_id_fkey"}),
+}
+```
+
+When an owner has several migrations the files lack, each must say it. The file keeps the word in the operation's `LeavesTables` and `Drops`. `Auto` reads the database once the migration ran, so for it the word changes nothing. Tests: `TestReleases_AMigrationThatOnlyDrops`, `TestReleases_AMigrationThatTouchesNoTable`.
+
 ## The Go API
 
 ```go
@@ -186,9 +196,9 @@ The engine tests climb six generations (a column added, an index and a check add
 
 ## Reference
 
-**`migrate.File`**: `Version`, `Name`, `Engine`, `Baseline`, `Ops`. **`migrate.Directory`**: `Engine` and `Files`, in version order. A `migrate.Op` mirrors the change it records: `Owner`, `Row` (`RowChange`, `RowMigration`, `RowStatement`, `RowStep`, `RowExtension`, `RowState`), `Kind` (a `ChangeKind`), `Object`, `Table`, `Effect`, `Generation`, `Detail`, `Rewrites`, `Name`, `Version`, `Replaces` (a row updated rather than inserted: an `OnChange` statement run again, an extension created again), `DoneBy` and `Text` (a `Once` statement a hand-written migration already did, recorded over its text without running), `Rows` (the operation only writes rows, so MySQL runs it in one transaction with its row), `CheckViews` (a SQLite drop after which every view must still prepare), `SQL`, `Checks`, `Rebuild` and `State`. `migrate.RowFile` is the kind of a file's own ledger row.
+**`migrate.File`**: `Version`, `Name`, `Engine`, `Baseline`, `Ops`. **`migrate.Directory`**: `Engine` and `Files`, in version order. A `migrate.Op` mirrors the change it records: `Owner`, `Row` (`RowChange`, `RowMigration`, `RowStatement`, `RowStep`, `RowExtension`, `RowState`), `Kind` (a `ChangeKind`), `Object`, `Table`, `Effect`, `Generation`, `Detail`, `Rewrites`, `Name`, `LeavesTables` and `Drops` (a hand-written migration that said `OnlyDrops`, and the constraints it drops, by path), `Version`, `Replaces` (a row updated rather than inserted: an `OnChange` statement run again, an extension created again), `DoneBy` and `Text` (a `Once` statement a hand-written migration already did, recorded over its text without running), `Rows` (the operation only writes rows, so MySQL runs it in one transaction with its row), `CheckViews` (a SQLite drop after which every view must still prepare), `SQL`, `Checks`, `Rebuild` and `State`. `migrate.RowFile` is the kind of a file's own ledger row.
 
-**`migrate.Rebuild`**: a SQLite rebuild's `Table`, the `DeclaredIndexes` it builds from the declaration (every other index of the table is saved and created again), the columns it `Loses` on purpose, and the `[]migrate.RebuildColumn` it `Adds` (`Name`, `Definition`, `Default`), which the data checks need in place before they read the rows.
+**`migrate.Rebuild`**: a SQLite rebuild's `Table`, the `DeclaredIndexes` it builds from the declaration (every other index of the table is saved and created again), the columns it `Loses` on purpose, the retired foreign keys it `Drops` beside the operation's own object, by path, and the `[]migrate.RebuildColumn` it `Adds` (`Name`, `Definition`, `Default`), which the data checks need in place before they read the rows.
 
 **`migrate.DataCheck`** is one check a change runs before its statements, as data, of a closed `migrate.CheckKind`:
 
@@ -222,7 +232,7 @@ The fold holds each table once with every object of it, whoever declares it. A c
 
 - **Whether a Postgres column's default rewrites the table.** `Auto` probes it; `diff` marks every column added with a default as rewriting the table, "not measured". A plan says more than it must, never less.
 - **A table's row estimate**, which a drop's detail names in auto mode; a file's says it was planned without the database.
-- **What a hand-written migration makes**, taken to be the owner's definitions and checked by `up` afterwards.
+- **What a hand-written migration makes**, taken to be the owner's definitions and checked by `up` afterwards, unless the migration says `OnlyDrops`.
 - **A column changed outside the files.** A MySQL `MODIFY COLUMN` and a Postgres `SET DATA TYPE` restate a column and give it the collation they state, or the default one (the table's on MySQL, the database's on Postgres) when they state none, and `MODIFY COLUMN` drops what no definition models. `Auto` reads the column first: it keeps a collation the definition does not state by stating it, and refuses a declared collation that differs or an attribute it would drop. A file cannot state what it never read, so the change carries `CheckCollation` (and on MySQL `CheckUnmodelled`), which reads the column through `catalog` in the change's own transaction and refuses it with `ErrColumnDrifted`, naming what the column has, before anything runs: a collation set by hand is never reset in silence. Make the column what the files made it by hand, then run `up` again; on SQLite, which has no statement that changes a collation, that is the rebuild in [Repairing a drifted SQLite collation](#repairing-a-drifted-sqlite-collation). `Auto` carries the same checks, so both modes write one statement for one column; it states a collation only when it is not the default one. A collation the definition changes is a change of its own, `ChangeAlterCollation`, whose `CheckCollationChange` accepts the collation the files last declared, which it changes, and the declared one, which it finds already there when someone made the column so by hand and the definition then declared it: the change's row is recorded and nothing runs. Any other collation fails it with `ErrColumnDrifted`. A definition that only spells the same Postgres collation another way, `ci` declared as `public.ci` or `C` as `pg_catalog.C`, is no change in either mode: the state records the schema a collation is declared in, so `diff` compares the two declarations as identifiers, as `Auto` compares the declaration with the column it reads, and writes a state op alone.
 
 ## Repairing a drifted SQLite collation

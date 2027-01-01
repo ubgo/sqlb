@@ -631,7 +631,7 @@ func asAdopted(rows []AppliedMigration, adopted []AdoptedRow) []AppliedMigration
 // inserted at the next sequence number.
 func (l Ledger) recordAdoption(ctx context.Context, tx txn, rows []AppliedMigration, adopted []AdoptedRow, appliedBy string) error {
 	d := l.dialect
-	update := "UPDATE " + l.table.Qualified(d) + " SET " + d.QuoteIdent(colKind) + " = " + d.Placeholder(1) + ", " + d.QuoteIdent(colDetail) + " = " + d.Placeholder(2) +
+	update := "UPDATE " + l.relation().Qualified(d) + " SET " + d.QuoteIdent(colKind) + " = " + d.Placeholder(1) + ", " + d.QuoteIdent(colDetail) + " = " + d.Placeholder(2) +
 		" WHERE " + d.QuoteIdent(colOwner) + " = " + d.Placeholder(3) + " AND " + d.QuoteIdent(colName) + " = " + d.Placeholder(4)
 	seq := fingerprintOf(rows).seq
 	for _, a := range adopted {
@@ -703,7 +703,7 @@ func (l Ledger) legacyRows(ctx context.Context, q execQuerier) ([]LegacyRow, err
 		}
 	}
 	rows, err := q.QueryContext(ctx, "SELECT "+strings.Join([]string{d.QuoteIdent(colOwner), d.QuoteIdent(colName), d.QuoteIdent(colChecksum), d.QuoteIdent(colAppliedAt)}, ", ")+
-		" FROM "+l.table.Qualified(d))
+		" FROM "+l.relation().Qualified(d))
 	if err != nil {
 		return nil, fmt.Errorf("migrate: reading the ledger %s: %w", l.label(), err)
 	}
@@ -732,7 +732,7 @@ func (l Ledger) recordBaseline(ctx context.Context, tx txn, a AdoptedRow, seq in
 		quoted[i] = d.QuoteIdent(col)
 		marks[i] = d.Placeholder(i + 1)
 	}
-	_, err := tx.ExecContext(ctx, "INSERT INTO "+l.table.Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
+	_, err := tx.ExecContext(ctx, "INSERT INTO "+l.relation().Qualified(d)+" ("+strings.Join(quoted, ", ")+") VALUES ("+strings.Join(marks, ", ")+")",
 		a.Owner, a.Name, a.Checksum, a.AppliedAt.Format(appliedAtLayout), seq, string(RowBaseline), adoptedFromTable+a.From, nullable(appliedBy))
 	if err != nil {
 		return fmt.Errorf("migrate: adopting %s/%s from %s into the ledger %s: %w", a.Owner, a.Name, a.From, l.label(), err)

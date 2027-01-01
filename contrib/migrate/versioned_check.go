@@ -83,8 +83,9 @@ func CheckFiles(ctx context.Context, cfg Config, dir Directory, sum []byte, cs .
 // asWrittenBefore is now, an operation planned again, without what this
 // version checks beside the ones before it when stored, the file's own, has
 // none of it: the duplicate check of a unique index over an expression, and
-// the columns a rebuild adds before its checks. The statements are the same,
-// and a file every database ran is not written again for them (V7).
+// the columns a rebuild adds before its checks; and without what a migration
+// says it leaves (Migration.OnlyDrops), a word its library may add to one a
+// file already holds. The statements are the same, and a file every database ran is not written again for them (V7).
 func asWrittenBefore(stored, now Op) Op {
 	byExpr := func(c DataCheck) bool { return len(c.Exprs) > 0 }
 	if !slices.ContainsFunc(stored.Checks, byExpr) {
@@ -94,6 +95,9 @@ func asWrittenBefore(stored, now Op) Op {
 		r := *now.Rebuild
 		r.Adds = nil
 		now.Rebuild = &r
+	}
+	if !stored.LeavesTables {
+		now.LeavesTables, now.Drops = false, nil
 	}
 	return now
 }
@@ -121,6 +125,9 @@ func normalOp(op Op) Op {
 	if len(op.Checks) == 0 {
 		op.Checks = nil
 	}
+	if len(op.Drops) == 0 {
+		op.Drops = nil
+	}
 	op.Checks = slices.Clone(op.Checks)
 	for i, c := range op.Checks {
 		if len(c.Columns) == 0 {
@@ -147,6 +154,9 @@ func normalOp(op Op) Op {
 		}
 		if len(rc.Loses) == 0 {
 			rc.Loses = nil
+		}
+		if len(rc.Drops) == 0 {
+			rc.Drops = nil
 		}
 		if len(rc.Adds) == 0 {
 			rc.Adds = nil

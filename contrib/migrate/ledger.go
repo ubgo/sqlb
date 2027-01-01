@@ -33,6 +33,27 @@ type Migration struct {
 	Owner  string
 	Name   string
 	Script ddl.Script
+	// leavesTables and drops are what OnlyDrops says.
+	leavesTables bool
+	drops        []ddl.TableConstraint
+}
+
+// OnlyDrops says that the script drops the constraints given, checks, foreign
+// keys or unique constraints, and makes and changes nothing else the
+// definitions declare; with none, that it touches no table of theirs at all,
+// as one that makes a schema or a type, or looks at the rows. Diff cannot
+// know what a script does without running it, and takes one that says nothing
+// to make the owner's definitions, so the file it writes holds no other
+// change of that owner. With this word it plans the owner from the tables the
+// files reach, less the constraints, and the file holds the rest of the
+// release too. A constraint may be declared still: the plan then makes it
+// again, which is how one is changed under its name. Each names its table as
+// it is called when the migration runs, before the owner's renames. Auto
+// reads the database once the migration ran and needs no word, and a Ledger
+// does not read it.
+func (m Migration) OnlyDrops(constraints ...ddl.TableConstraint) Migration {
+	m.leavesTables, m.drops = true, constraints
+	return m
 }
 
 // The ledger's errors.
@@ -45,7 +66,8 @@ var (
 	// the migration lock, or on SQLite the database's own write lock.
 	ErrLocked = errors.New("migrate: another process holds the migration lock")
 	// ErrBadMigration is a migration with no owner, no name, no statements,
-	// or a name used twice in one Apply.
+	// or a name used twice in one Apply, or one whose OnlyDrops names a
+	// constraint with no name or no table.
 	ErrBadMigration = errors.New("migrate: a migration needs an owner, a name and a script, and a name used once")
 	// ErrNoLedgerDialect is a Ledger for a dialect it has no table for.
 	ErrNoLedgerDialect = errors.New("migrate: the ledger supports postgres, mysql and sqlite")
@@ -82,7 +104,10 @@ type Locker interface {
 type Ledger struct {
 	dialect render.Dialect
 	table   sqlb.Table
-	lock    Locker
+	// home is the schema table was found to be in for one connection, where
+	// it names none itself (at): Postgres's current_schema().
+	home string
+	lock Locker
 	// lockInSchema is true when lock, built for the bare table name, is to
 	// be named by the connection's schema as well (lockFollowsSchema); false,
 	// the zero value, takes lock as it is.
@@ -148,6 +173,19 @@ func (l Ledger) RefuseUnknown() Ledger {
 // ledger has a schema.
 func (l Ledger) label() string { return ddl.RefTableName(l.table.Schema, l.table.Name) }
 
+// relation is the ledger's table as every statement names it: with its own
+// schema, or else with the one found for the connection (at). A bare name
+// finds the first table of that name on the search_path, which is another
+// application's until the run has made this one's, and a statement prepared
+// then goes on reading it.
+func (l Ledger) relation() sqlb.Table {
+	t := l.table
+	if t.Schema == "" {
+		t.Schema = l.home
+	}
+	return t
+}
+
 // mysqlLedgerSchema is the MySQL catalogue's table_schema for the ledger,
 // taking the ledger's schema as a parameter: the empty string, the ledger
 // with no schema, reads as the connection's database, where its unqualified
@@ -184,7 +222,7 @@ func Checksum(s ddl.Script) string {
 func (l Ledger) record(m Migration, sum string, at time.Time) (ddl.Statement, error) {
 	a := sqlb.NewInlineArgs(l.dialect)
 	d := l.dialect
-	sqlText := "INSERT INTO " + l.table.Qualified(d) + " (" +
+	sqlText := "INSERT INTO " + l.relation().Qualified(d) + " (" +
 		strings.Join([]string{d.QuoteIdent(colOwner), d.QuoteIdent(colName), d.QuoteIdent(colChecksum), d.QuoteIdent(colAppliedAt)}, ", ") +
 		") VALUES (" + strings.Join([]string{a.Literal(m.Owner), a.Literal(m.Name), a.Literal(sum), a.Literal(at.UTC().Format(appliedAtLayout))}, ", ") + ")"
 	if err := a.Err(); err != nil {
@@ -236,7 +274,10 @@ const appliedAtLayout = time.RFC3339Nano
 // when they were recorded, two at the same instant in owner, then name, order,
 // so the result is deterministic; then the rows the migrator wrote, by Seq.
 // Besides migrations the migrator records rows of other kinds, which Kind
-// tells apart. A database with no ledger table has applied none, and
+// tells apart. On Postgres a ledger whose table names no schema is the one in
+// the connection's schema, current_schema(), which is where Apply makes it; one
+// of that name in a later schema of the search_path is another ledger. A
+// database with no ledger table has applied none, and
 // that is an empty list rather than an error, because a database nobody has
 // migrated yet is an ordinary thing to ask about. The table's existence is
 // read from the engine's catalogue rather than inferred from an error, so a
@@ -245,6 +286,10 @@ const appliedAtLayout = time.RFC3339Nano
 // It takes no lock: a row commits with its migration, so a concurrent Apply
 // shows each migration as either applied or not, never half.
 func (l Ledger) Applied(ctx context.Context, conn *sql.Conn) ([]AppliedMigration, error) {
+	l, err := l.at(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
 	return l.applied(ctx, conn)
 }
 
@@ -282,7 +327,7 @@ func (l Ledger) exists(ctx context.Context, q execQuerier) (bool, error) {
 	var args []any
 	switch render.DialectName(l.dialect) {
 	case render.DialectPostgres:
-		query, args = "SELECT to_regclass($1) IS NOT NULL", []any{l.table.Qualified(l.dialect)}
+		query, args = "SELECT to_regclass($1) IS NOT NULL", []any{l.relation().Qualified(l.dialect)}
 	case render.DialectMySQL:
 		query, args = "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = "+mysqlLedgerSchema+" AND table_name = ?)", []any{l.table.Schema, l.table.Name}
 	default:
@@ -314,27 +359,27 @@ func (l Ledger) rows(ctx context.Context, conn execQuerier) ([]AppliedMigration,
 	var seq, gen *int64
 	var kind, effect, detail *string
 	cols := []sqlb.Binding{
-		sqlb.Bind(sqlb.Col[string](l.table, colOwner), &o),
-		sqlb.Bind(sqlb.Col[string](l.table, colName), &n),
-		sqlb.Bind(sqlb.Col[string](l.table, colChecksum), &s),
-		sqlb.Bind(sqlb.Col[string](l.table, colAppliedAt), &a),
+		sqlb.Bind(sqlb.Col[string](l.relation(), colOwner), &o),
+		sqlb.Bind(sqlb.Col[string](l.relation(), colName), &n),
+		sqlb.Bind(sqlb.Col[string](l.relation(), colChecksum), &s),
+		sqlb.Bind(sqlb.Col[string](l.relation(), colAppliedAt), &a),
 	}
 	if present[colSeq] {
-		cols = append(cols, sqlb.Bind(sqlb.Col[*int64](l.table, colSeq), &seq))
+		cols = append(cols, sqlb.Bind(sqlb.Col[*int64](l.relation(), colSeq), &seq))
 	}
 	if present[colKind] {
-		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.table, colKind), &kind))
+		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.relation(), colKind), &kind))
 	}
 	if present[colGeneration] {
-		cols = append(cols, sqlb.Bind(sqlb.Col[*int64](l.table, colGeneration), &gen))
+		cols = append(cols, sqlb.Bind(sqlb.Col[*int64](l.relation(), colGeneration), &gen))
 	}
 	if present[colEffect] {
-		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.table, colEffect), &effect))
+		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.relation(), colEffect), &effect))
 	}
 	if present[colDetail] {
-		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.table, colDetail), &detail))
+		cols = append(cols, sqlb.Bind(sqlb.Col[*string](l.relation(), colDetail), &detail))
 	}
-	q, err := sqlb.NewSelect(l.dialect).Columns(cols...).From(l.table).Build()
+	q, err := sqlb.NewSelect(l.dialect).Columns(cols...).From(l.relation()).Build()
 	if err != nil {
 		return nil, err
 	}
@@ -452,6 +497,12 @@ func rowNames(rs []AppliedMigration) []string {
 // wait for each other instead of one failing with SQLITE_BUSY; see
 // ledger_sqlite.go for the two refusals that used to escape.
 func (l Ledger) Apply(ctx context.Context, conn *sql.Conn, ms ...Migration) (applied []string, err error) {
+	if err := validate(ms); err != nil {
+		return nil, err
+	}
+	if l, err = l.at(ctx, conn); err != nil {
+		return nil, err
+	}
 	if tl, ok := l.lock.(TxLocker); ok {
 		return l.applyTx(ctx, conn, tl, ms)
 	}
@@ -486,6 +537,11 @@ func validate(ms []Migration) error {
 		k := [2]string{m.Owner, m.Name}
 		if m.Owner == "" || m.Name == "" || len(m.Script) == 0 || seen[k] {
 			return fmt.Errorf("%w: %q/%q", ErrBadMigration, m.Owner, m.Name)
+		}
+		for _, c := range m.drops {
+			if c.Name == "" || c.Table.Name == "" {
+				return fmt.Errorf("%w: %q/%q: OnlyDrops names a constraint with no name or no table (table %q, constraint %q)", ErrBadMigration, m.Owner, m.Name, c.Table.Name, c.Name)
+			}
 		}
 		seen[k] = true
 	}

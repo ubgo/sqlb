@@ -49,10 +49,10 @@ import (
 //  6. Write the owner's state row last, when its definitions or its
 //     generation moved, so a run that stops part-way leaves the previous
 //     state recorded and the next run still sees every difference.
-//  7. Under Config.AllowDrop, once every owner is done, drop what the owners
-//     retired and the database still has, planned from one snapshot again
-//     and applied a change at a time (drop.go); an owner this release is
-//     older for drops nothing.
+//  7. Once every owner is done, drop what the owners retired and the database
+//     still has, under Config.AllowDrop or where the retirement says
+//     Always, planned from one snapshot again and applied a change at a
+//     time (drop.go); an owner this release is older for drops nothing.
 //
 // An owner with old ledgers in Config.Legacy is planned with the rows they
 // would adopt counted as baseline already, and Auto adopts them, under the
@@ -150,7 +150,8 @@ type Config struct {
 	// with every drop of the run, while an object it does not drop depends
 	// on what it drops: a view, an index, a check or a foreign key, each
 	// named. Without it a retired object the database still has is reported
-	// and left in place. An object no contribution retired is never dropped,
+	// and left in place, but for an index or a constraint retired Always,
+	// which holds no data and is dropped either way. An object no contribution retired is never dropped,
 	// whatever this says.
 	AllowDrop bool
 	// Newer is what the run does at an owner for which the database is newer
@@ -217,7 +218,9 @@ type LedgerConfig struct {
 // safely (a NOT NULL column with no default, an object adopted with another
 // shape), or one this release or this engine does not make. The error names
 // the owner and every refusal with what to do; nothing of that owner's plan
-// ran, and every owner before it is applied and recorded. A refusal of a
+// ran, and every owner before it is applied and recorded. Its pending
+// hand-written migrations run first and the refusals are judged after them,
+// so those may have run. A refusal of a
 // change the engine does not make in phase 1 is also ErrNotInPhase1.
 var ErrRefused = errors.New("migrate: the plan was refused")
 
@@ -260,7 +263,7 @@ var errNoDatabase error = invalid("migrate: a run needs a database, and the *sql
 // with its ledger row where the engine allows it, and the owner's state
 // recorded last; an owner with entries in Config.Legacy has their rows
 // adopted first. Under Config.AllowDrop the objects the owners retired are
-// dropped last. Two processes starting together take turns change by change,
+// dropped last, and without it the indexes and constraints retired Always. Two processes starting together take turns change by change,
 // and the second finds the work done. It returns what it applied and adopted,
 // what it left in place and reported, and every owner for which this release
 // is older than the database.
@@ -295,12 +298,13 @@ func Auto(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) (Resu
 // PlanDB is the plan Auto would apply, without applying it: the extensions
 // Config.Extensions declares and the database lacks, then for each owner in
 // foreign-key order, its pending hand-written migrations and then the changes
-// its definitions need, then, under Config.AllowDrop, the drops, made from the
+// its definitions need, then the drops the run may make, made from the
 // ledger and the catalogue as they are now. It takes no lock and changes nothing, so it runs beside a live
 // application and on a database that has never been migrated. A pending
 // hand-written migration is listed, and the definitions are planned against
 // the database as it is before the migration runs, which Auto does not do:
-// Auto plans them again after the migration, so its plan may be shorter.
+// Auto plans them again after the migration, so its plan may be shorter, and
+// what it would refuse now stops neither, since the migration may clear it.
 // An owner's renames are listed first, and its other changes are planned
 // against the catalogue as it will read once they ran; Auto runs the renames
 // and plans the owner again, so a check or predicate that names a renamed
@@ -402,6 +406,7 @@ func Inspect(ctx context.Context, db *sql.DB, cfg Config, cs ...Contribution) ([
 		if err != nil {
 			return err
 		}
+		drops = drops.beside(plans)
 		for i := range out {
 			drops.into(&out[i])
 		}
@@ -576,6 +581,7 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 		// ledgers: once per owner, after its changes and before its state
 		// row, and the owner is planned again from the ledger it wrote.
 		completed := false
+		again := s.runner.replans()
 	planning:
 		for {
 			var p ownerPlan
@@ -631,6 +637,9 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 					return err
 				}
 				if out == replan {
+					if err := again.count(at, c); err != nil {
+						return err
+					}
 					continue planning
 				}
 				at = at.after(c)
@@ -745,6 +754,7 @@ func (s *session) planAll(ctx context.Context, src source) (rp runPlan, err erro
 	if rp.drops, err = s.dropPlan(ctx, src, current(rp.owners)); err != nil {
 		return rp, err
 	}
+	rp.drops = rp.drops.beside(rp.owners)
 	return rp, rp.drops.stop
 }
 
@@ -1040,6 +1050,9 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 	stmts, changed, stmtFindings := statementChanges(o, p.rows, madeByMigration(recorded), p.migrations, knownOf(s.legacy(o))[owner])
 	changes = append(changes, stmts...)
 	p.changed = append(p.changed, changed...)
+	if len(p.migrations) > 0 {
+		findings = afterMigrations(findings)
+	}
 	findings = append(findings, stmtFindings...)
 	findings = append(findings, s.withoutDirect(changes)...)
 	p.findings = append(p.findings, findings...)
@@ -1068,6 +1081,21 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 		p.changes = append(p.changes, state)
 	}
 	return p, nil
+}
+
+// afterMigrations is the findings of a plan made while hand-written migrations
+// are pending: a refusal is a report, since a migration may take away what
+// stands in its way, a view on a column whose type changes, and the owner is
+// planned again once they ran. One that says the run itself lacks something
+// (ErrPoolerNeedsDirect) stays a refusal, which no migration clears.
+func afterMigrations(findings []Finding) []Finding {
+	out := slices.Clone(findings)
+	for i, f := range out {
+		if f.Refused && !errors.Is(f.Err, ErrPoolerNeedsDirect) {
+			out[i] = Finding{Owner: f.Owner, Object: f.Object, Message: "judged again once the pending hand-written migrations ran, and refused if they leave it so: " + f.Message}
+		}
+	}
+	return out
 }
 
 // withoutDirect refuses every planned change that runs alone, a CREATE or
@@ -1181,10 +1209,14 @@ func (o owned) migrations() []Migration {
 // records its row as Ledger.Apply would, with the ledger's seq and the
 // owner's generation besides.
 func migrationChange(o owned, m Migration) change {
-	return change{
+	c := change{
 		owner: o.c.Owner, kind: RowMigration, path: migrationPath(m.Name),
-		generation: int64(o.c.Generation), script: m.Script, name: m.Name,
+		generation: int64(o.c.Generation), script: m.Script, name: m.Name, leavesTables: m.leavesTables,
 	}
+	for _, d := range m.drops {
+		c.drops = append(c.drops, retirementPath(RetireConstraint(d)))
+	}
+	return c
 }
 
 // migrationPath is how a hand-written migration is named in a finding, an

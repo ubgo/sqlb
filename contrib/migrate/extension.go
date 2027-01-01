@@ -332,6 +332,7 @@ func (s *session) applyExtensions(ctx context.Context, res *Result) error {
 	if len(s.cfg.Extensions) == 0 {
 		return nil
 	}
+	again := s.runner.replans()
 planning:
 	for {
 		var p extensionPhase
@@ -353,6 +354,9 @@ planning:
 				return privilegeError(c, err)
 			}
 			if out == replan {
+				if err := again.count(at, c); err != nil {
+					return err
+				}
 				continue planning
 			}
 			at = at.after(c)

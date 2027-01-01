@@ -31,6 +31,9 @@ type hints struct {
 	// retired is the retired names of one kind on one table, by the table's
 	// path, a space and the kind's word, sorted and without repeats.
 	retired map[string][]string
+	// always is the paths, as a retirement's (retirementPath), of what is
+	// dropped without Config.AllowDrop (Retirement.Always).
+	always map[string]bool
 	// retiredTables is the retired tables, sorted by schema and name,
 	// without repeats.
 	retiredTables []sqlb.Table
@@ -58,7 +61,7 @@ func refName(t sqlb.Table) string { return ddl.RefTableName(t.Schema, t.Name) }
 // errBadHint on the first that does not resolve.
 func newHints(tables []schema.Table, renames []Rename, retired []Retirement) (hints, error) {
 	byName := ownerTables(tables)
-	h := hints{renamedFrom: map[string][]string{}, retired: map[string][]string{}, tablesFrom: map[string][]string{}, objectsFrom: map[string][]string{}}
+	h := hints{renamedFrom: map[string][]string{}, retired: map[string][]string{}, always: map[string]bool{}, tablesFrom: map[string][]string{}, objectsFrom: map[string][]string{}}
 	for _, r := range renames {
 		path, problem := resolveRename(byName, r)
 		if problem != "" {
@@ -84,6 +87,9 @@ func newHints(tables []schema.Table, renames []Rename, retired []Retirement) (hi
 			continue
 		}
 		h.retired[key] = append(h.retired[key], r.name)
+		if r.always {
+			h.always[retirementPath(r)] = true
+		}
 	}
 	for k, v := range h.renamedFrom {
 		slices.Sort(v)
@@ -170,7 +176,8 @@ func objectPath(tp, word, to, from string, names []string) (path, problem string
 
 // resolveRetirement is where r's retired name is written, the table's path, a
 // space and the kind's word, or why it has no place: r was not made by a
-// constructor, names nothing or is concurrent and not an index's, or, for
+// constructor, names nothing, is concurrent and not an index's or Always and
+// holds data, or, for
 // anything but a table, the owner does not declare its table or still
 // declares the object. A retired table that is still declared is the encoder's two tables of one name, and one another
 // owner declares is validation's to find; for a table the key is empty.
@@ -183,6 +190,9 @@ func resolveRetirement(byName map[string]*schema.Table, r Retirement) (key, prob
 	}
 	if r.concurrently && r.kind != kindIndex {
 		return "", fmt.Sprintf("retires %s %q concurrently, which only an index's drop can be", r.kind.word(), r.name)
+	}
+	if r.always && !r.holdsNoData() {
+		return "", fmt.Sprintf("retires %s %q with Always, which only an index or a constraint can be: a %s is dropped with its data, which Config.AllowDrop allows", r.kind.word(), r.name, r.kind.word())
 	}
 	if r.kind == kindTable {
 		return "", ""
@@ -208,6 +218,10 @@ func resolveRetirement(byName map[string]*schema.Table, r Retirement) (key, prob
 	}
 	return tp + " " + r.kind.word(), ""
 }
+
+// holdsNoData reports whether dropping what r retires loses no data, which is
+// what Always may allow.
+func (r Retirement) holdsNoData() bool { return r.kind == kindIndex || r.kind == kindConstraint }
 
 // columnNames is the names of a table's columns.
 func columnNames(t *schema.Table) []string {

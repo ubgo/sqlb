@@ -396,6 +396,7 @@ func cloneTable(lt catalog.Table) catalog.Table {
 	lt.Indexes = slices.Clone(lt.Indexes)
 	for i := range lt.Indexes {
 		lt.Indexes[i].Columns = slices.Clone(lt.Indexes[i].Columns)
+		lt.Indexes[i].Include = slices.Clone(lt.Indexes[i].Include)
 	}
 	lt.EngineIndexes = slices.Clone(lt.EngineIndexes)
 	lt.InvalidIndexes = slices.Clone(lt.InvalidIndexes)
@@ -434,6 +435,7 @@ func renameColumnIn(lt *catalog.Table, from, to string) {
 	renamed(lt.PrimaryKey, from, to)
 	for i := range lt.Indexes {
 		renamed(lt.Indexes[i].Columns, from, to)
+		renamed(lt.Indexes[i].Include, from, to)
 	}
 	for i := range lt.UniqueConstraints {
 		renamed(lt.UniqueConstraints[i].Columns, from, to)

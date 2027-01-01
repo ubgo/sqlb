@@ -98,14 +98,14 @@ func everyFieldFile() File {
 		Version: "20261209100000", Name: "every_field", Engine: EnginePostgres, Baseline: true,
 		Ops: []Op{{
 			Owner: "acme/widgets", Row: RowChange, Kind: ChangeAddIndex, Object: `table "w"`, Table: `"w"`, Effect: EffectBreaking,
-			Generation: 3, Detail: "add index", Rewrites: true, Name: "n", Version: 2, Replaces: true, DoneBy: "0001_x", Text: slices.Clone(script),
+			Generation: 3, Detail: "add index", Rewrites: true, Name: "n", LeavesTables: true, Drops: []string{`table "w" constraint "w_u"`}, Version: 2, Replaces: true, DoneBy: "0001_x", Text: slices.Clone(script),
 			Rows: true, CheckViews: true, SQL: script,
 			Checks: []DataCheck{{
 				Kind: CheckOrphans, Table: `"w"`, Name: "fk", Column: `"c"`, Columns: []string{"a"}, Where: "a > 0", Expr: "a <> b",
 				RefTable: "public.v", RefColumns: []string{"id"}, Key: []string{"id"}, Spelling: "integer", Affinity: "INTEGER", Collation: "C", From: "POSIX",
 				Collations: []string{"und-ci"}, Exprs: []string{"lower(a)"}, NullsNotDistinct: true,
 			}},
-			Rebuild: &Rebuild{Table: "w", DeclaredIndexes: []string{"w_by_a"}, Loses: []string{"old"},
+			Rebuild: &Rebuild{Table: "w", DeclaredIndexes: []string{"w_by_a"}, Loses: []string{"old"}, Drops: []string{`table "w" foreign_key "w_v"`},
 				Adds: []RebuildColumn{{Name: "stage", Definition: "text", Default: "'draft'"}}},
 			State: "sqlb-def 1\nengine \"postgres\"\n",
 		}},
@@ -180,15 +180,17 @@ func TestFileHash_CoversEveryField(t *testing.T) {
 
 // TestFileHash_UnchangedWithoutACollation pins the hash of the every-field
 // file with no DataCheck.Collation, DataCheck.From, DataCheck.Collations,
-// DataCheck.NullsNotDistinct or DataCheck.Exprs and no Rebuild.Adds to the one it had before any
-// of them existed, so every file written by an earlier release still matches
+// DataCheck.NullsNotDistinct or DataCheck.Exprs, no Rebuild.Adds or Rebuild.Drops
+// and no Op.LeavesTables or Op.Drops to the one it had
+// before any of them existed, so every file written by an earlier release still matches
 // the hash its ledger row was recorded under (V6: a changed hash is
 // ErrChecksumMismatch on every database that applied it).
 func TestFileHash_UnchangedWithoutACollation(t *testing.T) {
 	f := everyFieldFile()
 	f.Ops[0].Checks[0].Collation, f.Ops[0].Checks[0].From, f.Ops[0].Checks[0].Collations = "", "", nil
 	f.Ops[0].Checks[0].NullsNotDistinct, f.Ops[0].Checks[0].Exprs = false, nil
-	f.Ops[0].Rebuild.Adds = nil
+	f.Ops[0].Rebuild.Adds, f.Ops[0].Rebuild.Drops = nil, nil
+	f.Ops[0].LeavesTables, f.Ops[0].Drops = false, nil
 	const before = "h1:2bd53bff924fdc6f80fbc4f435e04225f53af95b88a5044bfcb98addb41ab625"
 	if got := f.Hash(); got != before {
 		t.Fatalf("a file with no collation hashes %s, want %s as before DataCheck.Collation", got, before)
@@ -247,6 +249,31 @@ func TestGenerate_NamesEveryConstant(t *testing.T) {
 		if _, ok := checkKindConsts[k]; !ok {
 			t.Errorf("check kind %d has no constant in the generator", k)
 		}
+	}
+}
+
+// TestCheckFiles_AMigrationThatLaterSaysWhatItDrops: a library may say
+// Migration.OnlyDrops of a migration a file already holds, and the file
+// passes the gate as it is.
+func TestCheckFiles_AMigrationThatLaterSaysWhatItDrops(t *testing.T) {
+	ctx := context.Background()
+	cfg := Config{Dialect: pg.Dialect{}}
+	c := versionedWidgets(cfg.Dialect, 1)
+	dir := Directory{Engine: EnginePostgres}
+	f, err := Diff(ctx, cfg, dir, DiffOptions{Name: "one", Now: time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)}, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir.Files = append(dir.Files, f)
+	m := Migration{Name: "look", Script: ddl.Script{{SQL: "SELECT 1", Transactional: true}}}
+	c.Migrations = []Migration{m}
+	if f, err = Diff(ctx, cfg, dir, DiffOptions{Name: "two", Now: time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC)}, c); err != nil {
+		t.Fatal(err)
+	}
+	dir.Files = append(dir.Files, f)
+	c.Migrations = []Migration{m.OnlyDrops(ddl.TableConstraint{Table: sqlb.Table{Name: "widgets"}, Name: "widgets_old"})}
+	if err := CheckFiles(ctx, cfg, dir, dir.Sum(), c); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -400,6 +427,8 @@ func TestOp_CarriesEveryChangeField(t *testing.T) {
 			c.effect = EffectBreaking
 		case name == "script" || name == "text":
 			f.Set(reflect.ValueOf(ddl.Script{{SQL: name, Transactional: true}}))
+		case name == "drops":
+			c.drops = []string{name}
 		case name == "check":
 			c.check = checks{{Kind: CheckNulls, Table: "t", Column: "c"}}
 		case name == "rebuild":

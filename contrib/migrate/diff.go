@@ -3,13 +3,17 @@ package migrate
 import (
 	"cmp"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/ubgo/sqlb/catalog"
+	"github.com/ubgo/sqlb/ddl"
+	"github.com/ubgo/sqlb/pg"
 	"github.com/ubgo/sqlb/render"
 	"github.com/ubgo/sqlb/schema"
+	sqliteddl "github.com/ubgo/sqlb/sqlite"
 )
 
 // The diff compares one owner's table definitions with what the catalogue read
@@ -50,8 +54,8 @@ import (
 //     (ErrNotInPhase1) or this release does not write yet.
 //   - A finding reports an object the database has and no definition
 //     declares, a comment included, or one the owner retired while
-//     Config.AllowDrop is not set, and leaves it in place. With AllowDrop a
-//     retired object is the drop phase's (drop.go), which runs after every
+//     Config.AllowDrop is not set, and leaves it in place. With AllowDrop, or
+//     retired Always, a retired object is the drop phase's (drop.go), which runs after every
 //     owner, and the diff says nothing of it.
 
 // Finding is one thing a plan found that is not a change: an object left in
@@ -252,12 +256,15 @@ func (p *planner) report(object, message string) {
 }
 
 // retiredLeft handles a retired object the database still has: without
-// Config.AllowDrop it is reported and left in place; with it the run's drop
-// phase drops it or refuses (drop.go), so the diff says nothing.
-func (p *planner) retiredLeft(object string) {
-	if !p.cfg.AllowDrop {
-		p.report(object, "retired; left in place, since Config.AllowDrop is not set")
+// Config.AllowDrop it is reported and left in place; with it, or retired
+// Always, the run's drop phase drops it or refuses (drop.go), so the diff says
+// nothing. object is the object's path, and retirements every path a
+// retirement may name it by, for what one can retire Always.
+func (p *planner) retiredLeft(object string, retirements ...string) {
+	if p.cfg.AllowDrop || slices.ContainsFunc(retirements, func(path string) bool { return p.h.always[path] }) {
+		return
 	}
+	p.report(object, "retired; left in place, since Config.AllowDrop is not set")
 }
 
 // notPlanned handles a difference of kind k the planner does not write as a
@@ -681,6 +688,9 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 			li = keyOf(lt, *held)
 			matched[li.Name] = true
 		}
+		if held == nil && p.keysAreColumns(t, ix.Name, li.Columns) {
+			continue
+		}
 		what := "the database's index is on " + cols(li.Columns) + ", with no expression among its keys"
 		if !p.declaresIndex(tp, ix.Name, ip) {
 			p.adopting(ip, what)
@@ -688,9 +698,16 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.planIndex(indexChange{kind: ChangeReplaceIndex, t: t, name: ix.Name, path: ip, why: what, leftover: leftover(ix.Name), held: held})
 	}
+	// A UNIQUE constraint is listed as its index, so one retired with
+	// RetireConstraint is found here too.
+	retired := slices.Concat(p.h.retired[tp+" index"], p.h.retired[tp+" constraint"])
 	undeclared := p.undeclaredIndexes(lt, matched)
+	// One its owner retires is spoken for: what is declared beside it takes
+	// its place, or has more to it than the catalogue says, as a retired
+	// index's INCLUDE.
+	nobodys := slices.DeleteFunc(slices.Clone(undeclared), func(li schema.Index) bool { return slices.Contains(retired, li.Name) })
 	for _, c := range missing {
-		dup, ok := p.sameShape(t.desc, lt, *c.desc, undeclared)
+		dup, ok := p.sameShape(t.desc, lt, *c.desc, nobodys)
 		switch {
 		case ok && c.name == "":
 			p.refuse(c.path, fmt.Sprintf("the database has index %q with the same shape and no definition declares it; declaring this key would make a second copy. Declare that index by its name instead", dup), nil)
@@ -701,9 +718,6 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.planIndex(c)
 	}
-	// A UNIQUE constraint is listed as its index, so one retired with
-	// RetireConstraint is found here too.
-	retired := slices.Concat(p.h.retired[tp+" index"], p.h.retired[tp+" constraint"])
 	left := map[string]bool{}
 	if p.engine == render.DialectSQLite {
 		// Its index has a name of SQLite's own, and may be another
@@ -711,14 +725,15 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		for _, name := range sortedNames(retired) {
 			if u := uniqueNamed(lt, name); u != nil {
 				left[u.Index] = true
-				p.retiredLeft(tp + " index " + quote(name))
+				ip := tp + " index " + quote(name)
+				p.retiredLeft(ip, ip, tp+" constraint "+quote(name))
 			}
 		}
 	}
 	for _, name := range undeclaredNames(lt, undeclared, matched) {
 		ip := tp + " index " + quote(name)
 		if slices.Contains(retired, name) {
-			p.retiredLeft(ip)
+			p.retiredLeft(ip, ip, tp+" constraint "+quote(name))
 			continue
 		}
 		if left[name] {
@@ -726,6 +741,40 @@ func (p *planner) compareIndexes(t ownedTable, lt catalog.Table) {
 		}
 		p.report(ip, "the database has this index and no definition declares it; left in place")
 	}
+}
+
+// keysAreColumns reports whether the CREATE INDEX t's builder carries for name
+// has the columns given for its keys, in their order, though it writes them as
+// expressions: Postgres and SQLite keep ("name") as the column it is, with a
+// COLLATE inside the parentheses too, so the index the database has is the one
+// declared. False when a key is more than a column, and true, nothing being
+// known against the index, when no builder carries it.
+func (p *planner) keysAreColumns(t ownedTable, name string, columns []string) bool {
+	var build func() (ddl.Script, error)
+	var err error
+	switch p.engine {
+	case render.DialectPostgres:
+		build, _, err = carriedIndex[pg.Dialect](t.def, name, false)
+	case render.DialectSQLite:
+		build, _, err = carriedIndex[sqliteddl.Dialect](t.def, name, false)
+	default:
+		// MySQL refuses a column written as an expression.
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	script, err := build()
+	if err != nil || len(script) != 1 {
+		return false
+	}
+	keys := make([]string, len(columns))
+	for i, c := range columns {
+		keys[i] = `\(*(?:` + regexp.QuoteMeta(p.cfg.Dialect.QuoteIdent(c)) + `|` + regexp.QuoteMeta(c) + `)(?: COLLATE [^,()]+)?\)*(?: [^,()]*)?`
+	}
+	on := regexp.QuoteMeta(" ON ") + `(?:\S+\.)?` + regexp.QuoteMeta(p.cfg.Dialect.QuoteIdent(t.desc.Name)) + `(?: USING \S+)? \(`
+	is, err := regexp.MatchString(on+strings.Join(keys, ", ")+`\)(?: |$)`, script[0].SQL)
+	return err == nil && is
 }
 
 // keyPath is the path an unnamed key, which only MySQL declares, has in a
@@ -821,11 +870,14 @@ func undeclaredNames(lt catalog.Table, undeclared []schema.Index, matched map[st
 	return slices.Compact(names)
 }
 
-// sameShape is the name of the first undeclared live index with the shape of
+// sameShape is the name of the first of undeclared, live indexes, with the shape of
 // the declared ix, its columns, uniqueness, key orders and predicate, and
 // whether there is one: building ix would make a second copy of it (decision
-// A12). A predicate the engine could not compare is not the same shape.
+// A12). A predicate the engine could not compare is not the same shape. What
+// the index is beside its keys (factsDifference) is not looked at: another
+// method or another INCLUDE still reads as the index under its old name.
 func (p *planner) sameShape(t schema.Table, lt catalog.Table, ix schema.Index, undeclared []schema.Index) (string, bool) {
+	ix.Method = ""
 	for _, li := range undeclared {
 		if _, differ := p.indexDifference(t, lt, ix, li, ""); !differ {
 			return li.Name, true
@@ -837,8 +889,8 @@ func (p *planner) sameShape(t schema.Table, lt catalog.Table, ix schema.Index, u
 // indexDifference says how a declared index differs from a live one of lt,
 // and whether it does: its columns, its uniqueness and whether a unique one
 // counts NULL as a value (NULLS NOT DISTINCT), the key orders it states,
-// the collations its keys state of their own (catalog.KeyCollationDifference)
-// and its predicate. Two predicates whose texts differ are judged by the
+// the collations its keys state of their own (catalog.KeyCollationDifference),
+// what it is beside its keys (factsDifference) and its predicate. Two predicates whose texts differ are judged by the
 // engine's answer canonicalise gathered; one it could not give is reported
 // once, when the owner adopts the index (path not empty and not declared
 // before), and otherwise not judged.
@@ -857,6 +909,7 @@ func (p *planner) indexDifference(t schema.Table, lt catalog.Table, ix, li schem
 	if d, l := catalog.OrderDifference(ix, li); d != nil {
 		what = append(what, fmt.Sprintf("order: live %s, declared %s", strings.Join(l, ", "), strings.Join(d, ", ")))
 	}
+	what = append(what, factsDifference(ix, li)...)
 	switch {
 	case (ix.Where == "") != (li.Where == ""):
 		what = append(what, fmt.Sprintf("predicate: live %s, declared %s", whereText(li.Where), whereText(ix.Where)))
@@ -875,6 +928,44 @@ func (p *planner) indexDifference(t schema.Table, lt catalog.Table, ix, li schem
 		}
 	}
 	return strings.Join(what, "; "), len(what) > 0
+}
+
+// factsDifference says how a declared index differs from a live one in its
+// access method, its INCLUDE columns and its keys' operator classes, when both
+// state them (schema.Index.Method): MySQL and SQLite never do, nor a
+// description written by hand before there was a place for them. A key that
+// names no class has the default one for its type, which the catalogue names
+// and marks. The classes of another method or of other keys are not compared.
+func factsDifference(ix, li schema.Index) []string {
+	if ix.Method == "" || li.Method == "" {
+		return nil
+	}
+	var what []string
+	if ix.Method != li.Method {
+		what = append(what, fmt.Sprintf("method: live %s, declared %s", li.Method, ix.Method))
+	}
+	if !slices.Equal(ix.Include, li.Include) {
+		what = append(what, fmt.Sprintf("included columns: live %s, declared %s", cols(li.Include), cols(ix.Include)))
+	}
+	if ix.Method != li.Method || !slices.Equal(ix.Columns, li.Columns) {
+		return what
+	}
+	for i, c := range ix.Columns {
+		d, l := opClassAt(ix, i), opClassAt(li, i)
+		if d.Name != l.Name && (d.Name != "" || !l.Default) {
+			what = append(what, fmt.Sprintf("operator class of %s: live %s, declared %s", c, cmp.Or(l.Name, "the default"), cmp.Or(d.Name, "the default")))
+		}
+	}
+	return what
+}
+
+// opClassAt is the operator class of key i of ix, the zero value, the default
+// one, when it states none.
+func opClassAt(ix schema.Index, i int) schema.OpClass {
+	if i < len(ix.OpClasses) {
+		return ix.OpClasses[i]
+	}
+	return schema.OpClass{}
 }
 
 // keyCollationDrift reports whether the declared index ix differs from the
@@ -959,7 +1050,7 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 			continue
 		}
 		if p.engine == render.DialectSQLite && g.Name != fk.Name && slices.Contains(p.h.renamedFrom[fp], g.Name) {
-			p.needRebuild(ChangeRenameConstraint, fp, fmt.Sprintf("from %q; breaking: a release from before it still uses %q", g.Name, g.Name), EffectBreaking, nil)
+			p.needRename(fp, g.Name, nil)
 			continue
 		}
 		if notValid[g.Name] {
@@ -977,7 +1068,7 @@ func (p *planner) compareForeignKeys(ot ownedTable, lt catalog.Table) {
 		}
 		fp := tp + " foreign_key " + quote(name)
 		if slices.Contains(retired, g.Name) {
-			p.retiredLeft(fp)
+			p.retiredLeft(fp, tp+" constraint "+quote(g.Name))
 			continue
 		}
 		p.report(fp, fmt.Sprintf("the database has a foreign key %s to %s and no definition declares it; left in place", cols(g.Columns), g.RefTable))
@@ -1047,8 +1138,12 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 				// the rename is the rebuild's, not a change of the rename
 				// phase (plan_rename.go).
 				matched[old] = true
-				p.needRebuild(ChangeRenameConstraint, cp, fmt.Sprintf("from %q; breaking: a release from before it still uses %q", old, old), EffectBreaking,
-					violationsCheck(tableRef(t).Qualified(p.cfg.Dialect), t.PrimaryKey, c))
+				p.needRename(cp, old, violationsCheck(tableRef(t).Qualified(p.cfg.Dialect), t.PrimaryKey, c))
+				if m, _ := catalog.PredicatesByText(t, c.Expr, liveByName[old].Expr); m != catalog.PredicateSame {
+					// A rule that may have changed with its name is not put
+					// off as a name is.
+					p.rebuild[len(p.rebuild)-1].nameOnly = false
+				}
 				continue
 			}
 			if addedWithItsColumn(ot.def, c.Name, lt) {
@@ -1099,7 +1194,7 @@ func (p *planner) compareChecks(ot ownedTable, lt catalog.Table) {
 	for _, n := range names {
 		cp := tp + " check " + quote(n)
 		if slices.Contains(retired, n) {
-			p.retiredLeft(cp)
+			p.retiredLeft(cp, tp+" constraint "+quote(n))
 			continue
 		}
 		p.report(cp, "the database has this check and no definition declares it; left in place")
