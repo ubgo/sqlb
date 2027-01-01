@@ -707,6 +707,7 @@ func (s *session) applyDrops(ctx context.Context, res *Result, owners []owned) e
 	if len(s.toDrop(owners)) == 0 {
 		return nil
 	}
+	again := s.runner.replans()
 planning:
 	for {
 		var p dropPhase
@@ -728,6 +729,9 @@ planning:
 				return err
 			}
 			if out == replan {
+				if err := again.count(at, c); err != nil {
+					return err
+				}
 				continue planning
 			}
 			at = at.after(c)

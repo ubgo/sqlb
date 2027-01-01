@@ -185,4 +185,11 @@ var (
 	// in the plan, so none of its owner's changes run, and the refusal is
 	// also ErrRefused.
 	ErrPoolerNeedsDirect = errors.New("migrate: a change that cannot run in a transaction needs Config.Direct, a connection without a transaction pooler")
+	// ErrLedgerUnsettled is a change planned over and over from a ledger that
+	// does not move, and that stood elsewhere each time the change was to
+	// run: what the run reads in its plan and in the change's transaction are
+	// not one table, as behind a pooler whose server connections have
+	// different search_paths. Every change before it is applied and recorded.
+	// LedgerConfig.Schema names the ledger's schema for every connection.
+	ErrLedgerUnsettled = errors.New("migrate: the ledger a plan is made from is not the one its change finds; name its schema with LedgerConfig.Schema, or run on a direct connection")
 )

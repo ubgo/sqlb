@@ -94,7 +94,15 @@ func (l Ledger) RunLocked(ctx context.Context, db *sql.DB, fn func(ctx context.C
 	if fn == nil {
 		return errNoFunc
 	}
-	l, conn, err := l.runConn(ctx, db)
+	pin := l.runConn
+	if !l.lockInSchema {
+		// The ledger is not read, and its lock is named already.
+		pin = func(ctx context.Context, db *sql.DB) (Ledger, *sql.Conn, error) {
+			conn, err := l.pinConn(ctx, db)
+			return l, conn, err
+		}
+	}
+	l, conn, err := pin(ctx, db)
 	if err != nil {
 		return fmt.Errorf("migrate: a connection for RunLocked: %w", err)
 	}

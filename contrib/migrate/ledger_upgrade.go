@@ -46,21 +46,21 @@ func (l Ledger) createLedger() (ddl.Script, error) {
 // database with no ledger. On a ledger an earlier release created it does
 // nothing, and the next start's upgradeTable adds what is missing.
 func (l Ledger) createTable() (ddl.Script, error) {
-	owner := sqlb.Col[string](l.table, colOwner)
-	name := sqlb.Col[string](l.table, colName)
+	owner := sqlb.Col[string](l.relation(), colOwner)
+	name := sqlb.Col[string](l.relation(), colName)
 	cols := append([]ddl.ColumnSpec{
 		ddl.Column(owner),
 		ddl.Column(name),
-		ddl.Column(sqlb.Col[string](l.table, colChecksum)),
-		ddl.Column(sqlb.Col[string](l.table, colAppliedAt)),
+		ddl.Column(sqlb.Col[string](l.relation(), colChecksum)),
+		ddl.Column(sqlb.Col[string](l.relation(), colAppliedAt)),
 	}, l.addedColumns()...)
 	switch render.DialectName(l.dialect) {
 	case render.DialectPostgres:
-		return pg.CreateTable(l.table).IfNotExists().Column(cols[0], cols[1:]...).Clause(pg.PrimaryKey(owner, name)).Build()
+		return pg.CreateTable(l.relation()).IfNotExists().Column(cols[0], cols[1:]...).Clause(pg.PrimaryKey(owner, name)).Build()
 	case render.DialectMySQL:
-		return mysql.CreateTable(l.table).IfNotExists().Column(cols[0], cols[1:]...).Clause(mysql.PrimaryKey(owner, name)).Build()
+		return mysql.CreateTable(l.relation()).IfNotExists().Column(cols[0], cols[1:]...).Clause(mysql.PrimaryKey(owner, name)).Build()
 	default:
-		return sqlite.CreateTable(l.table).IfNotExists().Column(cols[0], cols[1:]...).Clause(sqlite.PrimaryKey(owner, name)).Build()
+		return sqlite.CreateTable(l.relation()).IfNotExists().Column(cols[0], cols[1:]...).Clause(sqlite.PrimaryKey(owner, name)).Build()
 	}
 }
 
@@ -91,19 +91,19 @@ func (l Ledger) upgradeTable() (ddl.Script, error) {
 // state's encoding or a change's description, so those two are MEDIUMTEXT
 // there, which holds 16 MB; the other engines' text has no length.
 func (l Ledger) addedColumns() []ddl.ColumnSpec {
-	detail := ddl.Column(sqlb.Col[*string](l.table, colDetail))
-	state := ddl.Column(sqlb.Col[*string](l.table, colState))
+	detail := ddl.Column(sqlb.Col[*string](l.relation(), colDetail))
+	state := ddl.Column(sqlb.Col[*string](l.relation(), colState))
 	if render.DialectName(l.dialect) == render.DialectMySQL {
 		detail = detail.As(ddl.RawType[*string]("MEDIUMTEXT"))
 		state = state.As(ddl.RawType[*string]("MEDIUMTEXT"))
 	}
 	return []ddl.ColumnSpec{
-		ddl.Column(sqlb.Col[*int64](l.table, colSeq)),
-		ddl.Column(sqlb.Col[*string](l.table, colKind)),
-		ddl.Column(sqlb.Col[*int64](l.table, colGeneration)),
-		ddl.Column(sqlb.Col[*string](l.table, colEffect)),
+		ddl.Column(sqlb.Col[*int64](l.relation(), colSeq)),
+		ddl.Column(sqlb.Col[*string](l.relation(), colKind)),
+		ddl.Column(sqlb.Col[*int64](l.relation(), colGeneration)),
+		ddl.Column(sqlb.Col[*string](l.relation(), colEffect)),
 		detail,
-		ddl.Column(sqlb.Col[*string](l.table, colAppliedBy)),
+		ddl.Column(sqlb.Col[*string](l.relation(), colAppliedBy)),
 		state,
 	}
 }
@@ -124,17 +124,17 @@ func (l Ledger) addColumn(c ddl.ColumnSpec) (ddl.Script, error) {
 	var guard string
 	switch render.DialectName(l.dialect) {
 	case render.DialectPostgres:
-		script, err = pg.AlterTable(l.table).Clause(pg.AddColumnIfNotExists(c)).Build()
-		guard = "SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass(" + a.Literal(l.table.Qualified(l.dialect)) + ") AND attname = " + a.Literal(c.ColumnName()) + " AND NOT attisdropped"
+		script, err = pg.AlterTable(l.relation()).Clause(pg.AddColumnIfNotExists(c)).Build()
+		guard = "SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass(" + a.Literal(l.relation().Qualified(l.dialect)) + ") AND attname = " + a.Literal(c.ColumnName()) + " AND NOT attisdropped"
 	case render.DialectMySQL:
-		script, err = mysql.AlterTable(l.table).Action(ddl.AddColumn(c)).Build()
+		script, err = mysql.AlterTable(l.relation()).Action(ddl.AddColumn(c)).Build()
 		db := "DATABASE()"
 		if l.table.Schema != "" {
 			db = a.Literal(l.table.Schema)
 		}
 		guard = "SELECT 1 FROM information_schema.columns WHERE table_schema = " + db + " AND table_name = " + a.Literal(l.table.Name) + " AND column_name = " + a.Literal(c.ColumnName())
 	default:
-		script, err = sqlite.AlterTable(l.table).Action(ddl.AddColumn(c)).Build()
+		script, err = sqlite.AlterTable(l.relation()).Action(ddl.AddColumn(c)).Build()
 		guard = "SELECT 1 FROM pragma_table_info(" + a.Literal(l.table.Name) + ") WHERE name = " + a.Literal(c.ColumnName())
 	}
 	if err = errors.Join(err, a.Err()); err != nil {
@@ -158,7 +158,7 @@ func (l Ledger) presentColumns(ctx context.Context, q execQuerier) (map[string]b
 	switch render.DialectName(l.dialect) {
 	case render.DialectPostgres:
 		query = "SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped"
-		args = []any{l.table.Qualified(l.dialect)}
+		args = []any{l.relation().Qualified(l.dialect)}
 	case render.DialectMySQL:
 		query = "SELECT column_name FROM information_schema.columns WHERE table_schema = " + mysqlLedgerSchema + " AND table_name = ?"
 		args = []any{l.table.Schema, l.table.Name}

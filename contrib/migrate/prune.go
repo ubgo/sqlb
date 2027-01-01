@@ -156,6 +156,7 @@ func Prune(ctx context.Context, db *sql.DB, cfg Config, p Pruning, confirmed Cha
 		if err := s.ledger.upgrade(ctx, s.conn); err != nil {
 			return err
 		}
+		again := s.runner.replans()
 	planning:
 		for {
 			var pp prunePhase
@@ -179,6 +180,9 @@ func Prune(ctx context.Context, db *sql.DB, cfg Config, p Pruning, confirmed Cha
 					return err
 				}
 				if out == replan {
+					if err := again.count(at, c); err != nil {
+						return err
+					}
 					continue planning
 				}
 				at = at.after(c)
@@ -501,7 +505,7 @@ func (l Ledger) states(ctx context.Context, q execQuerier) ([]stateRow, error) {
 	}
 	d := l.dialect
 	query := "SELECT " + d.QuoteIdent(colOwner) + ", " + d.QuoteIdent(colName) + ", " + d.QuoteIdent(colState) +
-		" FROM " + l.table.Qualified(d) + " WHERE " + d.QuoteIdent(colKind) + " = " + d.Placeholder(1) +
+		" FROM " + l.relation().Qualified(d) + " WHERE " + d.QuoteIdent(colKind) + " = " + d.Placeholder(1) +
 		" ORDER BY " + d.QuoteIdent(colSeq)
 	rows, err := q.QueryContext(ctx, query, string(RowState))
 	if err != nil {

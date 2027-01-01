@@ -22,11 +22,11 @@ import (
 // so naming the schema and reaching it by search_path is one lock.
 //
 // The schema is current_schema(), read once when the run pins its
-// connection. It is the schema of the ledger the run uses, whatever else is
-// on the search_path: every run starts with CREATE TABLE IF NOT EXISTS, which
-// looks in and creates in that schema alone, and an unqualified name then
-// finds that table first. Reading it once keeps the lock's release on the key
-// that was taken when a migration changes the search_path.
+// connection, and every statement of the run names the ledger by it
+// (Ledger.relation), so the lock and the ledger are of one schema whatever
+// else is on the search_path. Reading it once keeps the lock's release on the
+// key that was taken, and the rows in the ledger that was read, when a
+// migration changes the search_path.
 //
 // Releases up to v0.1.40 take the bare table name, exclusively. A run takes
 // it as well, shared: runs of this release share it, so tenants do not wait
@@ -105,22 +105,39 @@ func (cfg Config) lockFollowsSchema(lock Locker) bool {
 }
 
 // runConn pins one connection of db for a run and returns the ledger with
-// its lock named for that connection.
+// its table and its lock named for that connection.
 func (l Ledger) runConn(ctx context.Context, db *sql.DB) (Ledger, *sql.Conn, error) {
 	conn, err := l.pinConn(ctx, db)
-	if err != nil || !l.lockInSchema {
+	if err != nil {
 		return l, conn, err
+	}
+	at, err := l.at(ctx, conn)
+	if err != nil {
+		return l, nil, errors.Join(err, conn.Close())
+	}
+	return at, conn, nil
+}
+
+// at is the ledger as conn reaches it: on Postgres, one whose table names no
+// schema is the connection's schema's, and so is its lock when lockInSchema
+// says so. Every other ledger is returned as it is, with nothing read.
+func (l Ledger) at(ctx context.Context, conn *sql.Conn) (Ledger, error) {
+	if render.DialectName(l.dialect) != render.DialectPostgres || l.table.Schema != "" {
+		return l, nil
 	}
 	var name sql.NullString
 	if err := conn.QueryRowContext(ctx, "SELECT current_schema()").Scan(&name); err != nil {
-		return l, nil, errors.Join(fmt.Errorf("the connection's schema, which names the migration lock: %w", err), conn.Close())
+		return l, fmt.Errorf("migrate: the connection's schema, which the ledger %s is in: %w", l.label(), err)
 	}
 	// With no schema on the search_path there is no ledger to create or
 	// read; the run fails there, under the bare name.
 	if name.Valid {
-		l.lock = inSchema(l.lock, AdvisoryKey(ddl.RefTableName(name.String, l.table.Name)))
+		l.home = name.String
+		if l.lockInSchema {
+			l.lock = inSchema(l.lock, AdvisoryKey(ddl.RefTableName(name.String, l.table.Name)))
+		}
 	}
-	return l, conn, nil
+	return l, nil
 }
 
 // inSchema is lock, built for the bare table name, with own as its key and

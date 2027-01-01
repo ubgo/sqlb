@@ -581,6 +581,7 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 		// ledgers: once per owner, after its changes and before its state
 		// row, and the owner is planned again from the ledger it wrote.
 		completed := false
+		again := s.runner.replans()
 	planning:
 		for {
 			var p ownerPlan
@@ -636,6 +637,9 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 					return err
 				}
 				if out == replan {
+					if err := again.count(at, c); err != nil {
+						return err
+					}
 					continue planning
 				}
 				at = at.after(c)
