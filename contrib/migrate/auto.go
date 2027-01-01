@@ -1181,10 +1181,14 @@ func (o owned) migrations() []Migration {
 // records its row as Ledger.Apply would, with the ledger's seq and the
 // owner's generation besides.
 func migrationChange(o owned, m Migration) change {
-	return change{
+	c := change{
 		owner: o.c.Owner, kind: RowMigration, path: migrationPath(m.Name),
-		generation: int64(o.c.Generation), script: m.Script, name: m.Name,
+		generation: int64(o.c.Generation), script: m.Script, name: m.Name, leavesTables: m.leavesTables,
 	}
+	for _, d := range m.drops {
+		c.drops = append(c.drops, retirementPath(RetireConstraint(d)))
+	}
+	return c
 }
 
 // migrationPath is how a hand-written migration is named in a finding, an

@@ -175,7 +175,8 @@ type ownedState struct {
 	enums           []schema.Enum
 	hints           stateHints
 	// migrated is true once a hand-written migration of the owner ran since
-	// its last state op, whose effect is the definitions of the next (V4).
+	// its last state op, whose effect is the definitions of the next (V4);
+	// one that leaves the tables (Op.LeavesTables) is not counted.
 	migrated bool
 	// relaxing are the changes since the last state op that make a column
 	// nullable or rebuild a table (relax): a column the next state op
@@ -267,6 +268,10 @@ func (f *foldedSource) add(op Op) error {
 		f.owned[op.Owner] = next
 		for _, r := range o.relaxing {
 			f.relax(r, h.retired)
+		}
+	case op.Row == RowMigration && op.LeavesTables:
+		for _, path := range op.Drops {
+			f.drop(path)
 		}
 	case op.Row == RowMigration:
 		o.migrated = true

@@ -204,6 +204,8 @@ func (w *goWriter) op(op Op) {
 	w.str("Detail", op.Detail)
 	w.flag("Rewrites", op.Rewrites)
 	w.str("Name", op.Name)
+	w.flag("LeavesTables", op.LeavesTables)
+	w.list("Drops", op.Drops)
 	w.num("Version", op.Version)
 	w.flag("Replaces", op.Replaces)
 	w.str("DoneBy", op.DoneBy)

@@ -103,6 +103,8 @@ func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
 	twice.Migrations = []Migration{{Name: "0001", Script: ddl.Script{{SQL: "SELECT 1"}}}, {Name: "0001", Script: ddl.Script{{SQL: "SELECT 2"}}}}
 	noScript := widgets()
 	noScript.Migrations = []Migration{{Name: "0001"}}
+	dropsNothing := widgets()
+	dropsNothing.Migrations = []Migration{Migration{Name: "0001", Script: ddl.Script{{SQL: "SELECT 1"}}}.OnlyDrops(ddl.TableConstraint{Name: "widgets_old"})}
 	for _, c := range []struct {
 		name string
 		db   *sql.DB
@@ -118,6 +120,7 @@ func TestOpen_RefusesBeforeReadingAnything(t *testing.T) {
 		{"an invalid contribution", db, cfg, []Contribution{{Owner: "app", Generation: 1}}, errInvalidContribution, true},
 		{"a migration with no name", db, cfg, []Contribution{noName}, ErrBadMigration, false},
 		{"a migration name used twice", db, cfg, []Contribution{twice}, ErrBadMigration, false},
+		{"a migration that drops a constraint of no name", db, cfg, []Contribution{dropsNothing}, ErrBadMigration, false},
 		{"a migration with no script", db, cfg, []Contribution{noScript}, ErrBadMigration, false},
 		{"a legacy ledger with no owner", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Table: "old_migrations"}}}, []Contribution{widgets()}, errBadLegacyLedger, true},
 		{"a legacy ledger of an owner no contribution has", db, Config{Dialect: pg.Dialect{}, Legacy: []LegacyLedger{{Owner: "acme/widget"}}}, []Contribution{widgets()}, errBadLegacyLedger, true},

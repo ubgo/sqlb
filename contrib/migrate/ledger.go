@@ -33,6 +33,27 @@ type Migration struct {
 	Owner  string
 	Name   string
 	Script ddl.Script
+	// leavesTables and drops are what OnlyDrops says.
+	leavesTables bool
+	drops        []ddl.TableConstraint
+}
+
+// OnlyDrops says that the script drops the constraints given, checks, foreign
+// keys or unique constraints, and makes and changes nothing else the
+// definitions declare; with none, that it touches no table of theirs at all,
+// as one that makes a schema or a type, or looks at the rows. Diff cannot
+// know what a script does without running it, and takes one that says nothing
+// to make the owner's definitions, so the file it writes holds no other
+// change of that owner. With this word it plans the owner from the tables the
+// files reach, less the constraints, and the file holds the rest of the
+// release too. A constraint may be declared still: the plan then makes it
+// again, which is how one is changed under its name. Each names its table as
+// it is called when the migration runs, before the owner's renames. Auto
+// reads the database once the migration ran and needs no word, and a Ledger
+// does not read it.
+func (m Migration) OnlyDrops(constraints ...ddl.TableConstraint) Migration {
+	m.leavesTables, m.drops = true, constraints
+	return m
 }
 
 // The ledger's errors.
@@ -45,7 +66,8 @@ var (
 	// the migration lock, or on SQLite the database's own write lock.
 	ErrLocked = errors.New("migrate: another process holds the migration lock")
 	// ErrBadMigration is a migration with no owner, no name, no statements,
-	// or a name used twice in one Apply.
+	// or a name used twice in one Apply, or one whose OnlyDrops names a
+	// constraint with no name or no table.
 	ErrBadMigration = errors.New("migrate: a migration needs an owner, a name and a script, and a name used once")
 	// ErrNoLedgerDialect is a Ledger for a dialect it has no table for.
 	ErrNoLedgerDialect = errors.New("migrate: the ledger supports postgres, mysql and sqlite")
@@ -486,6 +508,11 @@ func validate(ms []Migration) error {
 		k := [2]string{m.Owner, m.Name}
 		if m.Owner == "" || m.Name == "" || len(m.Script) == 0 || seen[k] {
 			return fmt.Errorf("%w: %q/%q", ErrBadMigration, m.Owner, m.Name)
+		}
+		for _, c := range m.drops {
+			if c.Name == "" || c.Table.Name == "" {
+				return fmt.Errorf("%w: %q/%q: OnlyDrops names a constraint with no name or no table (table %q, constraint %q)", ErrBadMigration, m.Owner, m.Name, c.Table.Name, c.Name)
+			}
 		}
 		seen[k] = true
 	}

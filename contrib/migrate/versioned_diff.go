@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/ubgo/sqlb/render"
@@ -42,7 +43,9 @@ var errRenamedTwice = errors.New("migrate: a rename was planned again after it w
 // migrations the files do not record are copied with their owner and name,
 // so their rows are the rows Auto writes; their effect on the tables is
 // taken to be the owner's definitions, which Up verifies once every file has
-// run (V4). No database is read. A file with no operations means the
+// run (V4), unless every one the file copies for the owner says what it
+// drops (Migration.OnlyDrops), when the owner's other changes are planned
+// beside them. No database is read. A file with no operations means the
 // directory already holds every change.
 //
 // It returns ErrInvalid for a contribution, Config or option it refuses,
@@ -149,8 +152,14 @@ func (s *session) diffOps(ctx context.Context, src *foldedSource) ([]Op, error) 
 				add(p.migrations)
 				// What a hand-written migration makes cannot be known
 				// without running it; it is taken to be the definitions
-				// (V4), and Up verifies it.
-				src.declare(o)
+				// (V4), and Up verifies it, unless each said that it makes
+				// none of them (Migration.OnlyDrops).
+				if slices.ContainsFunc(p.migrations, func(c change) bool { return !c.leavesTables }) {
+					src.declare(o)
+				}
+				if addErr != nil {
+					return nil, addErr
+				}
 				continue
 			case len(p.renames) > 0:
 				for _, c := range p.renames {

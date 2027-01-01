@@ -72,6 +72,12 @@ type change struct {
 	// a RowExtension change's extension, whose row is extension/<name>.
 	// Empty for every other kind.
 	name string
+	// leavesTables is true for a hand-written migration that said
+	// (Migration.OnlyDrops) it changes nothing the definitions declare but
+	// for dropping the constraints at the paths drops; only a versioned diff
+	// reads either.
+	leavesTables bool
+	drops        []string
 	// version is a RowStep change's version, which names its row and is its
 	// checksum; zero for every other kind.
 	version int
