@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/vet/cmd/sqlb 0.1.13] - 2027-01-01
+
+### Changed
+
+- **`contrib/vet/cmd/sqlb` requires the root v0.1.24** (it required v0.1.23), so `go install github.com/ubgo/sqlb/contrib/vet/cmd/sqlb@latest` builds the command from the newest releases of this repository's modules.
+
 ## [contrib/migrate 0.1.43] - 2027-01-01
 
 ### Changed
