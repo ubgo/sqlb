@@ -16,14 +16,14 @@ import (
 // key referencing its own table compares a row with another row.
 func TestOrphansQuery_SkipsNullKeysAndReadsItsOwnTable(t *testing.T) {
 	d := pg.Dialect{}
-	got := orphansQuery(d, `"orders"`, schema.ForeignKey{Name: "orders_widget_fk", Columns: []string{"shop_id", "widget_id"}, RefTable: "acme.widgets", RefColumns: []string{"shop_id", "id"}})
+	got := orphansQuery(d, `"orders"`, "", schema.ForeignKey{Name: "orders_widget_fk", Columns: []string{"shop_id", "widget_id"}, RefTable: "acme.widgets", RefColumns: []string{"shop_id", "id"}})
 	want := `SELECT CAST("child"."shop_id" AS text), CAST("child"."widget_id" AS text) FROM "orders" AS "child" ` +
 		`WHERE "child"."shop_id" IS NOT NULL AND "child"."widget_id" IS NOT NULL ` +
 		`AND NOT EXISTS (SELECT 1 FROM "acme"."widgets" AS "parent" WHERE "parent"."shop_id" = "child"."shop_id" AND "parent"."id" = "child"."widget_id") LIMIT 1`
 	if got != want {
 		t.Errorf("composite key across schemas:\n got  %s\n want %s", got, want)
 	}
-	got = orphansQuery(d, `"widgets"`, schema.ForeignKey{Name: "widgets_parent_fk", Columns: []string{"parent_id"}, RefTable: "widgets", RefColumns: []string{"id"}})
+	got = orphansQuery(d, `"widgets"`, "", schema.ForeignKey{Name: "widgets_parent_fk", Columns: []string{"parent_id"}, RefTable: "widgets", RefColumns: []string{"id"}})
 	want = `SELECT CAST("child"."parent_id" AS text) FROM "widgets" AS "child" WHERE "child"."parent_id" IS NOT NULL ` +
 		`AND NOT EXISTS (SELECT 1 FROM "widgets" AS "parent" WHERE "parent"."id" = "child"."parent_id") LIMIT 1`
 	if got != want {

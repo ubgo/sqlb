@@ -138,6 +138,9 @@ type planner struct {
 	// after every other change of the owner (diff says why).
 	constraintChanges []change
 	findings          []Finding
+	// renaming is the name each object a planned rename is of has now, by its
+	// path (planRenames).
+	renaming map[string]string
 	// rebuild is every difference of the SQLite table being compared that
 	// only a rebuild makes (plan_sqlite.go).
 	rebuild []rebuildDifference

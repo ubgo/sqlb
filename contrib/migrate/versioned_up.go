@@ -150,7 +150,9 @@ func recordedFiles(rows []AppliedMigration) (map[string]recordedFile, error) {
 // the compiled one, ErrNewerDatabase for a recorded file the directory does
 // not have, ErrOutOfOrder, ErrNotClean, ErrBadDirectory, ErrLocked, and a
 // failed operation's error naming its file, owner and object; every
-// operation before it is applied and recorded. Under Config.DryRun it reads
+// operation before it is applied and recorded. Before the first operation it
+// asks the data checks of every pending one that reads nothing an earlier one
+// makes or writes, and a check that refuses ends it with nothing applied. Under Config.DryRun it reads
 // and lists the pending files in UpResult.Pending, and writes nothing.
 func Up(ctx context.Context, db *sql.DB, cfg Config, dir Directory, opt UpOptions, cs ...Contribution) (UpResult, error) {
 	if len(cfg.Legacy) > 0 {
@@ -399,6 +401,11 @@ func (s *session) up(ctx context.Context, dir Directory, opt UpOptions, res *UpR
 		if p.record || noted {
 			c.script, c.check, c.step, c.rebuild = nil, nil, nil, nil
 		}
+		if !p.record && !noted {
+			if err := s.beforeFiles(ctx, next, rows); err != nil {
+				return err
+			}
+		}
 		c.file = &fileProgress{version: f.Version, base: f.base(), hash: f.Hash(), done: p.from + 1, total: len(f.Ops), recorded: p.record, noted: noted, since: since}
 		out, err := s.runner.apply(ctx, c, fingerprintOf(rows))
 		if err != nil {
@@ -410,6 +417,7 @@ func (s *session) up(ctx context.Context, dir Directory, opt UpOptions, res *UpR
 			}
 			continue
 		}
+		s.ahead.ran(c)
 		if !seen[f.Version] {
 			seen[f.Version] = true
 			if p.record {

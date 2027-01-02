@@ -484,10 +484,11 @@ func plainCopy(f migrate.File) migrate.File {
 	return f
 }
 
-// TestVersioned_ResumesAfterAFailedOperation: a file adding a column and a
-// unique index stops at the index, whose data check finds duplicates; the
-// column and its file row stay recorded (1 of 3), and once the duplicates
-// are gone Up resumes at the index.
+// TestVersioned_ResumesAfterAFailedOperation: a file adding a column with a
+// default and a unique index over it stops at the index, whose data check finds
+// the default twice and cannot be asked before the column is there; the column
+// and its file row stay recorded (1 of 3), and once the duplicates are gone Up
+// resumes at the index.
 func TestVersioned_ResumesAfterAFailedOperation(t *testing.T) {
 	ctx := context.Background()
 	eachAutoEngine(t, "vr", func(t *testing.T, e autoEngine, db *sql.DB) {
@@ -503,22 +504,22 @@ func TestVersioned_ResumesAfterAFailedOperation(t *testing.T) {
 			t.Fatal(err)
 		}
 		q := e.d.QuoteIdent
-		if _, err := db.Exec("INSERT INTO " + q(w.Name) + " (" + q("id") + ", " + q("name") + ") VALUES (1, 'a'), (2, 'a')"); err != nil {
+		if _, err := db.Exec("INSERT INTO " + q(w.Name) + " (" + q("id") + ", " + q("name") + ") VALUES (1, 'a'), (2, 'b')"); err != nil {
 			t.Fatal(err)
 		}
-		gen2 := widgetsAt(e, "vr", 2, colorColumn("vr"))
+		gen2 := widgetsAt(e, "vr", 2, textCol(e, "vr", "color", "red"))
 		var unique migrate.Table
-		name := sqlb.Col[string](w, "name")
+		color := sqlb.Col[string](w, "color")
 		switch e.name {
 		case render.DialectPostgres:
-			unique = gen2.Tables[0].(*ddl.CreateTableReady[pg.Dialect]).Index(pg.CreateIndex(pg.Index{Name: "vr_name_key"}, w).Unique().OnColumns(name))
+			unique = gen2.Tables[0].(*ddl.CreateTableReady[pg.Dialect]).Index(pg.CreateIndex(pg.Index{Name: "vr_color_key"}, w).Unique().OnColumns(color))
 		case render.DialectSQLite:
-			unique = gen2.Tables[0].(*ddl.CreateTableReady[sqliteddl.Dialect]).Index(sqliteddl.CreateIndex(sqliteddl.Index{Name: "vr_name_key"}, w).Unique().OnColumns(name))
+			unique = gen2.Tables[0].(*ddl.CreateTableReady[sqliteddl.Dialect]).Index(sqliteddl.CreateIndex(sqliteddl.Index{Name: "vr_color_key"}, w).Unique().OnColumns(color))
 		default:
-			unique = gen2.Tables[0].(*ddl.CreateTableReady[mysql.Dialect]).Index(mysql.CreateIndex(mysql.Index{Name: "vr_name_key"}, w).Unique().OnColumns(name))
+			unique = gen2.Tables[0].(*ddl.CreateTableReady[mysql.Dialect]).Index(mysql.CreateIndex(mysql.Index{Name: "vr_color_key"}, w).Unique().OnColumns(color))
 		}
 		gen2.Tables[0] = unique
-		next, err := migrate.Diff(ctx, cfg, dir, migrate.DiffOptions{Name: "unique_name", Now: at.Add(time.Hour)}, gen2)
+		next, err := migrate.Diff(ctx, cfg, dir, migrate.DiffOptions{Name: "unique_color", Now: at.Add(time.Hour)}, gen2)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -632,9 +633,9 @@ func TestVersioned_CopiesALibrarysMigrations(t *testing.T) {
 	})
 }
 
-// TestVersioned_UpNeedsTheStepsFunction: a file holding a Go step fails at
-// that step when Up is given no contribution registering it, every
-// operation before it applied.
+// TestVersioned_UpNeedsTheStepsFunction: a file holding a Go step is refused,
+// the step named, before its first operation when Up is given no contribution
+// registering it, and applies once it is.
 func TestVersioned_UpNeedsTheStepsFunction(t *testing.T) {
 	ctx := context.Background()
 	eachAutoEngine(t, "vs", func(t *testing.T, e autoEngine, db *sql.DB) {
@@ -649,8 +650,8 @@ func TestVersioned_UpNeedsTheStepsFunction(t *testing.T) {
 		if _, err := migrate.Up(ctx, db, cfg, dir, migrate.UpOptions{}); err == nil || !strings.Contains(err.Error(), `step "count"`) {
 			t.Fatalf("Up without the contributions: %v, want the step named", err)
 		}
-		if !tableExists(t, e, db, "vs_widgets") {
-			t.Fatal("the operations before the step were not applied")
+		if tableExists(t, e, db, "vs_widgets") {
+			t.Fatal("the operations before the step were applied")
 		}
 		if _, err := migrate.Up(ctx, db, cfg, dir, migrate.UpOptions{}, cs...); err != nil {
 			t.Fatal(err)

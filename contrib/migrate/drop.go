@@ -767,8 +767,8 @@ func (p dropPhase) into(st *OwnerStatus) {
 }
 
 // refusedDrops is ErrRefused for the drop phase, with every refusal it
-// holds, across owners: nothing was dropped, and every owner's other changes
-// before it are applied.
+// holds, across owners: nothing was dropped. Known before the run's first change,
+// nothing was changed either; else every owner's other changes are applied.
 type refusedDrops []Finding
 
 // Error lists each refusal on a line of its own, by owner and object.

@@ -349,6 +349,9 @@ planning:
 		}
 		at := p.at
 		for _, c := range p.changes {
+			if err := s.beforeChange(ctx, res, 0, c); err != nil {
+				return err
+			}
 			out, err := s.runner.apply(ctx, c, at)
 			if err != nil {
 				return privilegeError(c, err)
@@ -360,6 +363,7 @@ planning:
 				continue planning
 			}
 			at = at.after(c)
+			s.ahead.ran(c)
 			applied := c.export()
 			res.Applied = append(res.Applied, applied)
 			s.report.applied(ctx, applied)

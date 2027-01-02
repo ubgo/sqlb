@@ -236,13 +236,12 @@ func findPostgresConstraint(def Table, name string) (postgresConstraint, error) 
 // orphansQuery finds one row of table whose key fk references no row: the
 // key's columns as text. A row with a NULL in the key references nothing, as
 // MATCH SIMPLE, the default, has it, and is left out. The two tables are
-// aliased, so a key that references its own table reads correctly.
-func orphansQuery(d render.Dialect, table string, fk schema.ForeignKey) string {
-	refSchema, refName, qualified := strings.Cut(fk.RefTable, ".")
-	if !qualified {
-		refSchema, refName = "", fk.RefTable
+// aliased, so a key that references its own table reads correctly. ref is the
+// referenced one as the query reads it, empty for the table fk names.
+func orphansQuery(d render.Dialect, table, ref string, fk schema.ForeignKey) string {
+	if ref == "" {
+		ref = tableRef(keyTable(fk.RefTable)).Qualified(d)
 	}
-	ref := sqlb.Table{Schema: refSchema, Name: refName}.Qualified(d)
 	child, parent := d.QuoteIdent("child"), d.QuoteIdent("parent")
 	texts := make([]string, len(fk.Columns))
 	conds := make([]string, 0, len(fk.Columns))

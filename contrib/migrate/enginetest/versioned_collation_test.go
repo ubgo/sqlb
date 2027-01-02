@@ -226,14 +226,14 @@ func TestVersioned_UpRefusesAColumnChangedOutsideTheFiles(t *testing.T) {
 	for _, tc := range []struct {
 		engine, name string
 		// by is what the operator ran; column the column it changed;
-		// want what labelShape reads for it after the refused Up (on
-		// Postgres the NOT NULL file before it ran).
+		// want what labelShape reads for it after the refused Up, which
+		// applied no file, the NOT NULL one before the refused included.
 		by, column, want string
 	}{
 		{render.DialectMySQL, "title's collation", "ALTER TABLE vd_widgets MODIFY title VARCHAR(40) NULL COLLATE utf8mb4_0900_ai_ci", "title", "title varchar(40) YES utf8mb4_0900_ai_ci"},
 		{render.DialectMySQL, "code's declared collation", "ALTER TABLE vd_widgets MODIFY code VARCHAR(40) NULL COLLATE utf8mb4_bin", "code", "code varchar(40) YES utf8mb4_bin"},
-		{render.DialectPostgres, "title's collation", `ALTER TABLE vd_widgets ALTER COLUMN title TYPE varchar(40) COLLATE "C"`, "title", "title character varying(40) NO C"},
-		{render.DialectPostgres, "code's declared collation", `ALTER TABLE vd_widgets ALTER COLUMN code TYPE varchar(40) COLLATE "POSIX"`, "code", "code character varying(40) NO POSIX"},
+		{render.DialectPostgres, "title's collation", `ALTER TABLE vd_widgets ALTER COLUMN title TYPE varchar(40) COLLATE "C"`, "title", "title character varying(40) YES C"},
+		{render.DialectPostgres, "code's declared collation", `ALTER TABLE vd_widgets ALTER COLUMN code TYPE varchar(40) COLLATE "POSIX"`, "code", "code character varying(40) YES POSIX"},
 	} {
 		t.Run(tc.engine+"/"+tc.name, func(t *testing.T) {
 			e := autoEngines()[tc.engine]
@@ -254,9 +254,9 @@ func TestVersioned_UpRefusesAColumnChangedOutsideTheFiles(t *testing.T) {
 			if _, err := db.Exec(tc.by); err != nil {
 				t.Fatal(err)
 			}
-			// Postgres's NOT NULL leaves the collation alone and passes; its
-			// type change restates the column and is refused. MySQL's
-			// MODIFY restates it at the NOT NULL already.
+			// Postgres's NOT NULL leaves the collation alone and would pass;
+			// its type change, a file later, restates the column and is
+			// refused. MySQL's MODIFY restates it at the NOT NULL already.
 			_, err := migrate.Up(ctx, db, cfg, dir, migrate.UpOptions{})
 			if !errors.Is(err, migrate.ErrColumnDrifted) || !strings.Contains(err.Error(), `column "`+tc.column+`"`) {
 				t.Fatalf("Up over a column changed by hand: %v, want ErrColumnDrifted naming %s", err, tc.column)

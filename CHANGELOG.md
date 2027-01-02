@@ -4,6 +4,18 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.44] - 2027-01-02
+
+### Changed
+
+- **`contrib/migrate`: a release that is refused is refused before its first change, and leaves the database as it was.** Use case: a release computes a generated column anew, or runs an `UPDATE` of one library, and makes a column of another library unique, and two rows share a value. `Auto` made every change up to the unique index and stopped there with `ErrDuplicateKeys`, and the release before it, which went on serving, read a column computed another way and rows already rewritten. `Auto` and `Up` now ask everything they can be refused for, in every owner, every pending file and the drops, before they change anything. What reads no row is refused with the error the run would have stopped with: a later owner's plan (`ErrRefused`, `ErrNewerDatabase`, `ErrUnknownMigration`), a refused drop, a change that needs `Config.Direct`, a checksum or a column that is not the recorded one; unless a change or a migration before it in the run may clear it, when it is asked again right after that one. A check of the rows is asked of the rows as the changes before it will leave them: under new names, with an added column's default, a new expression or a converted type. Each check still runs in its change too, for a row written in between. The [README](contrib/migrate/README.md#the-transaction-model) says what cannot be asked beforehand: rows that a hand-written migration, a statement or a step of the run may write, asked as soon as it ran; a column whose collation changes or an identity fills, and on MySQL one whose type changes; with `Up`, what an earlier pending operation of the same table makes; and what only the change itself shows, a lock another transaction holds for one. (#41)
+
+### Upgrading from contrib/migrate 0.1.43 or earlier
+
+- **A refused release applies nothing.** Its `Result.Applied` is empty and the next start begins at its first change; before, the changes ahead of the refused one were made and recorded. The error is the same sentinel; that of a check of the rows has `refused before the run's first change` in its text. A release that passed still passes. Nothing in the ledger or a file changes, and a database an earlier release left part way is continued as before.
+- **Each check of the rows reads its table twice** in a run of more than one change, before the run and in its change: a start that adds a unique key or a foreign key to a large table takes that much longer. No lock is held for the first reading but the one every `SELECT` takes, and no change holds its lock longer. Every owner is planned once more before the first change. A run of one change reads no table twice, and a start with nothing to do costs what it did.
+- **Code that mends the rows keeps working** in the same release, through a trigger, a view or a function too. A refusal such code may clear comes right after the code ran, so what ran before it stays made; to have a release refused with nothing made, ship the code in the release before the constraint.
+
 ## [contrib/vet/cmd/sqlb 0.1.13] - 2027-01-01
 
 ### Changed
