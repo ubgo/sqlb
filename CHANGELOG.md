@@ -4,6 +4,12 @@ All notable changes to `github.com/ubgo/sqlb` are documented here. The format fo
 
 ## [Unreleased]
 
+## [contrib/migrate 0.1.45] - 2027-01-02
+
+### Fixed
+
+- **`contrib/migrate`: on Postgres a plan is read without parallel workers.** Use case: an app starts on a database with thousands of tables, on a Postgres in a container, which has 64 MB of shared memory unless told otherwise. The catalogue's queries got a parallel plan, whose hash tables live in that memory, and `Auto` could fail with `could not resize shared memory segment` (SQLSTATE 53100). The setting holds for the plan's own transaction, which is rolled back, so the connection keeps its own.
+
 ## [contrib/migrate 0.1.44] - 2027-01-02
 
 ### Changed
