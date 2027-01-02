@@ -435,6 +435,13 @@ func TestChangeDropTable_SQLite(t *testing.T) {
 	c := liteShop{orderFK: true, retired: []migrate.Retirement{migrate.RetireTable(sqlb.Table{Name: "sb_notes"}), migrate.RetireTable(ordersT("sb"))}}.at("sb", 2)
 	c.Tables = c.Tables[:1]
 	sqliteE := autoEngines()[render.DialectSQLite]
+	if _, err := migrate.Auto(context.Background(), db, cfg, c); !errors.Is(err, migrate.ErrDropReferenced) || !strings.Contains(err.Error(), "sb_parts") {
+		t.Fatalf("want ErrDropReferenced naming sb_parts, got %v", err)
+	}
+	if !tableExists(t, sqliteE, db, "sb_orders") || !tableExists(t, sqliteE, db, "sb_notes") {
+		t.Fatal("want both tables kept, the one nothing references too")
+	}
+	liteExec(t, db, `DROP TABLE "sb_parts"`)
 	if _, err := migrate.Auto(context.Background(), db, cfg, c); !errors.Is(err, migrate.ErrBrokenView) || !strings.Contains(err.Error(), "sb_note_ids") {
 		t.Fatalf("want ErrBrokenView naming sb_note_ids, got %v", err)
 	}
@@ -442,15 +449,7 @@ func TestChangeDropTable_SQLite(t *testing.T) {
 		t.Fatal("a table a view names was dropped")
 	}
 	liteExec(t, db, `DROP VIEW "sb_note_ids"`)
-	res, err := migrate.Auto(context.Background(), db, cfg, c)
-	if !errors.Is(err, migrate.ErrDropReferenced) || !strings.Contains(err.Error(), "sb_parts") {
-		t.Fatalf("want ErrDropReferenced naming sb_parts, got %v\n%s", err, res.Applied.Text())
-	}
-	if !tableExists(t, sqliteE, db, "sb_orders") || tableExists(t, sqliteE, db, "sb_notes") {
-		t.Fatal("want sb_notes dropped and the referenced sb_orders kept")
-	}
-	liteExec(t, db, `DROP TABLE "sb_parts"`)
-	liteApplyDrop(t, db, cfg, c, migrate.ChangeDropTable)
+	liteApplyDrop(t, db, cfg, c, migrate.ChangeDropTable, migrate.ChangeDropTable)
 	if tableExists(t, sqliteE, db, "sb_orders") {
 		t.Error("the retired sb_orders is still there")
 	}

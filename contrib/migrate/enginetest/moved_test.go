@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -309,7 +310,8 @@ func TestMove_ATableGoneIsRefused(t *testing.T) {
 }
 
 // TestMove_StopsAndResumes stops a move half-way: the core declares the name
-// NOT NULL while a row holds a NULL, so that change fails after the move row
+// NOT NULL, and a row with a NULL is written once the move is made, after the
+// run asked its checks, so that change fails after the move row
 // and the plugin's state are written. The next release, with the name left
 // nullable, finishes on the record the core inherited, and the move is
 // recorded once.
@@ -320,8 +322,10 @@ func TestMove_StopsAndResumes(t *testing.T) {
 		if _, err := migrate.Auto(ctx, db, cfg, pluginOwner(e, "ms")); err != nil {
 			t.Fatal(err)
 		}
-		mustExec(t, db, "INSERT INTO ms_widgets (id) VALUES (1)")
-		res, err := migrate.Auto(ctx, db, cfg, coreOwner(e, "ms", 1, true, true))
+		mustExec(t, db, "INSERT INTO ms_widgets (id, name) VALUES (1, 'bolt')")
+		beside := cfg
+		beside.Report = slog.New(&onFirstReport{Handler: slog.DiscardHandler, run: func() { mustExec(t, db, "UPDATE ms_widgets SET name = NULL") }})
+		res, err := migrate.Auto(ctx, db, beside, coreOwner(e, "ms", 1, true, true))
 		if err == nil {
 			t.Fatalf("a NOT NULL over a NULL ran: %v", appliedKinds(res))
 		}
@@ -341,6 +345,24 @@ func TestMove_StopsAndResumes(t *testing.T) {
 			t.Errorf("the move is recorded %d times: %q", strings.Count(strings.Join(got, "\n"), "moved from"), got)
 		}
 	})
+}
+
+// onFirstReport runs run at the first line a run reports: between its changes.
+type onFirstReport struct {
+	slog.Handler
+	run func()
+}
+
+// Enabled is true for every line.
+func (*onFirstReport) Enabled(context.Context, slog.Level) bool { return true }
+
+// Handle runs run once.
+func (h *onFirstReport) Handle(context.Context, slog.Record) error {
+	if h.run != nil {
+		h.run()
+		h.run = nil
+	}
+	return nil
 }
 
 // moveReleases is the three releases of the versioned case: the plugin with

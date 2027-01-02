@@ -218,7 +218,8 @@ type LedgerConfig struct {
 // safely (a NOT NULL column with no default, an object adopted with another
 // shape), or one this release or this engine does not make. The error names
 // the owner and every refusal with what to do; nothing of that owner's plan
-// ran, and every owner before it is applied and recorded. Its pending
+// ran, and nothing of the run did when the refusal was known before its first
+// change; else every owner before it is applied and recorded. Its pending
 // hand-written migrations run first and the refusals are judged after them,
 // so those may have run. A refusal of a
 // change the engine does not make in phase 1 is also ErrNotInPhase1.
@@ -276,6 +277,12 @@ var errNoDatabase error = invalid("migrate: a run needs a database, and the *sql
 // for a legacy ledger that cannot be adopted, and the error of a change that
 // failed, whose transaction rolled back. Every change before the failure is applied and
 // recorded, and a later run continues from there; nothing is retried.
+//
+// Before its first change it asks what every owner's plan, the drops and every
+// data check of the rows may be refused for, as the changes before them will
+// leave the database, and one that refuses ends the run with nothing made. What
+// the run's own code may put right waits for that code, and what cannot be
+// asked beforehand is asked in its change (see ahead.go and ahead_plan.go).
 //
 // Under Config.DryRun it changes nothing and applies nothing, and reports
 // what it would.
@@ -433,6 +440,11 @@ type session struct {
 	conn   *sql.Conn
 	runner runner
 	report reporter
+	// ahead is what the run asked before its changes (ahead.go).
+	ahead askedAhead
+	// dropping is every owner the run is done with and this release is not
+	// older for, whose retirements the drop phase drops.
+	dropping []owned
 }
 
 // open validates cs for cfg, orders the owners by their foreign keys, builds
@@ -488,7 +500,7 @@ func prepare(cfg Config, cs []Contribution) (*session, error) {
 		return nil, err
 	}
 	cl, _ := claimsOf(owners)
-	return &session{cfg: cfg, ledger: l, owners: owners, refs: referencesOf(owners), claims: cl, report: reporter{cfg.Report}}, nil
+	return &session{cfg: cfg, ledger: l, owners: owners, refs: referencesOf(owners), claims: cl, report: reporter{cfg.Report}, ahead: askedAhead{due: true}}, nil
 }
 
 // validLegacy refuses an entry of Config.Legacy AdoptLedger would refuse,
@@ -569,10 +581,7 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 	if err := s.applyExtensions(ctx, res); err != nil {
 		return err
 	}
-	// dropping is every owner this release is not older for, whose
-	// retirements the drop phase drops.
-	var dropping []owned
-	for _, o := range s.owners {
+	for i, o := range s.owners {
 		// adopted is whether this run adopted the owner's legacy rows: once
 		// per owner, so a row a legacy ledger gains after it is counted by
 		// the plan and adopted by the next start.
@@ -602,6 +611,9 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 			// Adoption comes before anything else the owner's plan holds,
 			// and the owner is planned again from the adopted ledger.
 			if len(p.adopting) > 0 && !adopted {
+				if err := s.beforeChange(ctx, res, i, change{}); err != nil {
+					return err
+				}
 				adopted = true
 				rows, err := s.ledger.adoptInTx(ctx, s.conn, s.legacy(o), s.runner.appliedBy)
 				if err != nil {
@@ -625,6 +637,9 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 			}
 			at := p.at
 			for _, c := range steps {
+				if err := s.beforeChange(ctx, res, i, c); err != nil {
+					return err
+				}
 				if c.kind == RowState && c.owner == o.c.Owner && len(p.completing) > 0 && !completed {
 					completed = true
 					if err := s.complete(ctx, res, o); err != nil {
@@ -643,6 +658,7 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 					continue planning
 				}
 				at = at.after(c)
+				s.ahead.ran(c)
 				if c.kind != RowState {
 					applied := c.export()
 					res.Applied = append(res.Applied, applied)
@@ -652,6 +668,9 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 			if len(p.migrations) == 0 && len(p.renames) == 0 {
 				if len(p.completing) > 0 && !completed {
 					// No state row this time: the definitions did not move.
+					if err := s.beforeChange(ctx, res, i, change{}); err != nil {
+						return err
+					}
 					completed = true
 					if err := s.complete(ctx, res, o); err != nil {
 						return err
@@ -659,12 +678,12 @@ func (s *session) apply(ctx context.Context, res *Result) error {
 					continue
 				}
 				s.keep(ctx, res, p)
-				dropping = append(dropping, o)
+				s.dropping = append(s.dropping, o)
 				break
 			}
 		}
 	}
-	return s.applyDrops(ctx, res, dropping)
+	return s.applyDrops(ctx, res, s.dropping)
 }
 
 // complete completes owner o's legacy ledgers (LegacyLedger.Complete) and
@@ -842,6 +861,8 @@ type ownerPlan struct {
 	// at is where the ledger stood when the plan read it: the runner applies
 	// the plan's first change only if it still stands there.
 	at fingerprint
+	// live is the catalogue as the plan read it.
+	live catalog.Snapshot
 	// rows is the owner's ledger rows, oldest first, as the ledger holds
 	// them.
 	rows []AppliedMigration
@@ -870,6 +891,9 @@ type ownerPlan struct {
 	// migrations and before changes, which were planned as the catalogue
 	// will read once they ran.
 	renames []change
+	// renamedFrom is the name each object renames renames has until then, by
+	// its path.
+	renamedFrom map[string]string
 	// changes are the diff's changes, then the owner's statements and steps
 	// that must run, in the order written, then the owner's state row when
 	// its definitions or its generation moved since the last one.
@@ -997,6 +1021,7 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 	if err != nil {
 		return ownerPlan{}, fmt.Errorf("migrate: %s: reading the catalogue: %w", owner, err)
 	}
+	p.live = live
 	// A table another owner held is planned with what that owner recorded
 	// for it, until the owner's own state names it (moved.go).
 	moves, err := s.planMoves(ctx, src, o, h, prev, rows, live)
@@ -1044,7 +1069,7 @@ func (s *session) plan(ctx context.Context, src source, o owned) (ownerPlan, err
 		p.findings = append(p.findings, p.leftAsNewer(append(renames.changes, changes...), findings)...)
 		return p, nil
 	}
-	p.renames = renames.changes
+	p.renames, p.renamedFrom = renames.changes, renames.from
 	// The owner's statements and steps run after its tables, in the order
 	// written, so a backfill finds the columns it fills.
 	stmts, changed, stmtFindings := statementChanges(o, p.rows, madeByMigration(recorded), p.migrations, knownOf(s.legacy(o))[owner])

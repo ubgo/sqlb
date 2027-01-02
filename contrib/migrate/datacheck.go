@@ -276,25 +276,45 @@ func checkOutcome(k ChangeKind, err error) (done bool, _ error) {
 	return false, err
 }
 
-// run runs the check on q in the dialect d.
+// run runs the check on q in the dialect d, over the rows as they are.
 func (c DataCheck) run(ctx context.Context, d render.Dialect, q sqlb.DBTX) error {
+	return c.runOver(ctx, d, q, checkRows{table: c.Table})
+}
+
+// checkRows is where a check of the rows reads them from, as its SQL writes it
+// after FROM: the tables by their names, or, for a check asked before the run's
+// first change, the rows as the changes before it will leave them (ahead.go).
+type checkRows struct {
+	// table is the checked table, and ref the one a foreign key references,
+	// empty for the one the check names; a subquery has its alias, but for a
+	// foreign key's two, which the query names itself.
+	table, ref string
+	// ahead is true before the run's first change: nothing is locked then, and
+	// the check beside the change asks again.
+	ahead bool
+	// gone are the tables the run drops before, which reference nothing then.
+	gone []string
+}
+
+// runOver is run over rows.
+func (c DataCheck) runOver(ctx context.Context, d render.Dialect, q sqlb.DBTX, rows checkRows) error {
 	switch c.Kind {
 	case CheckDuplicates:
-		return runDuplicates(ctx, d, q, c)
+		return runDuplicates(ctx, d, q, c, rows.table)
 	case CheckOrphans:
-		return runOrphans(ctx, d, q, c)
+		return runOrphans(ctx, d, q, c, rows)
 	case CheckViolations:
-		return runViolations(ctx, d, q, c)
+		return runViolations(ctx, d, q, c, rows.table)
 	case CheckNulls:
-		return runNulls(ctx, d, q, c)
+		return runNulls(ctx, d, q, c, rows.table)
 	case CheckConvertsPostgres:
-		return runConvertsPostgres(ctx, q, c)
+		return runConvertsPostgres(ctx, q, c, rows)
 	case CheckConvertsMySQL:
-		return runConvertsMySQL(ctx, q, c)
+		return runConvertsMySQL(ctx, q, c, rows)
 	case CheckConvertsSQLite:
-		return runConvertsSQLite(ctx, q, c)
+		return runConvertsSQLite(ctx, q, c, rows.table)
 	case CheckNotReferenced:
-		return runNotReferenced(ctx, q, c)
+		return runNotReferenced(ctx, q, c, rows.gone)
 	case CheckCollation, CheckUnmodelled:
 		return runRestatement(ctx, d, q, c)
 	case CheckCollationChange:
@@ -362,9 +382,9 @@ func statedCollations(collations []string) []string {
 }
 
 // runDuplicates runs a CheckDuplicates.
-func runDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+func runDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck, from string) error {
 	if len(c.Exprs) > 0 {
-		return runExprDuplicates(ctx, d, q, c)
+		return runExprDuplicates(ctx, d, q, c, from)
 	}
 	// what names the index, or an unnamed key by its columns, which is all
 	// it has until the engine names it.
@@ -383,7 +403,7 @@ func runDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataChe
 		}
 		collated[i] = collateExpr(d, d.QuoteIdent(k), c.Collations[i], spelled)
 	}
-	query := keyGroupQuery(d, c.Table, c.Columns, collated, c.Where, c.NullsNotDistinct)
+	query := keyGroupQuery(d, from, c.Columns, collated, c.Where, c.NullsNotDistinct)
 	values, found, err := firstRow(ctx, q, query, keyGroupWidth(c.Columns, collated))
 	if err != nil {
 		return fmt.Errorf("checking %s for duplicate keys of %s: %w", c.Table, what, err)
@@ -404,7 +424,7 @@ func runDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataChe
 // read in a subquery and grouped by their names there, since an engine reads
 // a constant in GROUP BY, the key of an index that lets a table hold one row,
 // as a position or not at all.
-func runExprDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+func runExprDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck, from string) error {
 	keys, read, sel := make([]string, len(c.Exprs)), make([]string, len(c.Exprs)), make([]string, len(c.Exprs))
 	var conds []string
 	for i, e := range c.Exprs {
@@ -415,7 +435,7 @@ func runExprDuplicates(ctx context.Context, d render.Dialect, q sqlb.DBTX, c Dat
 			conds = append(conds, keys[i]+" IS NOT NULL")
 		}
 	}
-	inner := "SELECT " + strings.Join(read, ", ") + " FROM " + c.Table
+	inner := "SELECT " + strings.Join(read, ", ") + " FROM " + from
 	if c.Where != "" {
 		inner += " WHERE (" + c.Where + ")"
 	}
@@ -567,9 +587,9 @@ func orphansCheck(table string, fk schema.ForeignKey) checks {
 }
 
 // runOrphans runs a CheckOrphans.
-func runOrphans(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+func runOrphans(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck, from checkRows) error {
 	fk := schema.ForeignKey{Name: c.Name, Columns: c.Columns, RefTable: c.RefTable, RefColumns: c.RefColumns}
-	values, found, err := firstRow(ctx, q, orphansQuery(d, c.Table, fk), len(fk.Columns))
+	values, found, err := firstRow(ctx, q, orphansQuery(d, from.table, from.ref, fk), len(fk.Columns))
 	if err != nil {
 		return fmt.Errorf("checking %s for rows foreign key %q refuses: %w", c.Table, fk.Name, err)
 	}
@@ -588,9 +608,9 @@ func violationsCheck(table string, key []string, check schema.Check) checks {
 }
 
 // runViolations runs a CheckViolations.
-func runViolations(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+func runViolations(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck, from string) error {
 	check := schema.Check{Name: c.Name, Expr: c.Expr}
-	values, found, err := firstRow(ctx, q, violationsQuery(d, c.Table, c.Key, check), 1)
+	values, found, err := firstRow(ctx, q, violationsQuery(d, from, c.Key, check), 1)
 	if err != nil {
 		return fmt.Errorf("checking %s for rows check %q refuses: %w", c.Table, check.Name, err)
 	}
@@ -615,7 +635,7 @@ func (n notNull) nullsCheck() checks {
 }
 
 // runNulls runs a CheckNulls.
-func runNulls(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) error {
+func runNulls(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck, from string) error {
 	keys := c.Key
 	if len(keys) == 0 {
 		keys = []string{physicalRowID(d)}
@@ -627,7 +647,7 @@ func runNulls(ctx context.Context, d render.Dialect, q sqlb.DBTX, c DataCheck) e
 			texts[i] = textOf(d, d.QuoteIdent(k))
 		}
 	}
-	query := "SELECT " + strings.Join(texts, ", ") + " FROM " + c.Table + " WHERE " + d.QuoteIdent(c.Column) + " IS NULL LIMIT 1"
+	query := "SELECT " + strings.Join(texts, ", ") + " FROM " + from + " WHERE " + d.QuoteIdent(c.Column) + " IS NULL LIMIT 1"
 	values, found, err := firstRow(ctx, q, query, len(keys))
 	if err != nil {
 		return fmt.Errorf("checking %s column %q for NULL: %w", c.Table, c.Column, err)
@@ -650,11 +670,13 @@ func valuesConvert(table, column, spelling string) checks {
 }
 
 // runConvertsPostgres runs a CheckConvertsPostgres.
-func runConvertsPostgres(ctx context.Context, q sqlb.DBTX, c DataCheck) error {
-	if _, err := q.ExecContext(ctx, "LOCK TABLE "+c.Table+" IN ACCESS EXCLUSIVE MODE"); err != nil {
-		return err
+func runConvertsPostgres(ctx context.Context, q sqlb.DBTX, c DataCheck, from checkRows) error {
+	if !from.ahead {
+		if _, err := q.ExecContext(ctx, "LOCK TABLE "+c.Table+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+			return err
+		}
 	}
-	rows, err := q.QueryContext(ctx, "SELECT CAST("+c.Column+" AS text) FROM "+c.Table+
+	rows, err := q.QueryContext(ctx, "SELECT CAST("+c.Column+" AS text) FROM "+from.table+
 		" WHERE "+c.Column+" IS NOT NULL AND NOT pg_input_is_valid(CAST("+c.Column+" AS text), $1) LIMIT 1", c.Spelling)
 	if err != nil {
 		return err
@@ -678,8 +700,9 @@ func mysqlValuesConvert(table, column, spelling string) checks {
 	return checks{{Kind: CheckConvertsMySQL, Table: table, Column: column, Spelling: spelling}}
 }
 
-// runConvertsMySQL runs a CheckConvertsMySQL.
-func runConvertsMySQL(ctx context.Context, q sqlb.DBTX, c DataCheck) (err error) {
+// runConvertsMySQL runs a CheckConvertsMySQL. Before the run's first change it
+// copies no row first, so that an error which is no value's is not taken for one.
+func runConvertsMySQL(ctx context.Context, q sqlb.DBTX, c DataCheck, from checkRows) (err error) {
 	tmp := "`" + mysqlConvertTable + "`"
 	if _, err := q.ExecContext(ctx, "DROP TEMPORARY TABLE IF EXISTS "+tmp); err != nil {
 		return err
@@ -692,7 +715,13 @@ func runConvertsMySQL(ctx context.Context, q sqlb.DBTX, c DataCheck) (err error)
 			err = derr
 		}
 	}()
-	if _, err := q.ExecContext(ctx, "INSERT INTO "+tmp+" (v) SELECT "+c.Column+" FROM "+c.Table+" WHERE "+c.Column+" IS NOT NULL"); err != nil {
+	fill := "INSERT INTO " + tmp + " (v) SELECT " + c.Column + " FROM " + from.table + " WHERE " + c.Column + " IS NOT NULL"
+	if from.ahead {
+		if _, err := q.ExecContext(ctx, fill+" AND FALSE"); err != nil {
+			return err
+		}
+	}
+	if _, err := q.ExecContext(ctx, fill); err != nil {
 		return fmt.Errorf("%w: %s %s as a %s: %v", ErrValueDoesNotConvert, c.Table, c.Column, c.Spelling, err)
 	}
 	warning, found, err := firstRow(ctx, q, "SHOW WARNINGS LIMIT 1", 3)
@@ -714,8 +743,8 @@ func sqliteValuesConvert(table, column, affinity, spelling string) checks {
 }
 
 // runConvertsSQLite runs a CheckConvertsSQLite.
-func runConvertsSQLite(ctx context.Context, q sqlb.DBTX, c DataCheck) error {
-	query := "SELECT CAST(" + c.Column + " AS TEXT) FROM " + c.Table + " WHERE " + c.Column + " IS NOT NULL AND CAST(CAST(" + c.Column + " AS " + c.Affinity + ") AS TEXT) IS NOT CAST(" + c.Column + " AS TEXT) LIMIT 1"
+func runConvertsSQLite(ctx context.Context, q sqlb.DBTX, c DataCheck, from string) error {
+	query := "SELECT CAST(" + c.Column + " AS TEXT) FROM " + from + " WHERE " + c.Column + " IS NOT NULL AND CAST(CAST(" + c.Column + " AS " + c.Affinity + ") AS TEXT) IS NOT CAST(" + c.Column + " AS TEXT) LIMIT 1"
 	values, found, err := firstRow(ctx, q, query, 1)
 	if err != nil {
 		return err
@@ -733,11 +762,18 @@ func notReferenced(table string) checks {
 	return checks{{Kind: CheckNotReferenced, Table: table}}
 }
 
-// runNotReferenced runs a CheckNotReferenced.
-func runNotReferenced(ctx context.Context, q sqlb.DBTX, c DataCheck) error {
-	const query = `SELECT m.name FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS f
-WHERE m.type = 'table' AND m.name <> ?1 AND f."table" = ?1 LIMIT 1`
-	rows, err := q.QueryContext(ctx, query, c.Table)
+// runNotReferenced runs a CheckNotReferenced; a table of gone is dropped before
+// it and references nothing.
+func runNotReferenced(ctx context.Context, q sqlb.DBTX, c DataCheck, gone []string) error {
+	query := `SELECT m.name FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS f
+WHERE m.type = 'table' AND m.name <> ?1 AND f."table" = ?1`
+	args := []any{c.Table}
+	for _, name := range gone {
+		args = append(args, name)
+		query += fmt.Sprintf(" AND m.name <> ?%d", len(args))
+	}
+	query += " LIMIT 1"
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("checking what references %s: %w", c.Table, err)
 	}

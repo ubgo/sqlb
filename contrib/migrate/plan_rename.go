@@ -59,6 +59,8 @@ type renamePlan struct {
 	// by schema and name, its own rename first, then its columns, indexes,
 	// engine indexes, foreign keys and checks, each kind by declared name.
 	changes []change
+	// from is the name each object changes renames has now, by its path.
+	from map[string]string
 	// findings are the refusals: an object the database holds under two of
 	// its names, or a rename the engine does not make.
 	findings []Finding
@@ -74,7 +76,7 @@ type renamePlan struct {
 // with h the owner's resolved hints and refs every owner's table and column
 // renames. It is pure, like the diff.
 func planRenames(o owned, live catalog.Snapshot, h hints, refs references, cfg Config) renamePlan {
-	p := &planner{engine: render.DialectName(cfg.Dialect), cfg: cfg, o: o, h: h, live: live}
+	p := &planner{engine: render.DialectName(cfg.Dialect), cfg: cfg, o: o, h: h, live: live, renaming: map[string]string{}}
 	p.reads = catalogReads[p.engine]
 	after := live
 	after.Tables = maps.Clone(live.Tables)
@@ -91,7 +93,7 @@ func planRenames(o owned, live catalog.Snapshot, h hints, refs references, cfg C
 	for key, lt := range after.Tables {
 		after.Tables[key] = refs.rewrite(lt, live.DefaultSchema)
 	}
-	return renamePlan{changes: p.changes, findings: p.findings, after: after}
+	return renamePlan{changes: p.changes, from: p.renaming, findings: p.findings, after: after}
 }
 
 // renameTable plans the renames of declared table t and its objects, and
@@ -319,6 +321,7 @@ func (p *planner) renameChange(k ChangeKind, path string, locks sqlb.Table, from
 		effect: EffectBreaking, generation: int64(p.o.c.Generation), script: script,
 		detail: fmt.Sprintf("%s %s; breaking: a release from before it still uses %q", k, detail, from),
 	})
+	p.renaming[path] = from
 }
 
 // derivedKeyName is the name Postgres gives the primary key of table when
