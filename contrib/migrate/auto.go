@@ -797,6 +797,12 @@ func (s *session) planAll(ctx context.Context, src source) (rp runPlan, err erro
 // leave nothing, the probes canonicalise makes included, so a dry run and a
 // read-only gate read this way too.
 //
+// On Postgres the plan is read without parallel workers, for this transaction
+// alone: with thousands of tables the catalogue's queries get a parallel plan,
+// whose hash tables live in the server's shared memory, and a server with
+// little of it (a container has 64 MB unless told otherwise) answers "could
+// not resize shared memory segment" (SQLSTATE 53100).
+//
 // On SQLite a transaction's first read takes its snapshot: in WAL mode every
 // later read of it sees the file as that moment left it while another
 // connection commits beside it, and in a rollback journal its read lock keeps
@@ -832,6 +838,11 @@ func (s *session) snapshot(ctx context.Context, fn func(q execQuerier) error) (e
 			err = fmt.Errorf("migrate: a snapshot to plan from: %w", rerr)
 		}
 	}()
+	if render.DialectName(s.cfg.Dialect) == render.DialectPostgres {
+		if _, err := tx.ExecContext(ctx, "SET LOCAL max_parallel_workers_per_gather = 0"); err != nil {
+			return fmt.Errorf("migrate: a snapshot to plan from: %w", err)
+		}
+	}
 	return fn(tx)
 }
 
